@@ -9,6 +9,8 @@
 #   XRAY_BIN      指定 xray-core 二进制路径（默认 /usr/local/bin/xray）
 #   XRAY_VERSION  xray-core 版本（默认 1.8.20）
 #   XRAYR_ASSET   Release 资产后缀（默认按架构：amd64 / arm64 / armv7）
+# 注：本脚本仅支持 Linux（systemd / SysV）。Windows / macOS 请直接下载 Release 中的对应二进制：
+#   xrayr-windows-amd64.exe / xrayr-windows-arm64.exe / xrayr-darwin-amd64 / xrayr-darwin-arm64
 
 set -o pipefail
 # 非登录 shell（如 cron / 部分 SSH 场景）可能缺少标准 PATH

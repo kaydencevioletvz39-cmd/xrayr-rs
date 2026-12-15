@@ -63,6 +63,22 @@ XrayR状态: 已运行
 `start` / `stop` / `restart` / `status` / `log` / `enable` / `disable` / `version` / `upgrade-script`）。
 安装后脚本保存在 `/usr/local/XrayR/install.sh`，可直接运行进入菜单。详见 [1.5](#15-linux-管理脚本installsh)。
 
+**预编译二进制**（[Releases](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases) 页面下载）：
+
+| 平台 | 架构 | 资产 |
+| --- | --- | --- |
+| Linux | amd64 (x86_64) | `xrayr-linux-amd64` |
+| Linux | arm64 (aarch64) | `xrayr-linux-arm64` |
+| Linux | armv7 (armhf) | `xrayr-linux-armv7` |
+| Windows | amd64 (x86_64) | `xrayr-windows-amd64.exe` |
+| Windows | arm64 | `xrayr-windows-arm64.exe` |
+| macOS | amd64 (Intel) | `xrayr-darwin-amd64` |
+| macOS | arm64 (Apple Silicon) | `xrayr-darwin-arm64` |
+
+Windows / macOS 二进制需自行准备对应平台的 `xray`（xray-core 官方发布），并用
+`xrayr.exe -c config.yml --xray xray.exe`（macOS 为 `./xrayr -c config.yml --xray ./xray`）启动；
+`install.sh` 管理脚本仅面向 Linux 宿主机。
+
 ### 1.2 构建
 
 要求：Rust stable（edition 2021，建议 1.80+）。
@@ -134,10 +150,9 @@ bash install.sh uninstall        # 卸载（--purge 同时删除 /etc/XrayR）
 
 - 安装位置：程序 `/usr/local/XrayR/xrayr`，配置 `/etc/XrayR/`，服务名 `xrayr`。
 - 二进制来源优先级：`XRAYR_BIN`（`--local <path>`）→ 仓库内 `target/release/xrayr` →
-  GitHub Release 资产 `xrayr-linux-{amd64,arm64}` → 自动从源码 `cargo build --release`
-  （armv7 无预编译资产，直接走源码构建）。推送 `v*` 标签会触发
-  `.github/workflows/release.yml` 在原生 amd64 / arm64 runner 上构建并发布 Release 资产
-  （Release 页面，不是 GitHub Packages）。
+  GitHub Release 资产 `xrayr-linux-{amd64,arm64,armv7}` → 自动从源码 `cargo build --release`。
+  推送 `v*` 标签会触发 `.github/workflows/release.yml` 构建并发布 Linux（amd64/arm64/armv7）、
+  Windows（amd64/arm64）、macOS（amd64/arm64）共 7 个 Release 资产（Release 页面，不是 GitHub Packages）。
 - xray-core：不存在时自动下载 `Xray-linux-*.zip` 到 `/usr/local/bin/xray`（`XRAY_VERSION` 可覆盖，默认 1.8.20）。
 - 菜单项：修改配置、安装/更新/卸载、启动/停止/重启、查看状态与日志、设置/取消开机自启、查看版本、升级维护脚本；
   菜单底部实时显示 `XrayR状态` 与 `是否开机自启`。
