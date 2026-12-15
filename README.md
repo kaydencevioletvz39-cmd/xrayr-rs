@@ -16,7 +16,53 @@ xray-core 改为**外置 `xray` 二进制 + 本地 gRPC 控制**的架构。
 
 ## 1. 快速开始
 
-### 1.1 构建
+### 1.1 一键安装（Linux 服务器，不适用于 Docker）
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-rs/main/install.sh)
+```
+
+或使用 wget：
+
+```bash
+wget -N https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-rs/main/install.sh && bash install.sh
+```
+
+脚本会自动完成：下载并安装 `xrayr`（优先使用 GitHub Release 预编译二进制，失败则从源码构建）、
+安装 `xray-core`、写入 `/etc/XrayR/` 默认配置、注册并启动 `xrayr` 服务，然后进入管理菜单：
+
+```
+XrayR 后端管理脚本，不适用于docker
+--- https://github.com/kaydencevioletvz39-cmd/xrayr-rs ---
+  0. 修改配置
+————————————————
+  1. 安装 XrayR
+  2. 更新 XrayR
+  3. 卸载 XrayR
+————————————————
+  4. 启动 XrayR
+  5. 停止 XrayR
+  6. 重启 XrayR
+  7. 查看 XrayR 状态
+  8. 查看 XrayR 日志
+————————————————
+  9. 设置 XrayR 开机自启
+ 10. 取消 XrayR 开机自启
+————————————————
+ 12. 查看 XrayR 版本
+ 13. 升级维护脚本
+
+XrayR状态: 已运行
+是否开机自启: 是
+
+请输入选择 [0-13]:
+```
+
+也可以带子命令非交互执行，例如 `bash <(curl -Ls <上面的地址>) install`（可选 `update` / `uninstall` /
+`start` / `stop` / `restart` / `status` / `log` / `enable` / `disable` / `version` / `upgrade-script`）。
+安装后脚本保存在 `/usr/local/XrayR/install.sh`，可直接运行进入菜单。详见 [1.5](#15-linux-管理脚本installsh)。
+
+### 1.2 构建
 
 要求：Rust stable（edition 2021，建议 1.80+）。
 
@@ -35,7 +81,7 @@ cargo build --release
   无法链接。锁定后无需任何 C 编译器或 MinGW 组件即可 `cargo build`。
 - ACME、x25519、P-256 签名、CSR 生成全部为纯 Rust 实现（`p256`、`x25519-dalek`、`sha2`、`hmac`、`x509-parser`）。
 
-### 1.2 准备 xray-core
+### 1.3 准备 xray-core
 
 Rust 版不内嵌 xray-core，需要自备 **Xray-core v1.8.20 及以上** 的 `xray`（或 `xray.exe`）可执行文件：
 
@@ -43,7 +89,7 @@ Rust 版不内嵌 xray-core，需要自备 **Xray-core v1.8.20 及以上** 的 `
 - 通过 `--xray /path/to/xray` 指定；或
 - 设置环境变量 `XRAY_BIN=/path/to/xray`。
 
-### 1.3 运行
+### 1.4 运行
 
 ```bash
 cp config/config.yml.example config/config.yml
@@ -69,7 +115,7 @@ cp config/config.yml.example config/config.yml
 | `ACME_HTTP_BIND` | HTTP-01 挑战监听地址，默认 `0.0.0.0:80` |
 | `DNS_HOOK` | `Provider: exec` 时执行的命令：`<hook> present <fqdn> <value>` / `<hook> cleanup <fqdn> <value>` |
 
-### 1.4 Linux 管理脚本（`install.sh`）
+### 1.5 Linux 管理脚本（`install.sh`）
 
 `install.sh` 是面向宿主机（systemd，缺省时回退 SysV init）的安装与运维脚本，**不适用于 Docker**。
 
