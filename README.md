@@ -1,22 +1,81 @@
 # XrayR-rs
 
-用 Rust 重写的 [XrayR](https://git.ftpd.top/subgate/XrayR)（上游 0.9.4，Go 版约 5000 行）。
-保持相同的 `config.yml` 配置结构、相同的 7 种面板 API 协议和相同的目录布局，同时把原来内嵌在进程里的
-xray-core 改为**外置 `xray` 二进制 + 本地 gRPC 控制**的架构。
+[![Release](https://img.shields.io/github/v/release/kaydencevioletvz39-cmd/xrayr-rs?display_name=tag)](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases)
+[![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-linux%20%7C%20windows%20%7C%20macos-informational)](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases)
 
-- 命令行：`xrayr version`、`xrayr x25519 [-i <key>]`、`xrayr -c config/config.yml [--xray <path>]`
-- 面板：`SSpanel`、`NewV2board`/`V2board`、`PMpanel`、`Proxypanel`、`V2RaySocks`、`GoV2Panel`、`BunPanel`
-- 协议/传输：VMess、VLESS(+Vision)、Trojan、Shadowsocks、Shadowsocks-Plugin(双入站)、REALITY、
-  TCP/WS/HTTP(2)/gRPC/QUIC/HTTPUpgrade/SplitHTTP、TLS、fallback、ProxyProtocol、sniffing
-- 证书：`none` / `file` / `http`(HTTP-01) / `dns`(DNS-01：Cloudflare、阿里云 alidns、外部 exec hook)
-- 其他：流量统计与上报、在线 IP 上报、审计规则、本地/全局设备限制、限速令牌桶与自动限速状态机、
-  配置文件热重载
+**多面板 Xray-core 后端管理框架 · Rust 重写版 · 版本 0.9.4**
+
+XrayR-rs 是 [XrayR 0.9.4](https://git.ftpd.top/subgate/XrayR)（Go 版）的 Rust 重写实现。它在保持与上游相同的
+`config.yml` 配置结构、7 种面板 API 协议、入站 tag 规则和证书目录布局的前提下，将原本内嵌在进程中的
+xray-core 改为**外置 `xray` 进程 + 本地 gRPC 控制**的架构：Rust 进程负责控制面（面板对接、配置生成、
+证书、用户同步、流量统计与上报、在线设备、审计规则等），xray-core 负责数据面代理转发。
 
 ---
 
-## 1. 快速开始
+## 目录
 
-### 1.1 一键安装（Linux 服务器，不适用于 Docker）
+- [1. 特性总览](#1-特性总览)
+- [2. 支持平台与下载](#2-支持平台与下载)
+- [3. 一键安装（Linux）](#3-一键安装linux)
+- [4. 管理脚本命令](#4-管理脚本命令)
+- [5. 手动部署](#5-手动部署)
+- [6. 配置参考](#6-配置参考)
+- [7. 架构与数据流](#7-架构与数据流)
+- [8. 与上游 Go 版的差异及已知限制](#8-与上游-go-版的差异及已知限制)
+- [9. 从源码构建](#9-从源码构建)
+- [10. 测试](#10-测试)
+- [11. 项目结构](#11-项目结构)
+- [12. 常见问题](#12-常见问题)
+- [13. 许可证与致谢](#13-许可证与致谢)
+
+---
+
+## 1. 特性总览
+
+| 分类 | 能力 |
+| --- | --- |
+| 面板类型 | SSpanel、NewV2board / V2board、PMpanel、Proxypanel、V2RaySocks、GoV2Panel、BunPanel |
+| 节点协议 | VMess、VLESS（含 `xtls-rprx-vision` flow）、Trojan、Shadowsocks（含 2022 多用户）、Shadowsocks-Plugin（双入站）、dokodemo-door |
+| 传输层 | tcp、ws/websocket、http/h2、grpc、quic、httpupgrade、splithttp、mkcp / domainsocket（透传） |
+| 安全层 | TLS（证书文件 / ACME）、REALITY（本地配置或面板下发）、`rejectUnknownSni`、fallback（VLESS/Trojan）、ProxyProtocol、sniffing |
+| 证书 | `none` / `file` / `http`（HTTP-01）/ `dns`（DNS-01：Cloudflare、阿里云 alidns、外部 exec hook）；30 天自动续期 |
+| 用户管理 | gRPC `AlterInbound` + `AddUserOperation` / `RemoveUserOperation`，增量对比增删用户 |
+| 流量统计 | gRPC `StatsService.GetStats` 读取，上报成功后 `reset=true` 清零 |
+| 在线设备 | 访问日志驱动的滑动窗口统计 + 本地 / 全局（Redis）设备数限制 |
+| 限速 | 节点 / 用户速率取小；令牌桶；自动限速状态机（WarnTimes / LimitSpeed / LimitDuration） |
+| 审计规则 | 面板规则 + 本地 `rulelist`；访问日志目标匹配；`ReportIllegal` 上报 |
+| 配置热重载 | 1 秒 mtime 轮询 + 3 秒去抖，关闭旧实例并重启 |
+| 命令行 | `xrayr [-c config] [--xray bin]`、`xrayr version`、`xrayr x25519 [-i key]` |
+| 运维脚本 | Linux 一键安装 / 更新 / 卸载 / 启停 / 状态 / 日志 / 开机自启 / 版本 / 脚本自升级（systemd，回退 SysV init） |
+
+---
+
+## 2. 支持平台与下载
+
+预编译二进制发布在 [Releases](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases) 页面（不是 GitHub Packages）：
+
+| 平台 | 架构 | 资产 |
+| --- | --- | --- |
+| Linux | amd64 (x86_64) | `xrayr-linux-amd64` |
+| Linux | arm64 (aarch64) | `xrayr-linux-arm64` |
+| Linux | armv7 (armhf) | `xrayr-linux-armv7` |
+| Windows | amd64 (x86_64) | `xrayr-windows-amd64.exe` |
+| Windows | arm64 | `xrayr-windows-arm64.exe` |
+| macOS | amd64 (Intel) | `xrayr-darwin-amd64` |
+| macOS | arm64 (Apple Silicon) | `xrayr-darwin-arm64` |
+
+推送 `v*` 标签会触发 [`.github/workflows/release.yml`](.github/workflows/release.yml) 在对应平台的
+原生 runner 上构建并发布以上 7 个资产。
+
+> XrayR-rs 不内嵌 xray-core。Linux 安装脚本会自动下载并安装 xray-core；Windows / macOS 请自行下载
+> [Xray-core](https://github.com/XTLS/Xray-core/releases) v1.8.20 及以上版本，并通过 `--xray` 指定路径。
+
+---
+
+## 3. 一键安装（Linux）
+
+面向 Linux 宿主机（systemd，缺省时回退 SysV init），**不适用于 Docker**：
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-rs/main/install.sh)
@@ -28,9 +87,14 @@ bash <(curl -Ls https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-r
 wget -N https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-rs/main/install.sh && bash install.sh
 ```
 
-运行后进入管理菜单；选择 `1. 安装 XrayR` 会自动完成：下载并安装 `xrayr`（优先使用 GitHub Release
-预编译二进制，失败则从源码构建）、安装 `xray-core`、写入 `/etc/XrayR/` 默认配置、注册并启动 `xrayr`
-服务。安装后的菜单：
+运行后进入管理菜单，选择 `1. 安装 XrayR` 将自动完成：
+
+1. 下载并安装 `xrayr`（优先使用 GitHub Release 预编译二进制，失败时自动从源码构建）；
+2. 安装 xray-core 到 `/usr/local/bin/xray`；
+3. 写入 `/etc/XrayR/` 默认配置（已存在的文件不会被覆盖）；
+4. 注册并启动 `xrayr` 服务（systemd unit 或 `/etc/init.d/xrayr`），并设置开机自启。
+
+菜单界面：
 
 ```
 XrayR 后端管理脚本，不适用于docker
@@ -59,62 +123,78 @@ XrayR状态: 已运行
 请输入选择 [0-13]:
 ```
 
-也可以带子命令非交互执行，例如 `bash <(curl -Ls <上面的地址>) install`（可选 `update` / `uninstall` /
-`start` / `stop` / `restart` / `status` / `log` / `enable` / `disable` / `version` / `upgrade-script`）。
-安装后脚本保存在 `/usr/local/XrayR/install.sh`，可直接运行进入菜单。详见 [1.5](#15-linux-管理脚本installsh)。
+安装位置：
 
-**预编译二进制**（[Releases](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases) 页面下载）：
+| 项目 | 路径 |
+| --- | --- |
+| 程序 | `/usr/local/XrayR/xrayr` |
+| 配置 | `/etc/XrayR/config.yml` |
+| xray-core | `/usr/local/bin/xray` |
+| 服务名 | `xrayr` |
+| 维护脚本 | `/usr/local/XrayR/install.sh` |
 
-| 平台 | 架构 | 资产 |
-| --- | --- | --- |
-| Linux | amd64 (x86_64) | `xrayr-linux-amd64` |
-| Linux | arm64 (aarch64) | `xrayr-linux-arm64` |
-| Linux | armv7 (armhf) | `xrayr-linux-armv7` |
-| Windows | amd64 (x86_64) | `xrayr-windows-amd64.exe` |
-| Windows | arm64 | `xrayr-windows-arm64.exe` |
-| macOS | amd64 (Intel) | `xrayr-darwin-amd64` |
-| macOS | arm64 (Apple Silicon) | `xrayr-darwin-arm64` |
+安装完成后请编辑 `/etc/XrayR/config.yml`，至少填写 `Nodes[].ApiConfig` 的 `ApiHost` / `ApiKey` /
+`NodeID` / `NodeType`。保存后 XrayR 会自动热重载（约 3 秒），也可执行重启。
 
-Windows / macOS 二进制需自行准备对应平台的 `xray`（xray-core 官方发布），并用
-`xrayr.exe -c config.yml --xray xray.exe`（macOS 为 `./xrayr -c config.yml --xray ./xray`）启动；
-`install.sh` 管理脚本仅面向 Linux 宿主机。
+---
 
-### 1.2 构建
-
-要求：Rust stable（edition 2021，建议 1.80+）。
+## 4. 管理脚本命令
 
 ```bash
-cd xrayr-rs
-cargo build --release
-# 产物：target/release/xrayr（Windows 为 xrayr.exe）
+bash install.sh                   # 交互菜单
+bash install.sh config            # 修改配置（/etc/XrayR/config.yml）
+bash install.sh install           # 安装
+bash install.sh update            # 更新 xrayr 二进制（配置保留）
+bash install.sh uninstall         # 卸载（默认保留 /etc/XrayR；--purge 一并删除）
+bash install.sh start|stop|restart
+bash install.sh status
+bash install.sh log               # 跟随日志（systemd 用 journalctl，否则 tail /var/log/xrayr.log）
+bash install.sh enable|disable    # 设置 / 取消开机自启
+bash install.sh version
+bash install.sh upgrade-script    # 从仓库 main 分支更新维护脚本
 ```
 
-说明：
+可选环境变量：
 
-- HTTP 客户端使用 `reqwest` + `native-tls`（Windows 走 schannel，不需要 C 编译器；Linux 构建需要
-  `pkg-config` 与 `libssl-dev`）。
-- `Cargo.toml` 里对 `tokio`、`reqwest`、`clap`、`native-tls` 等依赖做了**精确版本锁定**，原因是较新的
-  `windows-sys >= 0.60` / `windows-link` 使用 `raw-dylib`，在缺少 `dlltool`/`as` 的 Windows GNU 工具链上
-  无法链接。锁定后无需任何 C 编译器或 MinGW 组件即可 `cargo build`。
-- ACME、x25519、P-256 签名、CSR 生成全部为纯 Rust 实现（`p256`、`x25519-dalek`、`sha2`、`hmac`、`x509-parser`）。
+| 变量 | 说明 |
+| --- | --- |
+| `XRAYR_BIN` | 指定本地 xrayr 二进制（等同 `--local <path>`） |
+| `XRAY_BIN` | 指定 xray-core 路径（默认 `/usr/local/bin/xray`） |
+| `XRAY_VERSION` | xray-core 版本（默认 `1.8.20`） |
+| `XRAYR_ASSET` | 覆盖 Release 资产后缀（默认按架构：`amd64` / `arm64` / `armv7`） |
 
-### 1.3 准备 xray-core
+二进制获取优先级：`XRAYR_BIN` → 仓库内 `target/release/xrayr` → Release 资产
+`xrayr-linux-{amd64,arm64,armv7}` → 源码构建（自动安装 Rust 工具链）。
 
-Rust 版不内嵌 xray-core，需要自备 **Xray-core v1.8.20 及以上** 的 `xray`（或 `xray.exe`）可执行文件：
+---
+
+## 5. 手动部署
+
+### 5.1 准备 xray-core
+
+需要 **Xray-core v1.8.20 及以上** 的 `xray`（Windows 为 `xray.exe`）可执行文件：
 
 - 放在 `PATH` 中；或
 - 通过 `--xray /path/to/xray` 指定；或
 - 设置环境变量 `XRAY_BIN=/path/to/xray`。
 
-### 1.4 运行
+### 5.2 配置
 
 ```bash
 cp config/config.yml.example config/config.yml
-# 按需修改 ApiHost/ApiKey/NodeID/NodeType/ControllerConfig 等
+# 按需修改 ApiHost / ApiKey / NodeID / NodeType / ControllerConfig 等
+```
+
+`config.yml` 与上游 XrayR 0.9.4 完全兼容（键名大小写不敏感，标量弱类型转换）。示例配置见
+[`config/config.yml.example`](config/config.yml.example)。
+
+### 5.3 运行
+
+```bash
 ./xrayr -c config/config.yml --xray /usr/local/bin/xray
 ```
 
-启动后会在**配置文件所在目录**生成/使用：
+启动后会在**配置文件所在目录**生成 / 使用：
 
 | 文件 | 说明 |
 | --- | --- |
@@ -127,39 +207,62 @@ cp config/config.yml.example config/config.yml
 | 变量 | 作用 |
 | --- | --- |
 | `XRAY_BIN` | xray 二进制路径（`--xray` 优先） |
-| `RUST_LOG` | 日志过滤（未设置时跟随 `Log.Level`：debug/info/warning/error） |
+| `RUST_LOG` | 日志过滤（未设置时跟随 `Log.Level`：debug / info / warning / error） |
 | `ACME_DIRECTORY_URL` | 覆盖 ACME 目录地址（默认 Let's Encrypt 生产环境，可指向 staging 测试） |
 | `ACME_HTTP_BIND` | HTTP-01 挑战监听地址，默认 `0.0.0.0:80` |
 | `DNS_HOOK` | `Provider: exec` 时执行的命令：`<hook> present <fqdn> <value>` / `<hook> cleanup <fqdn> <value>` |
+| `XRAY_LOCATION_ASSET` / `XRAY_LOCATION_CONFIG` | 程序自动设置为配置目录，并传给 xray 子进程 |
 
-### 1.5 Linux 管理脚本（`install.sh`）
-
-`install.sh` 是面向宿主机（systemd，缺省时回退 SysV init）的安装与运维脚本，**不适用于 Docker**。
+### 5.4 命令行
 
 ```bash
-# 交互菜单（安装后也可用 /usr/local/XrayR/install.sh 运行）
-bash <(curl -Ls https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-rs/main/install.sh)
-
-# 非交互
-bash install.sh install          # 安装 xrayr + xray-core + 默认配置，写入并启用服务
-bash install.sh update           # 仅替换 xrayr 二进制（配置保留）
-bash install.sh restart          # start / stop / restart / status / log
-bash install.sh enable           # 设置开机自启；disable 取消
-bash install.sh uninstall        # 卸载（--purge 同时删除 /etc/XrayR）
+xrayr version                    # 输出：XrayR 0.9.4 (A Xray backend that supports many panels) [rust]
+xrayr x25519                     # 生成 REALITY 密钥对
+xrayr x25519 -i <base64url私钥>
+xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray
 ```
 
-- 安装位置：程序 `/usr/local/XrayR/xrayr`，配置 `/etc/XrayR/`，服务名 `xrayr`。
-- 二进制来源优先级：`XRAYR_BIN`（`--local <path>`）→ 仓库内 `target/release/xrayr` →
-  GitHub Release 资产 `xrayr-linux-{amd64,arm64,armv7}` → 自动从源码 `cargo build --release`。
-  推送 `v*` 标签会触发 `.github/workflows/release.yml` 构建并发布 Linux（amd64/arm64/armv7）、
-  Windows（amd64/arm64）、macOS（amd64/arm64）共 7 个 Release 资产（Release 页面，不是 GitHub Packages）。
-- xray-core：不存在时自动下载 `Xray-linux-*.zip` 到 `/usr/local/bin/xray`（`XRAY_VERSION` 可覆盖，默认 1.8.20）。
-- 菜单项：修改配置、安装/更新/卸载、启动/停止/重启、查看状态与日志、设置/取消开机自启、查看版本、升级维护脚本；
-  菜单底部实时显示 `XrayR状态` 与 `是否开机自启`。
+### 5.5 Docker
+
+仓库提供 [`Dockerfile`](Dockerfile)（两阶段：`rust:1.83-bookworm` 构建 → `debian:bookworm-slim` 运行，
+自动下载 xray-core 1.8.20，入口 `xrayr -c /etc/XrayR/config.yml`）。管理脚本 `install.sh` 面向宿主机，
+不适用于 Docker。
 
 ---
 
-## 2. 架构与数据流
+## 6. 配置参考
+
+完整字段说明见 [`PROJECT.md`](PROJECT.md) 第 6 节。常用顶层字段：
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `Log.Level` | string | `none` | xray 日志级别：`none/error/warning/info/debug` |
+| `Log.AccessPath` | string | 空 | 访问日志路径；为空时使用 `<配置目录>/access.log` |
+| `Log.ErrorPath` | string | 空 | xray 错误日志路径（空则输出到 stdout） |
+| `DnsConfigPath` | string | 空 | 自定义 DNS JSON（如 `dns.json`） |
+| `RouteConfigPath` | string | 空 | 自定义路由 JSON（如 `route.json`） |
+| `InboundConfigPath` | string | 空 | 自定义入站 JSON 数组（如 `custom_inbound.json`） |
+| `OutboundConfigPath` | string | 空 | 自定义出站 JSON 数组（如 `custom_outbound.json`） |
+| `ConnectionConfig.*` | number | 4/30/2/4/64 | 写入 xray `policy.levels."0"` |
+| `Nodes[]` | list | — | 节点列表 |
+
+`Nodes[]` 常用字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `PanelType` | `SSpanel` / `NewV2board` / `V2board` / `PMpanel` / `Proxypanel` / `V2RaySocks` / `GoV2Panel` / `BunPanel` |
+| `ApiConfig.ApiHost` / `ApiKey` / `NodeID` / `NodeType` | 面板地址、密钥、节点 ID、节点类型（`V2ray` / `Vmess` / `Vless` / `Trojan` / `Shadowsocks` / `Shadowsocks-Plugin`） |
+| `ApiConfig.Timeout` | 请求超时秒数（0 → 5 秒），重试 3 次 |
+| `ApiConfig.EnableVless` / `VlessFlow` | 启用 VLESS 及 flow（如 `xtls-rprx-vision`） |
+| `ApiConfig.SpeedLimit` / `DeviceLimit` | 本地限速（Mbps）/ 本地设备数限制，>0 时覆盖面板设置 |
+| `ApiConfig.RuleListPath` | 本地审计规则文件（每行一个正则，id=-1） |
+| `ControllerConfig.ListenIP` / `SendIP` | 入站监听 IP / 出站 `sendThrough`（默认 `0.0.0.0`） |
+| `ControllerConfig.UpdatePeriodic` | 监控周期（秒），默认 60 |
+| `ControllerConfig.CertConfig` | 证书模式与 DNS-01 provider（`CertMode` / `CertDomain` / `Provider` / `DNSEnv` 等） |
+
+---
+
+## 7. 架构与数据流
 
 ```
                     ┌────────────────────────── xrayr (Rust) ──────────────────────────┐
@@ -189,151 +292,58 @@ bash install.sh uninstall        # 卸载（--purge 同时删除 /etc/XrayR）
               └──── 结果由 controller.user_monitor 汇总上报面板 ────┘
 ```
 
-### 与 Go 版的模块对照
+- **配置生成**：启动时把 `Log`、`api`（`HandlerService`/`StatsService`/`LoggerService`）、`stats`、`policy`、
+  `dns`、`inbounds`、`outbounds`、`routing` 合并生成 `config.json`，再 `xray run -c config.json` 启动。
+  入站 tag 与 Go 版 `buildNodeTag()` 一致：`{NodeType}_{ListenIP}_{Port}`。
+- **动态用户管理**：通过 `AlterInbound` + `AddUserOperation` / `RemoveUserOperation` 完成增删用户；用户 email
+  统一为 `{inboundTag}|{email}|{uid}`，流量计数器名为 `user>>>{email}>>>traffic>>>uplink|downlink`。
+- **访问日志**：强制生成访问日志，`common/accesslog.rs` 从文件末尾开始 tail（200ms 轮询，处理截断/轮转），
+  解析 `accepted` 行得到 `src_ip`、`tcp|udp:host:port`、入站/出站 tag 与 `email`，广播给 limiter 与规则管理。
+- **模块对照**：`api/*` 对应 7 个面板客户端，`panel/panel.go` 对应 `src/runtime.rs`，`common/limiter` 对应
+  `src/common/limiter.rs` + `redis_mini.rs`，`common/mylego` 对应 `src/cert/*`，`app/mydispatcher` 由
+  `src/common/accesslog.rs` + limiter/rule 替代。
 
-| 上游 Go | Rust 模块 | 说明 |
+---
+
+## 8. 与上游 Go 版的差异及已知限制
+
+| 项 | Go 版 | Rust 版 |
 | --- | --- | --- |
-| `main.go`、`cmd/root.go`、`cmd/version.go`、`cmd/x25519.go` | `src/main.rs` | clap CLI、信号退出、配置 mtime 轮询热重载（3 秒去抖） |
-| `panel/config.go`、`panel/defaultConfig.go` | `src/config.rs` | YAML 键大小写不敏感（等价 mapstructure）、默认值合并 |
-| `api/apimodel.go`、`api/api.go` | `src/api/mod.rs` | 模型、`Api` trait、本地 rulelist、HTTP 重试/ETag 工具 |
-| `api/sspanel`、`newV2board`、`pmpanel`、`proxypanel`、`v2raysocks`、`gov2panel`、`bunpanel` | `src/api/*.rs` | 端点、参数、请求头、响应解析、ETag、设备数修正算法逐项移植 |
-| `panel/panel.go` | `src/runtime.rs` | 启动/关闭/重载编排、xray 进程生命周期 |
-| `service/controller/*` | `src/service/controller.rs`、`src/xray/{inbound,outbound,user,config_gen}.rs` | 入站/出站/用户构建、周期任务、自动限速 |
-| `common/limiter` | `src/common/limiter.rs`、`src/common/redis_mini.rs` | 在线 IP、本地/全局设备限制、令牌桶；最小 RESP2 Redis 客户端 |
-| `common/rule` | `src/common/rule.rs` | 规则匹配与违规结果去重/取出 |
-| `common/serverstatus` | `src/common/serverstatus.rs` | sysinfo 采样 CPU/内存/磁盘/uptime |
-| `common/mylego` | `src/cert/*` | 自实现 ACME v2（JWS ES256 + CSR + HTTP-01/DNS-01），30 天续期 |
-| `app/mydispatcher` | `src/common/accesslog.rs` + `limiter`/`rule` | 用 xray access log 代替进程内 dispatcher hook |
+| xray-core | 内嵌（含定制 mydispatcher） | 外置 `xray` 进程 + 本地 gRPC |
+| 节点配置变更 | 进程内热增删入站 | 重建 `config.json` 并重启 xray，重注册所有用户（该次重启会断开现有连接一次） |
+| 数据面按用户限速 / 设备超限拒绝 / 规则阻断 | dispatcher 内直接生效 | 控制面完整判定与记账，**数据面不丢包不阻断**（需 `tc`/`nftables` 或面板侧配合） |
+| 证书 TLS-ALPN-01 (`CertMode: tls`) | lego 支持 | 未实现，返回明确错误，请改用 `http`/`dns`/`file` |
+| DNS-01 Provider | lego 全量 provider | `cloudflare`、`alidns`/`aliyun`、`exec`/`manual`（`DNS_HOOK`） |
+| 在线 IP 语义 | 每次上报后重置 | 滑动窗口（`2×UpdatePeriodic`，最少 60 秒） |
+| 全局设备限制判定 | 允许 deviceLimit+1 个 IP | `len(ipMap) >= deviceLimit` 即拒绝新 IP（修正边界） |
+| 依赖版本 | Go modules | 为兼容无 C 编译器环境精确锁定部分 crate 版本（见 `Cargo.toml`） |
 
 ---
 
-## 3. 关键实现说明与与 Go 版的差异
+## 9. 从源码构建
 
-### 3.1 xray-core 外置与配置生成
+要求：Rust stable（edition 2021，建议 1.80+）。
 
-- 启动时把 `Log`、`api`（`HandlerService`/`StatsService`/`LoggerService`）、`stats`、`policy`
-  （`statsUserUplink/Downlink=true` 及 `ConnectionConfig`）、`dns`、`inbounds`、`outbounds`、`routing`
-  合并生成一个 `config.json`，再 `xray run -c config.json` 启动。
-- 每个节点生成一个与 Go 版 `buildNodeTag()` 完全一致的入站 tag：`{NodeType}_{ListenIP}_{Port}`；
-  `Shadowsocks-Plugin` 生成两个入站（`127.0.0.1:port` 的 SS 入站 + `port+1` 的 `dokodemo-door`
-  入站，tag 为 `dokodemo-door_{tag}+1`，出站 `redirect` 指回 `127.0.0.1:{port}`），与 Go 版一致。
-- 自定义 `custom_inbound.json` / `custom_outbound.json` 原样追加；`route.json` 规则追加在
-  `inboundTag:["api"] -> outboundTag:"api"` 规则之后。
-- **差异**：Go 版节点信息变化时在进程内 `RemoveInbound`/`AddInbound` 热切换；Rust 版重建
-  `config.json` 并**重启 xray 进程**，随后通过 gRPC 重新注册所有节点的用户、重建 limiter 与规则。
-  这会让该次重启时所有节点上的现有连接断开一次。
+```bash
+cd xrayr-rs
+cargo build --release
+# 产物：target/release/xrayr（Windows 为 xrayr.exe）
+```
 
-### 3.2 动态用户管理（gRPC）
+说明：
 
-Xray-core v1.8.20 的 `HandlerService` 没有 `AddUser/RemoveUser` RPC，Go 版是在进程内直接调用
-`proxy.UserManager`。Rust 版通过 v1.8.20 提供的：
-
-- `AlterInbound(tag, TypedMessage{type:"xray.app.proxyman.command.AddUserOperation", value:AddUserOperation{user}})`
-- `AlterInbound(tag, TypedMessage{type:"xray.app.proxyman.command.RemoveUserOperation", value:RemoveUserOperation{email}})`
-
-完成增删用户。消息定义见 `src/xray/proto.rs`（按 Xray-core v1.8.20 proto 手写 prost 结构体，无需
-protoc / build.rs）。支持账号类型：`vmess.Account`、`vless.Account`（含 flow）、`trojan.Account`、
-`shadowsocks.Account`（CipherType 枚举值与 1.8.20 一致：AES-128-GCM=5 … NONE=9）、
-`shadowsocks_2022.User`。V2board 面板的 SS2022 密钥截断/重编码逻辑（`checkShadowsocksPassword`）与
-Go 版一致。
-
-用户 email 统一为 `{inboundTag}|{email}|{uid}`，流量计数器名为
-`user>>>{email}>>>traffic>>>uplink|downlink`。
-
-### 3.3 流量统计与上报
-
-- 读取：`StatsService.GetStats{name, reset:false}`；上报成功后对同一计数器调用 `reset:true` 清零
-  （对应 Go 版 `getTraffic` + `resetTraffic`，上报失败时不清零，语义一致）。
-- 节点状态上报、在线 IP 上报、非法行为上报按各面板客户端原有逻辑执行（例如 SSPanel 仅在版本
-  `< 2023.2` 时 POST `/mod_mu/nodes/{id}/info` 上报负载）。
-
-### 3.4 访问日志（替代 dispatcher hook）
-
-Go 版在自定义 dispatcher 里拿到每个连接的 `(sourceIP, destination, email)`。Rust 版强制生成访问日志
-（`Log.AccessPath`，未配置则用 `<配置目录>/access.log`），`common/accesslog.rs` 从文件末尾开始 tail
-（200ms 轮询，处理截断/轮转），解析 `accepted` 行得到 `src_ip`、`tcp|udp:host:port`、入站/出站 tag
-与 `email`，广播给 limiter 与规则管理。
-
-### 3.5 设备限制、在线 IP、限速与自动限速
-
-- **在线 IP**：以 `(email -> ip -> last_seen)` 维护，窗口为 `max(UpdatePeriodic)*2` 秒（最少 60 秒），
-  `get_online_device` 取窗口内记录并清理离线用户的限速桶，供 `ReportNodeOnlineUsers` 上报。
-- **本地设备限制**：`device_limit > 0` 时，新 IP 使在线数达到上限则拒绝计入并打印
-  `Devices reach the limit` 告警（与 Go 版判定等价）。
-- **全局设备限制**：`GlobalDeviceLimitConfig.Enable` 时使用链式缓存（本地带过期时间的 map + Redis
-  `GET/SETEX`，支持 `tcp`/`unix`、`AUTH`、`SELECT`），key 与 Go 版一致（把 email 中的入站 tag 替换为
-  deviceLimit）。Redis 不可用时自动退化为仅本地缓存并记录错误。
-- **限速**：`determine_rate(node, user)` 与 Go 版逐分支一致；`TokenBucket` 容量=速率（字节/秒），
-  `update_inbound_limiter` 时同步 `set_rate` 或删除桶。
-- **自动限速**：完整移植 `userInfoMonitor` 中的状态机——`Limit`（Mbps）阈值判断、`WarnTimes`
-  连续超速警告、`LimitSpeed`/`LimitDuration` 生效与到期恢复，并更新 limiter。
-- **差异（重要）**：stock xray-core 没有“按用户/按连接限速”和“连接建立时按设备数/审计规则直接拒绝”
-  的能力（这些是 Go 版内嵌定制 dispatcher 的 `RateWriter` 与 `RuleManager.Detect` 实现的）。
-  Rust 版在控制面完整实现并记录了这些判定（设备超限告警、限速桶速率、自动限速状态），但**不会**
-  在数据面丢包或断开连接。如需真正的数据面限速/拦截，请在服务器上用 `tc`/`nftables` 按来源 IP 处理，
-  或依赖面板侧踢下线。这是外置核心架构的固有限制，已在 README 明确说明。
-
-### 3.6 审计规则
-
-- 规则来源：本地 `ApiConfig.RuleListPath`（每行一个正则，id=-1）+ 面板 API（SSPanel
-  `/mod_mu/func/detect_rules`、PMpanel `/api/rules`、Proxypanel `/api/{kind}/v1/nodeRule/{id}`、
-  V2Board/GoV2Panel `routes` 中 `action=block` 的 `match` 以 `|` 连接、V2RaySocks
-  `routing.rules[1].domain` 去掉 `regexp:` 前缀）。
-- 命中判定：用访问日志里的 `tcp|udp:host:port` 字符串匹配正则（与 Go 版 `destination.String()` 一致），
-  从 email 末段解析 UID，按 `(uid, rule_id)` 去重，由 `user_monitor` 取出并调用 `ReportIllegal`。
-- **差异**：同 3.5，命中后只上报不阻断连接。
-
-### 3.7 TLS 证书（ACME）
-
-- `CertMode: file`：直接使用 `CertFile`/`KeyFile`（相对路径按配置目录解析）。
-- `CertMode: http`：HTTP-01，内置临时 HTTP 服务器（`ACME_HTTP_BIND`，默认 `0.0.0.0:80`）。
-- `CertMode: dns`：DNS-01，`Provider` 支持：
-  - `cloudflare`：`CLOUDFLARE_DNS_API_TOKEN`（或 `CF_API_TOKEN`），自动查找 zone、创建/删除 TXT 记录；
-  - `alidns`/`aliyun`：`ALICLOUD_ACCESS_KEY` + `ALICLOUD_SECRET_KEY`（HMAC-SHA1 RPC 签名，
-    `DescribeDomainRecords`/`AddDomainRecord`/`DeleteDomainRecord`）；
-  - `exec`/`manual`/`hook`：调用 `DNS_HOOK` 命令。
-  - 记录创建后用 DoH（`cloudflare-dns.com/dns-query`）轮询确认 TXT 生效（最多 90 秒；DoH 不可达时记录
-    告警并继续）。
-- 账户密钥为 P-256（ES256），PKCS#8 存储在 `cert/accounts/<email>.json`；证书私钥为 P-256，PKCS#8 PEM，
-  存为 `cert/certificates/<domain>.key`，证书链存为 `<domain>.crt`（与 lego 的目录布局兼容）。
-- 续期：`cert_monitor` 每 `UpdatePeriodic * 60` 秒检查一次，剩余有效期 ≤ 30 天则重新签发覆盖文件
-  （xray 会热加载证书文件）。
-- **差异**：`CertMode: tls`（TLS-ALPN-01）需要能提供自定义 ALPN 证书的 TLS 服务端，纯 Rust 依赖下未
-  实现，会返回明确错误并提示改用 `http`/`dns`/`file`。lego 的数十种 DNS provider 未逐一移植，只保留了
-  最常用的 Cloudflare、阿里云以及通用 exec hook。
-
-### 3.8 配置解析与热重载
-
-- 与 Go 版一致：YAML 键大小写不敏感（先递归小写化所有 key 再反序列化），`ConnectionConfig`、
-  `ControllerConfig` 各字段缺省时回退到默认值（`ListenIP/SendIP=0.0.0.0`、`UpdatePeriodic=60`、
-  `DNSType=AsIs`、`Handshake=4/ConnIdle=30/UplinkOnly=2/DownlinkOnly=4/BufferSize=64` 等）。
-- 热重载：每 1 秒比较配置文件 mtime，变化后（距上次重载 ≥ 3 秒）关闭旧 `App`（停止任务、结束 xray），
-  重新加载配置并启动新 `App`。
-
-### 3.9 面板客户端细节
-
-- 所有客户端都保留原实现的重试次数（3 次）、超时（`ApiConfig.Timeout`，默认 5 秒）、ETag/`If-None-Match`
-  与 `304 -> NotModified` 语义，以及各面板特有的查询参数/请求头：
-  - SSPanel：`key`+`muKey` 查询参数；按 `version < 2021.11` 或 `DisableCustomConfig` 走旧 `server`
-    字符串解析（V2ray/Trojan/Shadowsocks/Shadowsocks-Plugin），否则解析 `custom_config`（含 REALITY）；
-    用户列表按 `alive_ip` 与上次在线数修正设备限制；规则/用户/节点分别使用 `node/users/rules` ETag。
-  - NewV2board/V2board：`node_id/node_type/token` 参数；`node_type` 在 `V2ray+EnableVless` 时为 `vless`；
-    兼容 `networkSettings` 与 `network_settings`；`tls=2` 解析为 REALITY；`routes` 中 `block`/`dns`。
-  - PMpanel：`key` 请求头；`ret==200` 成功；`PostData` 的 `users/onlines` 字段保持与 Go 一致（含 null）。
-  - Proxypanel：`key`+`timestamp` 请求头；`status=="success"` 成功；`nodeRule` 仅 `mode=="reject"` 且
-    `type=="reg"` 生效；`ReportIllegal` 逐条 POST `trigger`。
-  - V2RaySocks：直接请求 `ApiHost` 根路径，`act` 区分 `config/user/submit/nodestatus/onlineusers`；
-    用户字段按 `shadowsocks_user`/`trojan_user`/`v2ray_user` 解析；规则取自 config 响应
-    `routing.rules[1].domain`。
-  - GoV2Panel：`node_id/node_type/token` 参数；`port` 字符串转数字；流量上报按 Go 的
-    `api.UserTraffic` 结构体字段名（`UID/Email/Upload/Download`）序列化。
-  - BunPanel：`serverId/nodeType/token` 参数；响应 `statusCode==200`；`datas` 解析节点/用户；同样实现
-    `onlineIp` 设备数修正。
-- `ApiConfig.ApiHost` 末尾的 `/` 会被去掉，避免拼接出 `//mod_mu/...`。
+- HTTP 客户端使用 `reqwest` + `native-tls`（Windows 走 schannel，不需要 C 编译器；Linux 构建需要
+  `pkg-config` 与 `libssl-dev`；macOS 使用 Security 框架）。
+- `Cargo.toml` 对 `tokio`、`reqwest`、`clap`、`native-tls` 等依赖做了精确版本锁定，避开
+  `windows-sys >= 0.60` / `windows-link` 的 `raw-dylib` 对 MinGW 组件的依赖；锁定后 Windows GNU 工具链
+  无需 C 编译器即可 `cargo build`。
+- ACME、x25519、P-256 签名、CSR 生成全部为纯 Rust 实现（`p256`、`x25519-dalek`、`sha2`、`hmac`、
+  `x509-parser`）。
+- 发布多平台资产时使用 `--locked` 构建，锁文件见 [`Cargo.lock`](Cargo.lock)。
 
 ---
 
-## 4. 测试
+## 10. 测试
 
 ```bash
 # 单元测试（配置、7 个面板解析、入站/出站/用户构建、xray 配置生成、
@@ -348,41 +358,71 @@ cargo test --features test-utils --test runtime_smoke -- --nocapture
 ```
 
 `fake-xray`（`src/bin/fake_xray.rs`）只在 `test-utils` feature 下编译，不会进入正式二进制。
+当前结果：**52 个单元测试 + 2 个 gRPC 集成测试 + 1 个全链路冒烟测试全部通过**。
 全链路测试覆盖：节点/用户拉取 → 生成 `config.json` → 启动 xray → gRPC `AddUser` → 流量统计读取/上报/清零 →
 访问日志解析 → 在线 IP 上报 → 审计规则命中上报。
 
 ---
 
-## 5. 目录结构
+## 11. 项目结构
 
 ```
 xrayr-rs/
 ├── Cargo.toml / Cargo.lock
 ├── Dockerfile
+├── LICENSE                     # MPL-2.0
 ├── README.md
+├── PROJECT.md                  # 详细设计与实现文档
+├── install.sh                  # Linux 管理脚本
+├── .github/workflows/release.yml
 ├── config/                     # 示例配置（与上游 release/config 一致，含 geoip.dat/geosite.dat）
 │   ├── config.yml.example
-│   ├── custom_inbound.json / custom_outbound.json / dns.json / route.json / rulelist
-└── src/
-    ├── main.rs                 # CLI、日志、热重载循环
-    ├── lib.rs
-    ├── config.rs               # 配置模型、大小写不敏感解析、默认值
-    ├── runtime.rs              # App：编排、xray 生命周期、访问事件分发、节点变化重载
-    ├── api/                    # 面板 API 客户端（7 个实现 + mod.rs）
-    ├── xray/                   # config_gen / inbound / outbound / user / proto / grpc / 进程管理
-    ├── service/controller.rs   # 节点/用户/证书监控与上报
-    ├── common/                 # accesslog / limiter / rule / redis_mini / serverstatus
-    └── cert/                   # acme / der / dns / mod（CertManager）
+│   └── custom_inbound.json / custom_outbound.json / dns.json / route.json / rulelist
+├── src/
+│   ├── main.rs                 # CLI、日志、热重载循环
+│   ├── lib.rs
+│   ├── config.rs               # 配置模型、大小写不敏感解析、默认值
+│   ├── runtime.rs              # App：编排、xray 生命周期、访问事件分发、节点变化重载
+│   ├── api/                    # 面板 API 客户端（7 个实现 + mod.rs）
+│   ├── xray/                   # config_gen / inbound / outbound / user / proto / grpc / 进程管理
+│   ├── service/controller.rs   # 节点/用户/证书监控与上报
+│   ├── common/                 # accesslog / limiter / rule / redis_mini / serverstatus
+│   └── cert/                   # acme / der / dns / mod（CertManager）
+└── tests/
+    ├── grpc_roundtrip.rs
+    └── runtime_smoke.rs
 ```
 
-## 6. 已知差异一览
+---
 
-| 项 | Go 版 | Rust 版 |
-| --- | --- | --- |
-| xray-core | 内嵌（含定制 mydispatcher） | 外置 `xray` 进程 + gRPC |
-| 节点配置变更 | 进程内热增删入站 | 重建 `config.json` 并重启 xray，重注册所有用户 |
-| 数据面按用户限速 / 设备超限拒绝 / 规则阻断 | dispatcher 内直接生效 | 控制面完整判定与记账，数据面不阻断（需 tc/nftables 或面板侧） |
-| 证书 TLS-ALPN-01 (`CertMode: tls`) | lego 支持 | 未实现，返回明确错误 |
-| DNS-01 provider | lego 全部 provider | cloudflare / alidns / exec hook |
-| 在线 IP 语义 | 每个上报周期重置一次 | 滑动窗口（`2×UpdatePeriodic`，最少 60 秒） |
-| 依赖版本 | Go modules | 为兼容无 C 编译器环境锁定部分 crate 版本（见 `Cargo.toml`） |
+## 12. 常见问题
+
+**Q：为什么还需要单独准备 xray-core？**
+A：Rust 版采用外置核心架构，不内嵌 xray-core。Linux 一键安装脚本会自动下载；其他平台请手动提供
+v1.8.20 及以上的 `xray` 并通过 `--xray` 或 `XRAY_BIN` 指定。
+
+**Q：配置了限速 / 设备限制 / 审计规则，为什么没有在数据面生效？**
+A：stock xray-core 不支持 Go 版定制 dispatcher 的按用户限速和连接级拒绝。Rust 版在控制面完整判定、
+记账并上报，但不会丢包或断连；如需真正生效，请在服务器上用 `tc`/`nftables` 按来源 IP 处理，或依赖面板侧
+踢下线。
+
+**Q：节点信息变化时会断线吗？**
+A：会短暂断开一次。节点变化时 Rust 版会重建 `config.json` 并重启 xray，随后重新注册所有节点用户；
+这是外置核心架构与 Go 版进程内热切换的主要差异。
+
+**Q：`install.sh` 可以在 Docker 里用吗？**
+A：不可以。脚本面向宿主机（systemd / SysV init）。容器部署请参考 `Dockerfile` 或自行编写编排。
+
+**Q：Release 页面没有 Packages？**
+A：本项目发布的是 Releases 页面下的二进制资产，不使用 GitHub Packages（容器镜像 / 包注册表）。
+
+**Q：`CertMode: tls`（TLS-ALPN-01）为什么报错？**
+A：纯 Rust 依赖下未实现 TLS-ALPN-01，请改用 `http`、`dns` 或 `file` 模式。
+
+---
+
+## 13. 许可证与致谢
+
+- 本项目基于 [Mozilla Public License 2.0](LICENSE) 发布。
+- 设计、配置结构与行为参考 [XrayR](https://git.ftpd.top/subgate/XrayR)（Go 版，0.9.4）。
+- 数据面依赖 [Xray-core](https://github.com/XTLS/Xray-core)（v1.8.20 及以上）。
