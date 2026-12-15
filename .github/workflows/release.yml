@@ -50,7 +50,7 @@ jobs:
           - name: macos-arm64
             kind: native
             target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             asset: xrayr-darwin-arm64
     steps:
       - uses: actions/checkout@v4
@@ -69,14 +69,14 @@ jobs:
 
       - name: Build
         if: matrix.kind == 'native'
-        run: cargo build --release --locked --bin xrayr
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin xrayr
 
       - name: Package
         if: matrix.kind == 'native'
         shell: bash
         run: |
           mkdir -p dist
-          src="target/release/xrayr"
+          src="target/${{ matrix.target }}/release/xrayr"
           if [ -f "${src}.exe" ]; then src="${src}.exe"; fi
           cp "$src" "dist/${{ matrix.asset }}"
           chmod +x "dist/${{ matrix.asset }}"
@@ -89,7 +89,7 @@ jobs:
             dpkg --add-architecture armhf
             apt-get update
             apt-get install -y --no-install-recommends \
-              ca-certificates curl gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+              ca-certificates curl build-essential gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
               pkg-config libssl-dev:armhf
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
             . /root/.cargo/env
