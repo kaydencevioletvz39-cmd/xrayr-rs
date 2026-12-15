@@ -69,6 +69,29 @@ cp config/config.yml.example config/config.yml
 | `ACME_HTTP_BIND` | HTTP-01 挑战监听地址，默认 `0.0.0.0:80` |
 | `DNS_HOOK` | `Provider: exec` 时执行的命令：`<hook> present <fqdn> <value>` / `<hook> cleanup <fqdn> <value>` |
 
+### 1.4 Linux 管理脚本（`install.sh`）
+
+`install.sh` 是面向宿主机（systemd，缺省时回退 SysV init）的安装与运维脚本，**不适用于 Docker**。
+
+```bash
+# 交互菜单（安装后也可用 /usr/local/XrayR/install.sh 运行）
+bash <(curl -Ls https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-rs/main/install.sh)
+
+# 非交互
+bash install.sh install          # 安装 xrayr + xray-core + 默认配置，写入并启用服务
+bash install.sh update           # 仅替换 xrayr 二进制（配置保留）
+bash install.sh restart          # start / stop / restart / status / log
+bash install.sh enable           # 设置开机自启；disable 取消
+bash install.sh uninstall        # 卸载（--purge 同时删除 /etc/XrayR）
+```
+
+- 安装位置：程序 `/usr/local/XrayR/xrayr`，配置 `/etc/XrayR/`，服务名 `xrayr`。
+- 二进制来源优先级：`XRAYR_BIN`（`--local <path>`）→ 仓库内 `target/release/xrayr` →
+  GitHub Release 资产 `xrayr-linux-{amd64,arm64,armv7}` → 自动从源码 `cargo build --release`。
+- xray-core：不存在时自动下载 `Xray-linux-*.zip` 到 `/usr/local/bin/xray`（`XRAY_VERSION` 可覆盖，默认 1.8.20）。
+- 菜单项：修改配置、安装/更新/卸载、启动/停止/重启、查看状态与日志、设置/取消开机自启、查看版本、升级维护脚本；
+  菜单底部实时显示 `XrayR状态` 与 `是否开机自启`。
+
 ---
 
 ## 2. 架构与数据流
