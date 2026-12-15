@@ -88,6 +88,7 @@ bash install.sh uninstall        # 卸载（--purge 同时删除 /etc/XrayR）
 - 安装位置：程序 `/usr/local/XrayR/xrayr`，配置 `/etc/XrayR/`，服务名 `xrayr`。
 - 二进制来源优先级：`XRAYR_BIN`（`--local <path>`）→ 仓库内 `target/release/xrayr` →
   GitHub Release 资产 `xrayr-linux-{amd64,arm64,armv7}` → 自动从源码 `cargo build --release`。
+  推送 `v*` 标签会触发 `.github/workflows/release.yml` 构建并发布这三个资产。
 - xray-core：不存在时自动下载 `Xray-linux-*.zip` 到 `/usr/local/bin/xray`（`XRAY_VERSION` 可覆盖，默认 1.8.20）。
 - 菜单项：修改配置、安装/更新/卸载、启动/停止/重启、查看状态与日志、设置/取消开机自启、查看版本、升级维护脚本；
   菜单底部实时显示 `XrayR状态` 与 `是否开机自启`。
