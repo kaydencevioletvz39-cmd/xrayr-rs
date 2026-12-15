@@ -1,0 +1,189 @@
+//! XrayR-rs entry point: CLI (`version`, `x25519`, default run) and config hot-reload loop.
+
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::EnvFilter;
+use xrayr::config::PanelConfig;
+use xrayr::runtime::App;
+
+pub const VERSION: &str = "0.9.4";
+pub const CODENAME: &str = "XrayR";
+pub const INTRO: &str = "A Xray backend that supports many panels";
+
+#[derive(Parser, Debug)]
+#[command(name = "XrayR", about = INTRO, disable_version_flag = true)]
+struct Cli {
+    /// Config file for XrayR.
+    #[arg(short = 'c', long = "config", global = true)]
+    config: Option<String>,
+    /// Path to the xray-core binary (default: $XRAY_BIN or `xray` from PATH).
+    #[arg(long = "xray", global = true)]
+    xray: Option<String>,
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Print current version of XrayR
+    Version,
+    /// Generate key pair for x25519 key exchange
+    X25519 {
+        /// Input private key (base64.RawURLEncoding)
+        #[arg(short = 'i', long = "input")]
+        input: Option<String>,
+    },
+}
+
+fn show_version() {
+    println!("{} {} ({}) [rust]", CODENAME, VERSION, INTRO);
+}
+
+fn run_x25519(input: Option<&str>) -> Result<(), String> {
+    use base64::Engine;
+    let mut private = [0u8; 32];
+    match input {
+        Some(s) if !s.is_empty() => {
+            let p = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(s)
+                .map_err(|e| format!("invalid private key: {}", e))?;
+            if p.len() != 32 {
+                return Err("invalid private key".into());
+            }
+            private.copy_from_slice(&p);
+        }
+        _ => {
+            use rand::RngCore;
+            rand::thread_rng().fill_bytes(&mut private);
+        }
+    }
+    // Clamp like curve25519.X25519 does.
+    private[0] &= 248;
+    private[31] &= 127;
+    private[31] |= 64;
+    let secret = x25519_dalek::StaticSecret::from(private);
+    let public = x25519_dalek::PublicKey::from(&secret);
+    println!(
+        "Private key: {}\nPublic key: {}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(private),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes())
+    );
+    Ok(())
+}
+
+struct LogHandle(tracing_subscriber::reload::Handle<EnvFilter, tracing_subscriber::Registry>);
+
+fn init_logging() -> LogHandle {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let (layer, handle) = tracing_subscriber::reload::Layer::new(filter);
+    tracing_subscriber::registry()
+        .with(layer)
+        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .init();
+    LogHandle(handle)
+}
+
+fn apply_log_level(handle: &LogHandle, config: &PanelConfig) {
+    let level = match config.log_level().to_lowercase().as_str() {
+        "debug" => "debug",
+        "info" => "info",
+        "warning" | "warn" => "warn",
+        "error" => "error",
+        // "none" only silences xray-core's own logger; XrayR keeps informational logs.
+        _ => "info",
+    };
+    let _ = handle.0.modify(|f| *f = EnvFilter::new(level));
+}
+
+fn resolve_xray_bin(cli: Option<String>) -> PathBuf {
+    if let Some(p) = cli {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(p) = std::env::var("XRAY_BIN") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    PathBuf::from(if cfg!(windows) { "xray.exe" } else { "xray" })
+}
+
+fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+async fn run_app(cli_config: Option<String>, xray_opt: Option<String>, log_handle: &LogHandle) -> Result<(), String> {
+    let config_path = PathBuf::from(cli_config.unwrap_or_else(|| "config.yml".into()));
+    let config_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    // Parity with cmd/root.go: expose config location for xray/lego compatible tooling.
+    std::env::set_var("XRAY_LOCATION_ASSET", &config_dir);
+    std::env::set_var("XRAY_LOCATION_CONFIG", &config_dir);
+
+    let xray_bin = resolve_xray_bin(xray_opt);
+    show_version();
+
+    let config = PanelConfig::load(&config_path).map_err(|e| e.to_string())?;
+    apply_log_level(log_handle, &config);
+    let mut app = App::start(config, xray_bin.clone()).await?;
+
+    let mut last_mtime = file_mtime(&config_path);
+    let mut last_reload = Instant::now() - Duration::from_secs(10);
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("Received interrupt signal, shutting down");
+                break;
+            }
+            _ = ticker.tick() => {
+                let mtime = file_mtime(&config_path);
+                if mtime != last_mtime {
+                    last_mtime = mtime;
+                    // Discard changes that arrive within 3 seconds of the previous reload.
+                    if last_reload.elapsed() >= Duration::from_secs(3) {
+                        last_reload = Instant::now();
+                        tracing::info!("Config file changed: {}, reloading", config_path.display());
+                        app.shutdown().await;
+                        let new_config = PanelConfig::load(&config_path).map_err(|e| e.to_string())?;
+                        apply_log_level(log_handle, &new_config);
+                        app = App::start(new_config, xray_bin.clone()).await?;
+                    }
+                }
+            }
+        }
+    }
+    app.shutdown().await;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    let log_handle = init_logging();
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Commands::Version) => show_version(),
+        Some(Commands::X25519 { input }) => {
+            if let Err(e) = run_x25519(input.as_deref()) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        }
+        None => {
+            if let Err(e) = run_app(cli.config, cli.xray, &log_handle).await {
+                tracing::error!("{}", e);
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+}
