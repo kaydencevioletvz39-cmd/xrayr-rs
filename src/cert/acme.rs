@@ -117,7 +117,7 @@ impl AcmeAccount {
     pub async fn load_or_create(storage_dir: &Path, email: &str, directory_url: &str) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .user_agent("XrayR-rs/0.9.4")
+            .user_agent("XrayR-rs/0.9.5")
             .build()
             .map_err(|e| format!("build http client failed: {}", e))?;
         let directory = Self::fetch_directory(&http, directory_url).await?;

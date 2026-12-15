@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20windows%20%7C%20macos-informational)](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases)
 
-**多面板 Xray-core 后端管理框架 · Rust 重写版 · 版本 0.9.4**
+**多面板 Xray-core 后端管理框架 · Rust 重写版 · 版本 0.9.5**
 
 XrayR-rs 是 [XrayR 0.9.4](https://git.ftpd.top/subgate/XrayR)（Go 版）的 Rust 重写实现。它在保持与上游相同的
 `config.yml` 配置结构、7 种面板 API 协议（V2board 协议同时兼容 Xboard）、入站 tag 规则和证书目录布局的前提下，将原本内嵌在进程中的
@@ -234,7 +234,7 @@ cp config/config.yml.example config/config.yml
 ### 5.4 命令行
 
 ```bash
-xrayr version                    # 输出：XrayR 0.9.4 (A Xray backend that supports many panels) [rust]
+xrayr version                    # 输出：XrayR 0.9.5 (A Xray backend that supports many panels) [rust]
 xrayr x25519                     # 生成 REALITY 密钥对
 xrayr x25519 -i <base64url私钥>
 xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray

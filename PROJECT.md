@@ -2,7 +2,7 @@
 
 > 用 Rust 对 [XrayR 0.9.4](https://git.ftpd.top/subgate/XrayR)（Go 版）的完整重写。
 > 代码规模：**32 个 Rust 源文件 / 9,700 行**；52 个单元测试 + 2 个 gRPC 集成测试 + 1 个全链路冒烟测试全部通过。
-> 文档版本：2026-12-15　对应代码：`E:\xrayr\xrayr-rs`（v0.9.4）
+> 文档版本：2026-12-15　对应代码：`E:\xrayr\xrayr-rs`（v0.9.5）
 
 ---
 
@@ -645,7 +645,7 @@ cp config/config.yml.example config/config.yml
 ### 10.4 其他已验证项
 
 - `xrayr x25519 -i <RFC 7748 Alice 私钥 Base64URL>` 输出公钥与 RFC 7748 测试向量一致。
-- `xrayr version` 输出 `XrayR 0.9.4 (A Xray backend that supports many panels) [rust]`。
+- `xrayr version` 输出 `XrayR 0.9.5 (A Xray backend that supports many panels) [rust]`。
 - 缺失配置文件、非法私钥等错误路径返回明确错误信息。
 - 全目标 `cargo check --all-targets`（含 `--features test-utils`）零警告。
 
@@ -696,7 +696,7 @@ cp config/config.yml.example config/config.yml
 
 | 名称 | 值 |
 | --- | --- |
-| 版本 | `0.9.4`（`XrayR 0.9.4 (A Xray backend that supports many panels) [rust]`） |
+| 版本 | `0.9.5`（`XrayR 0.9.5 (A Xray backend that supports many panels) [rust]`） |
 | SS2022 方法 | `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` |
 | CipherType 枚举 | UNKNOWN=0, AES_128_GCM=5, AES_256_GCM=6, CHACHA20_POLY1305=7, XCHACHA20_POLY1305=8, NONE=9 |
 | gRPC 路径 | `/xray.app.proxyman.command.HandlerService/AlterInbound`、`/xray.app.stats.command.StatsService/GetStats`、`/xray.app.log.command.LoggerService/RestartLogger` |

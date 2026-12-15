@@ -1,6 +1,6 @@
 [package]
 name = "xrayr"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2021"
 description = "Rust rewrite of XrayR - a multi-panel Xray-core backend manager"
 license = "MPL-2.0"
