@@ -1,10 +1,10 @@
 # XrayR-rs
 
 [![Release](https://img.shields.io/github/v/release/kaydencevioletvz39-cmd/xrayr-rs?display_name=tag)](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases)
-[![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](../../LICENSE)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20windows%20%7C%20macos-informational)](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases)
 
-[简体中文](README.md) | [English](README.en.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Deutsch](README.de.md) | [Español](README.es.md)
+[简体中文](../../README.md) | [English](README.en.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Deutsch](README.de.md) | [Español](README.es.md)
 
 **Framework de gestion de backends Xray-core multi-panneaux · Réécriture en Rust · Version 0.9.5**
 
@@ -71,7 +71,7 @@ Les binaires précompilés sont publiés sur la page [Releases](https://github.c
 | macOS | amd64 (Intel) | `xrayr-darwin-amd64` |
 | macOS | arm64 (Apple Silicon) | `xrayr-darwin-arm64` |
 
-Pousser un tag `v*` déclenche [`.github/workflows/release.yml`](.github/workflows/release.yml), qui compile et
+Pousser un tag `v*` déclenche [`.github/workflows/release.yml`](../../.github/workflows/release.yml), qui compile et
 publie les fichiers ci-dessus sur les runners natifs de chaque plateforme.
 
 > XrayR-rs n'embarque pas xray-core. Le script d'installation Linux télécharge et installe xray-core automatiquement ;
@@ -217,7 +217,7 @@ cp config/config.yml.example config/config.yml
 ```
 
 `config.yml` est entièrement compatible avec XrayR 0.9.4 en amont (clés insensibles à la casse, conversion faible
-des scalaires). Voir l'exemple [`config/config.yml.example`](config/config.yml.example).
+des scalaires). Voir l'exemple [`config/config.yml.example`](../../config/config.yml.example).
 
 ### 5.3 Exécution
 
@@ -255,7 +255,7 @@ xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray
 
 ### 5.5 Docker
 
-Le dépôt fournit un [`Dockerfile`](Dockerfile) (deux étapes : compilation `rust:1.83-bookworm` → exécution
+Le dépôt fournit un [`Dockerfile`](../../Dockerfile) (deux étapes : compilation `rust:1.83-bookworm` → exécution
 `debian:bookworm-slim`, télécharge automatiquement xray-core 1.8.20, point d'entrée
 `xrayr -c /etc/XrayR/config.yml`). Le script de gestion `install.sh` cible l'hôte et n'est pas prévu pour Docker.
 
@@ -309,7 +309,7 @@ VMess/VLESS/Trojan/Shadowsocks) :
 
 ## 6. Référence de configuration
 
-La référence complète des champs se trouve dans la section 6 de [`PROJECT.md`](PROJECT.md) (en chinois). Champs de
+La référence complète des champs se trouve dans la section 6 de [`PROJECT.md`](../../PROJECT.md) (en chinois). Champs de
 haut niveau courants :
 
 | Champ | Type | Défaut | Description |
@@ -424,7 +424,7 @@ Remarques :
 - ACME, x25519, la signature P-256 et la génération de CSR sont entièrement en Rust (`p256`, `x25519-dalek`,
   `sha2`, `hmac`, `x509-parser`).
 - Les fichiers multi-plateformes sont compilés avec `--locked` ; le fichier de verrouillage est
-  [`Cargo.lock`](Cargo.lock).
+  [`Cargo.lock`](../../Cargo.lock).
 
 ---
 
@@ -459,7 +459,7 @@ xrayr-rs/
 ├── Dockerfile
 ├── LICENSE                     # MPL-2.0
 ├── README.md                   # chinois simplifié
-├── README.en.md / README.fr.md / README.it.md / README.de.md / README.es.md
+├── docs/readme/                # README.en.md / README.fr.md / README.it.md / README.de.md / README.es.md
 ├── PROJECT.md                  # documentation détaillée de conception et d'implémentation (chinois)
 ├── install.sh                  # script de gestion Linux
 ├── .github/workflows/release.yml
@@ -518,7 +518,7 @@ R : TLS-ALPN-01 n'est pas implémenté avec les dépendances Rust pures ; utilis
 
 ## 13. Licence et remerciements
 
-- Publié sous la [Mozilla Public License 2.0](LICENSE).
+- Publié sous la [Mozilla Public License 2.0](../../LICENSE).
 - Conception, structure de configuration et comportement inspirés de [XrayR](https://git.ftpd.top/subgate/XrayR)
   (Go, 0.9.4).
 - Le plan de données s'appuie sur [Xray-core](https://github.com/XTLS/Xray-core) (v1.8.20 ou ultérieur).

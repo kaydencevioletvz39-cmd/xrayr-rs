@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20windows%20%7C%20macos-informational)](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases)
 
-[简体中文](README.md) | [English](README.en.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Deutsch](README.de.md) | [Español](README.es.md)
+[简体中文](README.md) | [English](docs/readme/README.en.md) | [Français](docs/readme/README.fr.md) | [Italiano](docs/readme/README.it.md) | [Deutsch](docs/readme/README.de.md) | [Español](docs/readme/README.es.md)
 
 **多面板 Xray-core 后端管理框架 · Rust 重写版 · 版本 0.9.5**
 
@@ -432,7 +432,7 @@ xrayr-rs/
 ├── Dockerfile
 ├── LICENSE                     # MPL-2.0
 ├── README.md                   # 简体中文
-├── README.en.md / README.fr.md / README.it.md / README.de.md / README.es.md
+├── docs/readme/                # README.en.md / README.fr.md / README.it.md / README.de.md / README.es.md
 ├── PROJECT.md                  # 详细设计与实现文档
 ├── install.sh                  # Linux 管理脚本
 ├── .github/workflows/release.yml
