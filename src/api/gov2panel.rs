@@ -32,11 +32,11 @@ pub struct ServerConfig {
     pub encryption: String,
     #[serde(default, deserialize_with = "de_string")]
     pub obfs: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub obfs_settings: ObfsSettings,
     #[serde(default, deserialize_with = "de_string")]
     pub server_key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub routes: Vec<Route>,
     #[serde(default)]
     pub header: Option<Value>,
@@ -58,13 +58,13 @@ pub struct ObfsSettings {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Route {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64")]
     pub id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub r#match: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string")]
     pub action: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string")]
     pub action_value: String,
 }
 

@@ -35,7 +35,8 @@ pub fn build_user_tag(tag: &str, user: &UserInfo) -> String {
 /// V2board stores Shadowsocks 2022 keys as plain base64 in a longer field; XrayR truncates and
 /// re-encodes them. Mirrors `checkShadowsocksPassword`.
 pub fn check_shadowsocks_password(panel_type: &str, password: &str, method: &str) -> Result<String, String> {
-    if panel_type.contains("V2board") {
+    let panel_type = panel_type.to_lowercase();
+    if panel_type.contains("v2board") || panel_type.contains("xboard") {
         if password.len() < 16 {
             return Err("shadowsocks2022 key's length must be greater than 16".into());
         }
@@ -221,6 +222,9 @@ mod tests {
         let k256 = check_shadowsocks_password("V2board", pw, "2022-blake3-aes-256-gcm").unwrap();
         assert_eq!(k256, base64::engine::general_purpose::STANDARD.encode(&pw.as_bytes()[..32]));
         assert!(check_shadowsocks_password("NewV2board", "short", "2022-blake3-aes-256-gcm").is_err());
+        // Xboard uses the same SS2022 key derivation as the V2board family.
+        assert_eq!(check_shadowsocks_password("Xboard", pw, "2022-blake3-aes-256-gcm").unwrap(), k256);
+        assert_eq!(check_shadowsocks_password("xboard", pw, "2022-blake3-aes-128-gcm").unwrap(), k128);
         // Non-V2board panels pass the password through unchanged.
         assert_eq!(check_shadowsocks_password("SSpanel", pw, "2022-blake3-aes-256-gcm").unwrap(), pw);
     }

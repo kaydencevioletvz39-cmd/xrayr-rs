@@ -7,7 +7,7 @@
 **多面板 Xray-core 后端管理框架 · Rust 重写版 · 版本 0.9.4**
 
 XrayR-rs 是 [XrayR 0.9.4](https://git.ftpd.top/subgate/XrayR)（Go 版）的 Rust 重写实现。它在保持与上游相同的
-`config.yml` 配置结构、7 种面板 API 协议、入站 tag 规则和证书目录布局的前提下，将原本内嵌在进程中的
+`config.yml` 配置结构、7 种面板 API 协议（V2board 协议同时兼容 Xboard）、入站 tag 规则和证书目录布局的前提下，将原本内嵌在进程中的
 xray-core 改为**外置 `xray` 进程 + 本地 gRPC 控制**的架构：Rust 进程负责控制面（面板对接、配置生成、
 证书、用户同步、流量统计与上报、在线设备、审计规则等），xray-core 负责数据面代理转发。
 
@@ -35,7 +35,7 @@ xray-core 改为**外置 `xray` 进程 + 本地 gRPC 控制**的架构：Rust �
 
 | 分类 | 能力 |
 | --- | --- |
-| 面板类型 | SSpanel、NewV2board / V2board、PMpanel、Proxypanel、V2RaySocks、GoV2Panel、BunPanel |
+| 面板类型 | SSpanel、NewV2board / V2board / Xboard、PMpanel、Proxypanel、V2RaySocks、GoV2Panel、BunPanel |
 | 节点协议 | VMess、VLESS（含 `xtls-rprx-vision` flow）、Trojan、Shadowsocks（含 2022 多用户）、Shadowsocks-Plugin（双入站）、dokodemo-door |
 | 传输层 | tcp、ws/websocket、http/h2、grpc、quic、httpupgrade、splithttp、mkcp / domainsocket（透传） |
 | 安全层 | TLS（证书文件 / ACME）、REALITY（本地配置或面板下发）、`rejectUnknownSni`、fallback（VLESS/Trojan）、ProxyProtocol、sniffing |
@@ -228,6 +228,43 @@ xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray
 自动下载 xray-core 1.8.20，入口 `xrayr -c /etc/XrayR/config.yml`）。管理脚本 `install.sh` 面向宿主机，
 不适用于 Docker。
 
+### 5.6 对接 Xboard
+
+[Xboard](https://github.com/cedar2025/Xboard) 复用 V2board 的 `UniProxy` 接口（`/api/v1/server/UniProxy/config`、
+`/user`、`/push`）。`PanelType` 填 `Xboard` 或 `V2board` 均可，二者走同一个客户端：
+
+```yaml
+Nodes:
+  - PanelType: "Xboard"
+    ApiConfig:
+      ApiHost: "https://你的面板域名"
+      ApiKey: "Xboard 后台「系统设置 → 服务器 Token」"   # admin_setting('server_token')
+      NodeID: 12            # Xboard 节点 ID（也可填节点 code）
+      NodeType: Vless       # Vmess / Vless / Trojan / Shadowsocks
+      EnableVless: false    # NodeType: Vless 时无需开启；NodeType: V2ray + EnableVless: true 同样可用
+      VlessFlow: "xtls-rprx-vision"
+```
+
+已兼容的 Xboard 字段行为：
+
+- 节点配置里未设置的对象会以 `null` 或 `[]` 下发（如 `networkSettings`、`tls_settings`、`routes`），均按零值处理；
+- `network` 为 `null` 时按 `tcp` 处理；`network` 为 `xhttp` 时映射到 xray-core 1.8.x 的 `splithttp`；
+- 传输参数两种拼写都读：`networkSettings`（camelCase，Xboard 所有协议都用它）与 `network_settings`（snake_case，
+  V2board ≥ 1.7 的 VLESS）；`serviceName` / `service_name` 互为别名；
+- `networkSettings.host` 在 ws / httpupgrade / splithttp 上覆盖 `headers.Host`，h2 直接使用 `path` + `host`；
+- `networkSettings.acceptProxyProtocol` 按节点开启 PROXY protocol（与 `ControllerConfig.EnableProxyProtocol` 取或）；
+- `tls_settings` 直接是 REALITY 参数（`server_name` / `server_port` / `private_key` / `short_id`，没有 `dest`、`xver`），
+  `server_port` 为空时回落到 `443`；
+- `users[].device_limit`：`ApiConfig.DeviceLimit` 为 0 时使用面板的逐用户设备数，非 0 时以本地配置为准；
+- `routes[].match`（数组）用于 `block` 审计规则与 `dns` 路由，`action_value` 可为空。
+
+暂不支持（与 Go 版一致，均不影响 VMess/VLESS/Trojan/Shadowsocks 节点启动）：
+
+- Xboard 的 Hysteria / TUIC / AnyTLS / SOCKS / HTTP / Mieru / Naive 节点类型；
+- 节点级 `multiplex`、`utls`、`ech`、`custom_outbounds`、`custom_routes`、`cert_config`（证书请用本机 `CertConfig`）；
+- Shadowsocks 的 SIP003 `plugin` / `plugin_opts`（Xboard 不再下发 `obfs` / `obfs_settings`）；
+- `alivelist` / `alive` / `status` 上报（节点在线状态仍由 `/user` 拉取时的 `touchNode` 刷新，设备数由本机访问日志统计）。
+
 ---
 
 ## 6. 配置参考
@@ -250,7 +287,7 @@ xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray
 
 | 字段 | 说明 |
 | --- | --- |
-| `PanelType` | `SSpanel` / `NewV2board` / `V2board` / `PMpanel` / `Proxypanel` / `V2RaySocks` / `GoV2Panel` / `BunPanel` |
+| `PanelType` | `SSpanel` / `NewV2board` / `V2board` / `Xboard` / `PMpanel` / `Proxypanel` / `V2RaySocks` / `GoV2Panel` / `BunPanel` |
 | `ApiConfig.ApiHost` / `ApiKey` / `NodeID` / `NodeType` | 面板地址、密钥、节点 ID、节点类型（`V2ray` / `Vmess` / `Vless` / `Trojan` / `Shadowsocks` / `Shadowsocks-Plugin`） |
 | `ApiConfig.Timeout` | 请求超时秒数（0 → 5 秒），重试 3 次 |
 | `ApiConfig.EnableVless` / `VlessFlow` | 启用 VLESS 及 flow（如 `xtls-rprx-vision`） |
@@ -317,6 +354,9 @@ xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray
 | 在线 IP 语义 | 每次上报后重置 | 滑动窗口（`2×UpdatePeriodic`，最少 60 秒） |
 | 全局设备限制判定 | 允许 deviceLimit+1 个 IP | `len(ipMap) >= deviceLimit` 即拒绝新 IP（修正边界） |
 | 依赖版本 | Go modules | 为兼容无 C 编译器环境精确锁定部分 crate 版本（见 `Cargo.toml`） |
+| 面板下发对象为 `null` / `[]`（Xboard、PHP 面板） | `encoding/json` 静默忽略 | 反序列化为零值，不再因 `invalid type: null` 启动失败 |
+| VLESS 传输参数拼写 | `EnableVless` 时只读 `network_settings` | 两种拼写按是否有数据自动选择，Xboard 的 `networkSettings` 可用 |
+| 面板逐用户 `device_limit`（Xboard） | 未使用（TODO） | `ApiConfig.DeviceLimit` 为 0 时生效 |
 
 ---
 

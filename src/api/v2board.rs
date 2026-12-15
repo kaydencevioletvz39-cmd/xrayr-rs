@@ -1,4 +1,4 @@
-//! V2board / NewV2board API client. Port of `api/newV2board/v2board.go`.
+//! V2board / NewV2board / Xboard API client. Port of `api/newV2board/v2board.go`.
 
 use super::*;
 use crate::config::ApiConfig;
@@ -12,29 +12,29 @@ use std::sync::Mutex;
 pub struct ServerConfig {
     #[serde(default, deserialize_with = "de_string")]
     pub server_port: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub base_config: BaseConfig,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub routes: Vec<Route>,
     // shadowsocks
     #[serde(default, deserialize_with = "de_string")]
     pub cipher: String,
     #[serde(default, deserialize_with = "de_string")]
     pub obfs: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub obfs_settings: ObfsSettings,
     #[serde(default, deserialize_with = "de_string")]
     pub server_key: String,
     // v2ray
     #[serde(default, deserialize_with = "de_string")]
     pub network: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub network_settings: NetworkSettings,
-    #[serde(default, rename = "networkSettings")]
+    #[serde(default, rename = "networkSettings", deserialize_with = "de_null_default")]
     pub network_settings_camel: NetworkSettingsCamel,
     #[serde(default, deserialize_with = "de_string")]
     pub flow: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub tls_settings: TlsSettings,
     #[serde(default, deserialize_with = "de_i64")]
     pub tls: i64,
@@ -53,9 +53,9 @@ impl ServerConfig {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct BaseConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64")]
     pub push_interval: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64")]
     pub pull_interval: i64,
 }
 
@@ -75,26 +75,32 @@ pub struct NetworkSettings {
     pub host: String,
     #[serde(default)]
     pub headers: Option<Value>,
-    #[serde(default, rename = "serviceName", deserialize_with = "de_opt_string")]
+    /// V2board and Xboard write `serviceName`; a few forks write `service_name`.
+    #[serde(default, rename = "serviceName", alias = "service_name", deserialize_with = "de_opt_string")]
     pub service_name: Option<String>,
     #[serde(default)]
     pub header: Option<Value>,
+    /// Xboard lets a node accept the HAProxy PROXY protocol per node.
+    #[serde(default, rename = "acceptProxyProtocol", alias = "accept_proxy_protocol")]
+    pub accept_proxy_protocol: bool,
 }
 
-/// `networkSettings` uses snake_case `service_name` in some V2board forks.
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct NetworkSettingsCamel {
-    #[serde(default, deserialize_with = "de_string")]
-    pub path: String,
-    #[serde(default, deserialize_with = "de_string")]
-    pub host: String,
-    #[serde(default)]
-    pub headers: Option<Value>,
-    #[serde(default, rename = "service_name", deserialize_with = "de_opt_string")]
-    pub service_name: Option<String>,
-    #[serde(default)]
-    pub header: Option<Value>,
+impl NetworkSettings {
+    /// True when the panel sent no transport details at all, so the payload of the
+    /// other key spelling (`networkSettings` vs `network_settings`) can be used.
+    pub fn is_blank(&self) -> bool {
+        self.path.is_empty()
+            && self.host.is_empty()
+            && self.headers.as_ref().map_or(true, |v| v.is_null())
+            && self.header.as_ref().map_or(true, |v| v.is_null())
+            && self.service_name.as_deref().map_or(true, str::is_empty)
+            && !self.accept_proxy_protocol
+    }
 }
+
+/// `networkSettings` (camelCase) and `network_settings` (snake_case) carry the same
+/// payload; the alias documents which key each field was deserialized from.
+pub type NetworkSettingsCamel = NetworkSettings;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct TlsSettings {
@@ -114,13 +120,13 @@ pub struct TlsSettings {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Route {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64")]
     pub id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub r#match: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string")]
     pub action: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string")]
     pub action_value: String,
 }
 
@@ -132,6 +138,9 @@ struct User {
     uuid: String,
     #[serde(default, deserialize_with = "de_i64")]
     speed_limit: i64,
+    /// Xboard sends a per-user device limit; 0 (or absent) means "use the node default".
+    #[serde(default, deserialize_with = "de_i64")]
+    device_limit: i64,
 }
 
 pub struct ApiClient {
@@ -251,9 +260,11 @@ impl ApiClient {
     pub fn parse_v2ray_node_response(&self, s: &ServerConfig) -> NodeInfo {
         let tls = &s.tls_settings;
         let dest = if !tls.dest.is_empty() { tls.dest.clone() } else { tls.server_name.clone() };
+        // Xboard's REALITY settings leave `server_port` null; Xray needs an explicit port.
+        let reality_port = if tls.server_port.is_empty() { "443".to_string() } else { tls.server_port.clone() };
         let xver = tls.xver;
         let reality_config = RealityConfig {
-            dest: format!("{}:{}", dest, tls.server_port),
+            dest: format!("{}:{}", dest, reality_port),
             proxy_protocol_ver: xver,
             server_names: vec![tls.server_name.clone()],
             private_key: tls.private_key.clone(),
@@ -263,31 +274,33 @@ impl ApiClient {
             short_ids: vec![tls.short_id.clone()],
         };
 
-        // Vless uses `network_settings` (snake_case) in V2board >= 1.7.
+        // V2board >= 1.7 moves VLESS transport settings to snake_case `network_settings`,
+        // while V2board VMess and Xboard keep camelCase `networkSettings` for every
+        // protocol. Read whichever spelling actually carries data.
+        let snake = &s.network_settings;
+        let camel = &s.network_settings_camel;
         let ns = if self.enable_vless {
-            NetworkSettings {
-                path: s.network_settings.path.clone(),
-                host: s.network_settings.host.clone(),
-                headers: s.network_settings.headers.clone(),
-                service_name: s.network_settings.service_name.clone(),
-                header: s.network_settings.header.clone(),
-            }
+            if !snake.is_blank() { snake } else { camel }
+        } else if !camel.is_blank() {
+            camel
         } else {
-            NetworkSettings {
-                path: s.network_settings_camel.path.clone(),
-                host: s.network_settings_camel.host.clone(),
-                headers: s.network_settings_camel.headers.clone(),
-                service_name: s.network_settings_camel.service_name.clone(),
-                header: s.network_settings_camel.header.clone(),
-            }
+            snake
         };
+
+        // Xboard leaves `network` null when no transport was picked; its own node
+        // backend falls back to raw TCP.
+        let network = if s.network.is_empty() { "tcp" } else { s.network.as_str() };
 
         let mut host = String::new();
         let mut header = None;
-        match s.network.as_str() {
+        match network {
             "ws" => {
                 if let Some(h) = &ns.headers {
                     host = h.get("Host").map(json_str).unwrap_or_default();
+                }
+                // Xboard lets a top-level `host` override the Host header.
+                if !ns.host.is_empty() {
+                    host = ns.host.clone();
                 }
             }
             "tcp" => {
@@ -295,7 +308,15 @@ impl ApiClient {
                     header = Some(h.clone());
                 }
             }
-            "httpupgrade" | "splithttp" => {
+            "h2" | "http" => {
+                host = ns.host.clone();
+                if host.is_empty() {
+                    if let Some(h) = &ns.headers {
+                        host = h.get("Host").map(json_str).unwrap_or_default();
+                    }
+                }
+            }
+            "httpupgrade" | "splithttp" | "xhttp" => {
                 if let Some(h) = &ns.headers {
                     host = h.get("Host").map(json_str).unwrap_or_default();
                 }
@@ -317,7 +338,7 @@ impl ApiClient {
             node_id: self.node_id,
             port: s.port(),
             alter_id: 0,
-            transport_protocol: s.network.clone(),
+            transport_protocol: network.to_string(),
             enable_tls,
             path: ns.path.clone(),
             host,
@@ -325,6 +346,7 @@ impl ApiClient {
             vless_flow: s.flow.clone(),
             service_name: ns.service_name.clone().unwrap_or_default(),
             header,
+            accept_proxy_protocol: ns.accept_proxy_protocol,
             enable_reality,
             reality_config: Some(reality_config),
             name_server_config: parse_dns_config(s),
@@ -399,23 +421,7 @@ impl Api for ApiClient {
         }
         let mut out = Vec::with_capacity(users.len());
         for u in users {
-            let speed_limit = if self.speed_limit > 0.0 {
-                ((self.speed_limit * 1000000.0) / 8.0) as u64
-            } else {
-                ((u.speed_limit as f64 * 1000000.0) / 8.0) as u64
-            };
-            let mut info = UserInfo {
-                uid: u.id,
-                uuid: u.uuid.clone(),
-                speed_limit,
-                device_limit: self.device_limit,
-                email: format!("{}@v2board.user", u.uuid),
-                ..Default::default()
-            };
-            if self.node_type == "Shadowsocks" {
-                info.passwd = u.uuid;
-            }
-            out.push(info);
+            out.push(self.user_info(&u));
         }
         Ok(out)
     }
@@ -470,6 +476,30 @@ impl Api for ApiClient {
 
     fn debug(&self) {
         self.debug.store(true, Ordering::Relaxed);
+    }
+}
+
+impl ApiClient {
+    /// Map one panel user record onto the runtime user model.
+    fn user_info(&self, u: &User) -> UserInfo {
+        let speed_limit = if self.speed_limit > 0.0 {
+            ((self.speed_limit * 1000000.0) / 8.0) as u64
+        } else {
+            ((u.speed_limit as f64 * 1000000.0) / 8.0) as u64
+        };
+        let mut info = UserInfo {
+            uid: u.id,
+            uuid: u.uuid.clone(),
+            speed_limit,
+            // Node config wins when set; otherwise honour the panel's per-user value (Xboard).
+            device_limit: if self.device_limit > 0 { self.device_limit } else { u.device_limit },
+            email: format!("{}@v2board.user", u.uuid),
+            ..Default::default()
+        };
+        if self.node_type == "Shadowsocks" {
+            info.passwd = u.uuid.clone();
+        }
+        info
     }
 }
 
@@ -542,6 +572,207 @@ mod tests {
         assert_eq!(r.server_names, vec!["www.amazon.com"]);
         assert_eq!(r.short_ids, vec!["abcd"]);
         assert_eq!(n.vless_flow, "xtls-rprx-vision");
+    }
+
+    #[test]
+    fn parse_node_config_tolerates_null_sections() {
+        let c = ApiClient::new(cfg(false));
+        let s: ServerConfig = serde_json::from_value(json!({
+            "server_port": 443,
+            "network": "ws",
+            "network_settings": null,
+            "networkSettings": null,
+            "tls": 1,
+            "tls_settings": null,
+            "obfs_settings": null,
+            "base_config": null,
+            "routes": null
+        }))
+        .unwrap();
+        assert_eq!(s.port(), 443);
+        assert_eq!(s.network_settings.path, "");
+        assert_eq!(s.network_settings_camel.path, "");
+        assert!(s.routes.is_empty());
+        let n = c.parse_v2ray_node_response(&s);
+        assert_eq!(n.port, 443);
+        assert_eq!(n.transport_protocol, "ws");
+        assert_eq!(n.path, "");
+        assert!(n.enable_tls);
+        assert!(!n.enable_reality);
+        assert!(n.name_server_config.is_empty());
+    }
+
+    #[test]
+    fn parse_node_config_tolerates_php_empty_arrays() {
+        // PHP encodes an empty map as `[]`, which serde rejects for struct fields.
+        let c = ApiClient::new(cfg(false));
+        let s: ServerConfig = serde_json::from_value(json!({
+            "server_port": 443,
+            "network": "tcp",
+            "network_settings": [],
+            "networkSettings": [],
+            "tls": 0,
+            "tls_settings": [],
+            "obfs_settings": [],
+            "base_config": [],
+            "routes": []
+        }))
+        .unwrap();
+        assert!(s.tls_settings.server_name.is_empty());
+        assert!(s.network_settings.is_blank());
+        let n = c.parse_v2ray_node_response(&s);
+        assert_eq!(n.transport_protocol, "tcp");
+        assert!(!n.enable_tls);
+        assert!(n.name_server_config.is_empty());
+    }
+
+    #[test]
+    fn xboard_vless_reads_camel_network_settings() {
+        // Xboard always sends `networkSettings` (camelCase), even for VLESS, while the
+        // V2board >= 1.7 path reads `network_settings` when EnableVless is set.
+        let c = ApiClient::new(cfg(true));
+        let s: ServerConfig = serde_json::from_value(json!({
+            "protocol": "vless",
+            "listen_ip": "0.0.0.0",
+            "server_port": 8443,
+            "network": "ws",
+            "networkSettings": {"path": "/xboard", "headers": {"Host": "cdn.example.com"}},
+            "tls": 1,
+            "tls_settings": {
+                "server_name": "cdn.example.com",
+                "allow_insecure": false,
+                "ech": {"enabled": false, "config": null, "query_server_name": null, "key": null}
+            },
+            "flow": null,
+            "decryption": null,
+            "multiplex": null,
+            "base_config": {"push_interval": 60, "pull_interval": 60}
+        }))
+        .unwrap();
+        let n = c.parse_v2ray_node_response(&s);
+        assert_eq!(n.transport_protocol, "ws");
+        assert_eq!(n.path, "/xboard");
+        assert_eq!(n.host, "cdn.example.com");
+        assert!(n.enable_vless);
+        assert!(n.enable_tls);
+        assert!(!n.enable_reality);
+    }
+
+    #[test]
+    fn xboard_grpc_service_name_and_ws_host_override() {
+        let c = ApiClient::new(cfg(false));
+        let s: ServerConfig = serde_json::from_value(json!({
+            "server_port": "443",
+            "network": "grpc",
+            "networkSettings": {"serviceName": "grpc-svc"},
+            "tls": 1,
+            "tls_settings": {"server_name": "example.com"}
+        }))
+        .unwrap();
+        let n = c.parse_v2ray_node_response(&s);
+        assert_eq!(n.service_name, "grpc-svc");
+        assert_eq!(n.transport_protocol, "grpc");
+
+        // Some forks spell it `service_name`.
+        let s2: ServerConfig = serde_json::from_value(json!({
+            "server_port": 443,
+            "network": "grpc",
+            "networkSettings": {"service_name": "snake-svc"},
+            "tls": 1
+        }))
+        .unwrap();
+        assert_eq!(c.parse_v2ray_node_response(&s2).service_name, "snake-svc");
+
+        // Xboard allows a top-level `host` in networkSettings that overrides headers.Host.
+        let s3: ServerConfig = serde_json::from_value(json!({
+            "server_port": 443,
+            "network": "ws",
+            "networkSettings": {
+                "path": "/ws",
+                "headers": {"Host": "header.example.com"},
+                "host": "override.example.com"
+            },
+            "tls": 1
+        }))
+        .unwrap();
+        let n3 = c.parse_v2ray_node_response(&s3);
+        assert_eq!(n3.path, "/ws");
+        assert_eq!(n3.host, "override.example.com");
+    }
+
+    #[test]
+    fn xboard_reality_settings_without_dest_or_xver() {
+        // Xboard reality_settings: {server_name, server_port, public_key, private_key, short_id, allow_insecure}
+        let c = ApiClient::new(cfg(false));
+        let s: ServerConfig = serde_json::from_value(json!({
+            "protocol": "vless",
+            "server_port": 443,
+            "network": "tcp",
+            "networkSettings": null,
+            "tls": 2,
+            "flow": "xtls-rprx-vision",
+            "tls_settings": {
+                "server_name": "www.example.com",
+                "server_port": null,
+                "public_key": "PUB",
+                "private_key": "PRIV",
+                "short_id": "abcd",
+                "allow_insecure": false
+            }
+        }))
+        .unwrap();
+        let n = c.parse_v2ray_node_response(&s);
+        assert!(n.enable_reality);
+        assert_eq!(n.vless_flow, "xtls-rprx-vision");
+        let r = n.reality_config.unwrap();
+        assert_eq!(r.dest, "www.example.com:443");
+        assert_eq!(r.server_names, vec!["www.example.com"]);
+        assert_eq!(r.private_key, "PRIV");
+        assert_eq!(r.short_ids, vec!["abcd"]);
+        assert_eq!(r.proxy_protocol_ver, 0);
+    }
+
+    #[test]
+    fn xboard_null_network_and_proxy_protocol() {
+        let c = ApiClient::new(cfg(false));
+        let s: ServerConfig = serde_json::from_value(json!({
+            "protocol": "vmess",
+            "server_port": 443,
+            "network": null,
+            "networkSettings": {"acceptProxyProtocol": true},
+            "tls": 0
+        }))
+        .unwrap();
+        let n = c.parse_v2ray_node_response(&s);
+        assert_eq!(n.transport_protocol, "tcp");
+        assert!(n.accept_proxy_protocol);
+    }
+
+    #[test]
+    fn xboard_user_device_limit() {
+        let c = ApiClient::new(cfg(false));
+        let u: User = serde_json::from_value(
+            json!({"id": 5, "uuid": "u-5", "speed_limit": 0, "device_limit": 3}),
+        )
+        .unwrap();
+        let info = c.user_info(&u);
+        assert_eq!(info.uid, 5);
+        assert_eq!(info.uuid, "u-5");
+        assert_eq!(info.device_limit, 3);
+        assert_eq!(info.email, "u-5@v2board.user");
+
+        // An explicit node DeviceLimit still wins.
+        let mut c2 = ApiClient::new(cfg(false));
+        c2.device_limit = 7;
+        assert_eq!(c2.user_info(&u).device_limit, 7);
+
+        // Missing device_limit (older V2board) keeps the node default of 0.
+        let u0: User = serde_json::from_value(
+            json!({"id": 6, "uuid": "u-6", "speed_limit": 10}),
+        )
+        .unwrap();
+        assert_eq!(c.user_info(&u0).device_limit, 0);
+        assert_eq!(c.user_info(&u0).speed_limit, 10 * 1_000_000 / 8);
     }
 
     // tiny executor for async calls in sync tests

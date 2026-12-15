@@ -370,11 +370,28 @@ pub fn de_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error>
     Ok(json_bool(&v))
 }
 
+/// Panels built on PHP serialize an unset nested object as JSON `null`
+/// (e.g. `"networkSettings": null`) or as an empty array (`[]`), because PHP
+/// has a single type for lists and maps. `#[serde(default)]` only covers a
+/// missing key, so both spellings must be mapped to the type's default to
+/// match Go's `encoding/json`, which leaves the destination value untouched.
+pub fn de_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(T::default()),
+        Some(Value::Array(a)) if a.is_empty() => Ok(T::default()),
+        Some(v) => T::deserialize(v).map_err(serde::de::Error::custom),
+    }
+}
+
 /// Build the panel client matching a `PanelType` string.
 pub fn build_api(panel_type: &str, cfg: crate::config::ApiConfig) -> Result<std::sync::Arc<dyn Api>, String> {
     let api: std::sync::Arc<dyn Api> = match panel_type {
         "SSpanel" => std::sync::Arc::new(sspanel::ApiClient::new(cfg)),
-        "NewV2board" | "V2board" => std::sync::Arc::new(v2board::ApiClient::new(cfg)),
+        "NewV2board" | "V2board" | "Xboard" => std::sync::Arc::new(v2board::ApiClient::new(cfg)),
         "PMpanel" => std::sync::Arc::new(pmpanel::ApiClient::new(cfg)),
         "Proxypanel" => std::sync::Arc::new(proxypanel::ApiClient::new(cfg)),
         "V2RaySocks" => std::sync::Arc::new(v2raysocks::ApiClient::new(cfg)),
@@ -382,10 +399,29 @@ pub fn build_api(panel_type: &str, cfg: crate::config::ApiConfig) -> Result<std:
         "BunPanel" => std::sync::Arc::new(bunpanel::ApiClient::new(cfg)),
         other => {
             return Err(format!(
-                "Unsupport panel type: {} (supported: SSpanel, NewV2board, V2board, PMpanel, Proxypanel, V2RaySocks, GoV2Panel, BunPanel)",
+                "Unsupport panel type: {} (supported: SSpanel, NewV2board, V2board, Xboard, PMpanel, Proxypanel, V2RaySocks, GoV2Panel, BunPanel)",
                 other
             ))
         }
     };
     Ok(api)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiConfig;
+
+    #[test]
+    fn xboard_panel_type_builds_v2board_client() {
+        let cfg = ApiConfig { node_type: "Vless".into(), ..Default::default() };
+        let api = build_api("Xboard", cfg).expect("Xboard must be an accepted PanelType");
+        assert_eq!(api.describe().node_type, "Vless");
+        assert!(build_api("V2board", ApiConfig::default()).is_ok());
+        let err = match build_api("NoSuchPanel", ApiConfig::default()) {
+            Ok(_) => panic!("unknown panel type must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.contains("Xboard"));
+    }
 }

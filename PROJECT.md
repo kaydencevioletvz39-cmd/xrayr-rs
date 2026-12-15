@@ -47,7 +47,7 @@ Go 版把 xray-core 作为库**内嵌**进进程，并替换了默认 dispatcher
 - 通过本地 gRPC（`HandlerService` / `StatsService` / `LoggerService`）管理用户与读取统计。
 - 通过 tail 解析 xray 的 `access.log` 获取每条被接受连接的 `(src_ip, dest, inbound_tag, email)`，替代 Go 版进程内 dispatcher 钩子。
 
-对外保持兼容：相同的 `config.yml` 结构、相同的 7 种面板协议、相同的入站 tag 规则（`{NodeType}_{ListenIP}_{Port}`）、相同的证书目录布局（`cert/certificates/<domain>.crt|.key`）、相同的 CLI 子命令（`version`、`x25519`、`-c`）。
+对外保持兼容：相同的 `config.yml` 结构、相同的 7 种面板协议（V2board 协议同时兼容 Xboard，`PanelType: Xboard`）、相同的入站 tag 规则（`{NodeType}_{ListenIP}_{Port}`）、相同的证书目录布局（`cert/certificates/<domain>.crt|.key`）、相同的 CLI 子命令（`version`、`x25519`、`-c`）。
 
 ---
 
@@ -55,9 +55,9 @@ Go 版把 xray-core 作为库**内嵌**进进程，并替换了默认 dispatcher
 
 | 能力 | 实现情况 |
 | --- | --- |
-| 面板类型 | SSpanel、NewV2board / V2board、PMpanel、Proxypanel、V2RaySocks、GoV2Panel、BunPanel |
+| 面板类型 | SSpanel、NewV2board / V2board / Xboard、PMpanel、Proxypanel、V2RaySocks、GoV2Panel、BunPanel |
 | 节点协议 | VMess、VLESS（含 `xtls-rprx-vision` flow）、Trojan、Shadowsocks（含 2022 多用户）、Shadowsocks-Plugin（双入站）、dokodemo-door（SS-Plugin 回环） |
-| 传输层 | tcp、ws/websocket、http/h2、grpc、quic、httpupgrade、splithttp、mkcp/domainsocket（透传） |
+| 传输层 | tcp、ws/websocket、http/h2、grpc、quic、httpupgrade、splithttp（含 Xboard 的 `xhttp`）、mkcp/domainsocket（透传） |
 | 安全层 | TLS（证书文件 / ACME）、REALITY（本地配置或面板下发）、`rejectUnknownSni`、fallback（VLESS/Trojan）、ProxyProtocol、sniffing |
 | 证书 | `none` / `file` / `http`（HTTP-01）/ `dns`（DNS-01：Cloudflare、阿里云 alidns、exec hook）；30 天自动续期 |
 | 用户管理 | gRPC `AlterInbound` + `AddUserOperation` / `RemoveUserOperation`；增量对比（增/删） |
@@ -237,7 +237,7 @@ xrayr-rs/
 | 面板 | 关键实现点 |
 | --- | --- |
 | **SSpanel** (`sspanel.rs`) | 查询参数 `key` + `muKey`。`GetNodeInfo`：`GET /mod_mu/nodes/{id}/info`，ETag `node`；记录 `version`；`DisableCustomConfig` 或 `compare_version(version,"2021.11") == -1` 走旧 `server` 字符串解析（V2ray/Trojan/Shadowsocks/Shadowsocks-Plugin），否则解析 `custom_config`（`offset_port_node`、`host`、`method`、`network`、`security`、`path`、`enable_vless`、`flow`、`servicename`、`header`、`enable_reality`、`reality-opts`）。Trojan 用 3 条正则提取端口/偏移端口/host。`GetUserList`：ETag `users`；按 `alive_ip` 与 `LastReportOnline` 修正设备数（`local = deviceLimit - aliveIp + lastOnline`）。`ReportNodeStatus` 仅在 `version < 2023.2` 时 POST 负载（`load` 为 `cpu/100 mem/100 disk/100` 两位小数）。`ReportNodeOnlineUsers` 统计每用户 IP 数并更新 `LastReportOnline`。`GetNodeRule`：`/mod_mu/func/detect_rules`，ETag `rules`。`ReportIllegal`：`/mod_mu/users/detectlog`。 |
-| **NewV2board / V2board** (`v2board.rs`) | 参数 `node_id/node_type/token`；`node_type` 在 `V2ray+EnableVless` 时为 `vless`，否则小写。`GET /api/v1/server/UniProxy/config`（ETag `node`），解析 `serverConfig`：`server_port`（字符串或数字）、`network`、`networkSettings`（camelCase）与 `network_settings`（snake_case，VLESS 使用）、`tls_settings`（`dest/server_name/private_key/short_id/xver/server_port`）、`tls`（0 无 / 1 TLS / 2 REALITY）、`obfs/obfs_settings/server_key`、`routes`。`GetUserList`：`GET /api/v1/server/UniProxy/user`，email 为 `{uuid}@v2board.user`，Shadowsocks 时 `passwd=uuid`。`ReportUserTraffic`：POST `/api/v1/server/UniProxy/push`，body 为 `{uid: [up, down]}` 映射。`GetNodeRule` 取 `routes` 中 `action=block` 的 `match` 以 `|` 连接，另 `action=dns` 生成 `NameServerConfig`。状态/在线/非法上报为空操作。 |
+| **NewV2board / V2board / Xboard** (`v2board.rs`) | `PanelType` 三个值共用同一客户端。参数 `node_id/node_type/token`；`node_type` 在 `V2ray+EnableVless` 时为 `vless`，否则小写。`GET /api/v1/server/UniProxy/config`（ETag `node`），解析 `serverConfig`：`server_port`（字符串或数字）、`network`（`null` 回落 `tcp`）、`networkSettings`（camelCase）与 `network_settings`（snake_case），两者按“是否有数据”自动选择（`EnableVless` 优先 snake，Xboard 只有 camel 也能用）；`serviceName`/`service_name` 互为别名；`networkSettings.host` 在 ws/httpupgrade/splithttp 覆盖 `headers.Host`，h2 用 `path`+`host`；`acceptProxyProtocol` 写入 `NodeInfo.accept_proxy_protocol`；`tls_settings`（`dest/server_name/private_key/short_id/xver/server_port`，Xboard 的 REALITY 直接下发 `reality_settings`，无 `dest`/`xver`，`server_port` 为空回落 `443`）、`tls`（0 无 / 1 TLS / 2 REALITY）、`obfs/obfs_settings/server_key`、`routes`。所有对象字段用 `de_null_default` 容忍 `null` 与 PHP 空数组 `[]`。`GetUserList`：`GET /api/v1/server/UniProxy/user`，email 为 `{uuid}@v2board.user`，Shadowsocks 时 `passwd=uuid`，`device_limit` 取 `ApiConfig.DeviceLimit`（>0）否则面板逐用户值（Xboard）。`ReportUserTraffic`：POST `/api/v1/server/UniProxy/push`，body 为 `{uid: [up, down]}` 映射。`GetNodeRule` 取 `routes` 中 `action=block` 的 `match` 以 `|` 连接，另 `action=dns` 生成 `NameServerConfig`。状态/在线/非法上报为空操作（Xboard 的 `alivelist`/`alive`/`status` 未调用）。 |
 | **PMPanel** (`pmpanel.rs`) | 请求头 `key`。`nodeType` 映射 `ss/v2ray/trojan`。`GET /api/node`、`GET /api/users?all=true`、`POST /api/online`、`POST /api/traffic`、`GET /api/rules`。响应 `{ret, data}`，`ret==200` 成功。`PostData` 保留 `users/onlines` 双字段（含 `null`）与 Go 一致。V2ray 节点按 `network`（ws/grpc/tcp）与 `security` 解析；Trojan `grpc` 布尔；`ParseUserListResponse` 中 `uuid=passwd`。 |
 | **Proxypanel** (`proxypanel.rs`) | 请求头 `key` + `timestamp`。路径按协议类型 `v2ray/trojan/ss` 分派：`/api/{kind}/v1/node/{id}`、`userList`、`nodeStatus`、`nodeOnline`、`userTraffic`、`nodeRule`、`trigger`。响应 `status=="success"` 成功。`device_limit` 用 `AtomicI64` 在节点解析时吸收面板 `client_limit`。`nodeRule` 仅 `mode=="reject"` 且 `type=="reg"` 生效。`ReportIllegal` 逐条 POST `trigger`（`reason` 固定字符串）。 |
 | **V2RaySocks** (`v2raysocks.rs`) | 直接请求 `ApiHost` 根路径，查询参数 `node_id/token/act/nodetype`。`act=config` 解析 `inbounds[0]`：Trojan 取 `tlsSettings.serverName`；SS 取 `settings.method`，2022 方法额外取 `server_key=settings.password`；V2ray 取 `streamSettings.network/wsSettings/grpcSettings/tcpSettings.header/security`（`reality` → VLESS+REALITY+`realitySettings`）。`act=user` 按 `shadowsocks_user/trojan_user/v2ray_user` 解析。`act=submit` 上报 `[{user_id,u,d}]`。规则取 config 响应 `routing.rules[1].domain` 并去掉 `regexp:` 前缀。 |
@@ -489,7 +489,7 @@ TypedMessage 类型 URL 常量：`xray.app.proxyman.command.AddUserOperation`、
 
 | 字段 | 说明 |
 | --- | --- |
-| `PanelType` | `SSpanel` / `NewV2board` / `V2board` / `PMpanel` / `Proxypanel` / `V2RaySocks` / `GoV2Panel` / `BunPanel` |
+| `PanelType` | `SSpanel` / `NewV2board` / `V2board` / `Xboard` / `PMpanel` / `Proxypanel` / `V2RaySocks` / `GoV2Panel` / `BunPanel` |
 | `ApiConfig.ApiHost` | 面板地址（末尾 `/` 自动去除） |
 | `ApiConfig.ApiKey` | 密钥（各面板用法见 §7） |
 | `ApiConfig.NodeID` | 节点 ID |
@@ -521,7 +521,7 @@ TypedMessage 类型 URL 常量：`xray.app.proxyman.command.AddUserOperation`、
 | 面板 | 节点信息 | 用户列表 | 上报状态 | 上报在线 | 上报流量 | 规则 | 上报非法 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | SSpanel | `GET /mod_mu/nodes/{id}/info` (ETag) | `GET /mod_mu/users?node_id=` (ETag) | `POST /mod_mu/nodes/{id}/info`（version<2023.2） | `POST /mod_mu/users/aliveip?node_id=` | `POST /mod_mu/users/traffic?node_id=` | `GET /mod_mu/func/detect_rules` (ETag) | `POST /mod_mu/users/detectlog?node_id=` |
-| NewV2board / V2board | `GET /api/v1/server/UniProxy/config` (ETag) | `GET /api/v1/server/UniProxy/user` (ETag) | — | — | `POST /api/v1/server/UniProxy/push` | 由 config 的 `routes` 生成 | — |
+| NewV2board / V2board / Xboard | `GET /api/v1/server/UniProxy/config` (ETag) | `GET /api/v1/server/UniProxy/user` (ETag) | — | — | `POST /api/v1/server/UniProxy/push` | 由 config 的 `routes` 生成 | — |
 | PMpanel | `GET /api/node?type=&nodeId=` | `GET /api/users?type=&nodeId=&all=true` | — | `POST /api/online` | `POST /api/traffic` | `GET /api/rules?type=&nodeId=` | — |
 | Proxypanel | `GET /api/{kind}/v1/node/{id}` | `GET /api/{kind}/v1/userList/{id}` | `POST /api/{kind}/v1/nodeStatus/{id}` | `POST /api/{kind}/v1/nodeOnline/{id}` | `POST /api/{kind}/v1/userTraffic/{id}` | `GET /api/{kind}/v1/nodeRule/{id}` | `POST /api/{kind}/v1/trigger/{id}`（逐条） |
 | V2RaySocks | `GET {ApiHost}?act=config&nodetype=` (ETag) | `GET {ApiHost}?act=user&nodetype=` (ETag) | `POST {ApiHost}?act=nodestatus` | `POST {ApiHost}?act=onlineusers` | `POST {ApiHost}?act=submit` | 由 config 的 `routing.rules[1].domain` 生成 | — |
@@ -606,7 +606,7 @@ cp config/config.yml.example config/config.yml
 
 | 套件 | 命令 | 结果 |
 | --- | --- | --- |
-| 单元测试（lib） | `cargo test` | **52 passed** |
+| 单元测试（lib） | `cargo test` | **62 passed** |
 | gRPC 往返 | `cargo test --test grpc_roundtrip` | **2 passed** |
 | 全链路冒烟 | `cargo test --features test-utils --test runtime_smoke -- --nocapture` | **1 passed**（约 5 秒） |
 | Release 构建 | `cargo build --release --bin xrayr` | 成功，`xrayr.exe` 约 6.3 MB |
@@ -615,7 +615,9 @@ cp config/config.yml.example config/config.yml
 
 - `config`：大小写不敏感解析、默认值合并、`ConnectionConfig` 部分覆盖、弱类型标量（`Dest: 80`、`Enable: "true"`、`NodeID: "41"`、`ApiKey: 123` 等）、示例 `config.yml.example` 完整解析。
 - `api::sspanel`：版本比较、旧版 V2ray `server` 字符串、Trojan 正则解析、现代 `custom_config`（含 REALITY）、用户设备数修正。
-- `api::v2board`：WS+TLS 节点、VLESS+REALITY 节点、`routes` 规则生成、DNS 路由解析。
+- `api::v2board`：WS+TLS 节点、VLESS+REALITY 节点、`routes` 规则生成、DNS 路由解析；Xboard 形态响应（`networkSettings`/`network_settings` 两种拼写、`serviceName`/`service_name`、`networkSettings.host` 覆盖、`network`/`networkSettings`/`tls_settings` 为 `null` 或 `[]`、REALITY 无 `dest`/`xver` 且 `server_port` 为空、逐用户 `device_limit`）。
+- `api`：`PanelType: Xboard` 复用 V2board 客户端。
+- `xray::inbound`：`xhttp` → `splithttp` 映射、节点级 `acceptProxyProtocol` 生效。
 - `xray::inbound`：VMess+WS+TLS、VLESS+REALITY、Trojan fallback+gRPC、Shadowsocks 随机密码与 SS2022 clients、SS-Plugin 本地监听、dokodemo-door。
 - `xray::outbound`：默认 `Asis`、`UseIPv4`、dokodemo `redirect`。
 - `xray::user`：cipher 映射、V2board SS2022 密钥截断、各协议账号 TypedMessage 编解码。
@@ -681,6 +683,10 @@ cp config/config.yml.example config/config.yml
 | 全局设备限制判定 | 先判 `len(ipMap) > deviceLimit` 再添加（允许 deviceLimit+1 个） | `len(ipMap) >= deviceLimit` 即拒绝新 IP（修正了 Go 的边界） |
 | 节点变化检测 | `reflect.DeepEqual(NodeInfo)` | `NodeInfo: PartialEq` 字段比较，等价 |
 | 依赖 | Go modules | 为兼容无 C 编译器环境精确锁定部分 crate 版本 |
+| 面板下发对象为 `null` / `[]`（Xboard、PHP 面板） | `encoding/json` 静默忽略 | `de_null_default` 反序列化为零值，不再因 `invalid type: null` 启动失败 |
+| VLESS 传输参数拼写 | `EnableVless` 时只读 `network_settings` | 两种拼写按是否有数据自动选择，Xboard 的 `networkSettings` 可用 |
+| 面板逐用户 `device_limit`（Xboard） | 未使用（TODO） | `ApiConfig.DeviceLimit` 为 0 时生效 |
+| `PanelType` | 仅 `NewV2board` / `V2board` 走 V2board 协议 | 额外接受 `Xboard` 别名 |
 
 ---
 

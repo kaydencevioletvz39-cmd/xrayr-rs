@@ -18,7 +18,8 @@ pub fn transport_protocol_build(p: &str) -> Result<&'static str, String> {
         "quic" => Ok("quic"),
         "grpc" | "gun" => Ok("grpc"),
         "httpupgrade" => Ok("httpupgrade"),
-        "splithttp" => Ok("splithttp"),
+        // Xboard labels this transport "xhttp"; Xray-core 1.8.x calls it "splithttp".
+        "splithttp" | "xhttp" => Ok("splithttp"),
         other => Err(format!("Config: unknown transport protocol: {}", other)),
     }
 }
@@ -106,6 +107,7 @@ pub fn build_inbound(
     );
 
     // Protocol & settings
+    let proxy_protocol = config.enable_proxy_protocol || node.accept_proxy_protocol;
     let (protocol, settings) = match node.node_type.as_str() {
         "V2ray" | "Vmess" | "Vless" => {
             if node.enable_vless || (node.node_type == "Vless" && node.node_type != "Vmess") {
@@ -183,7 +185,7 @@ pub fn build_inbound(
     match network {
         "tcp" => {
             let mut tcp = Map::new();
-            tcp.insert("acceptProxyProtocol".into(), json!(config.enable_proxy_protocol));
+            tcp.insert("acceptProxyProtocol".into(), json!(proxy_protocol));
             if let Some(h) = &node.header {
                 if !h.is_null() {
                     tcp.insert("header".into(), h.clone());
@@ -195,7 +197,7 @@ pub fn build_inbound(
             stream.insert(
                 "wsSettings".into(),
                 json!({
-                    "acceptProxyProtocol": config.enable_proxy_protocol,
+                    "acceptProxyProtocol": proxy_protocol,
                     "host": node.host,
                     "path": node.path,
                     "headers": { "Host": node.host },
@@ -241,7 +243,7 @@ pub fn build_inbound(
                     "headers": node.headers,
                     "path": node.path,
                     "host": node.host,
-                    "acceptProxyProtocol": node.accept_proxy_protocol,
+                    "acceptProxyProtocol": proxy_protocol,
                 }),
             );
         }
@@ -294,7 +296,7 @@ pub fn build_inbound(
         );
     }
 
-    if network != "tcp" && network != "websocket" && config.enable_proxy_protocol {
+    if network != "tcp" && network != "websocket" && proxy_protocol {
         stream.insert("sockopt".into(), json!({ "acceptProxyProtocol": true }));
     }
 
@@ -421,5 +423,26 @@ mod tests {
         assert_eq!(v["protocol"], "dokodemo-door");
         assert_eq!(v["settings"]["address"], "v1.mux.cool");
         assert_eq!(v["settings"]["network"][1], "udp");
+    }
+
+    #[test]
+    fn xhttp_transport_maps_to_splithttp() {
+        assert_eq!(transport_protocol_build("xhttp").unwrap(), "splithttp");
+        assert_eq!(transport_protocol_build("splithttp").unwrap(), "splithttp");
+    }
+
+    #[test]
+    fn node_proxy_protocol_flag_enables_accept_proxy_protocol() {
+        let cfg = ControllerConfig::default();
+        let mut n = node("V2ray");
+        n.accept_proxy_protocol = true;
+
+        n.transport_protocol = "ws".into();
+        let v = build_inbound(&cfg, &n, "tag", None).unwrap();
+        assert_eq!(v["streamSettings"]["wsSettings"]["acceptProxyProtocol"], true);
+
+        n.transport_protocol = "tcp".into();
+        let v = build_inbound(&cfg, &n, "tag", None).unwrap();
+        assert_eq!(v["streamSettings"]["tcpSettings"]["acceptProxyProtocol"], true);
     }
 }
