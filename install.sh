@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # XrayR-rs 后端管理脚本（Linux，systemd / SysV，不适用于 Docker）
 # 用法：
+#   xrayr                              # 安装后：打开交互菜单（等同 bash install.sh）
+#   xrayr <命令>                       # 等同 bash install.sh <命令>
 #   bash install.sh                     # 交互菜单
 #   bash install.sh install             # 非交互：安装
 #   bash install.sh update|uninstall|start|stop|restart|status|log|enable|disable|version|config|upgrade-script
@@ -29,6 +31,8 @@ XRAY_VERSION="${XRAY_VERSION:-1.8.20}"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 INIT_FILE="/etc/init.d/${SERVICE_NAME}"
 SCRIPT_FILE="$INSTALL_DIR/install.sh"
+CMD_PATH="/usr/local/bin/xrayr"
+WRAPPER_MARK="# xrayr-rs management wrapper"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/install.sh"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
 TARBALL_URL="https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz"
@@ -285,6 +289,46 @@ install_configs() {
   ok "配置文件已写入 $CONFIG_DIR（已存在的文件不会被覆盖）"
 }
 
+# 把维护脚本自身安装到 $SCRIPT_FILE，供 `xrayr` 命令与菜单调用
+install_script_copy() {
+  local self="${BASH_SOURCE[0]:-}"
+  [ -n "$self" ] && [ -f "$self" ] || return 0
+  mkdir -p "$INSTALL_DIR" || return 0
+  if [ "$(readlink -f "$self" 2>/dev/null)" = "$(readlink -f "$SCRIPT_FILE" 2>/dev/null)" ]; then
+    return 0
+  fi
+  install -m 755 "$self" "$SCRIPT_FILE" 2>/dev/null || warn "安装维护脚本到 ${SCRIPT_FILE} 失败"
+}
+
+# 生成 /usr/local/bin/xrayr 命令入口：
+#   无参数 → 管理菜单；-c/--config/x25519/-V/--version → 真实二进制；其余 → 管理脚本子命令
+install_cli_wrapper() {
+  mkdir -p "$(dirname "$CMD_PATH")" 2>/dev/null || return 0
+  if [ -e "$CMD_PATH" ] && ! grep -qF "$WRAPPER_MARK" "$CMD_PATH" 2>/dev/null; then
+    warn "检测到已存在的 ${CMD_PATH}（不是本脚本生成的），已跳过；仍可用 bash ${SCRIPT_FILE} 打开管理菜单"
+    return 0
+  fi
+  cat > "$CMD_PATH" <<EOF
+#!/usr/bin/env bash
+${WRAPPER_MARK}
+# 由 XrayR-rs 维护脚本生成，请勿手工修改（重新安装/更新会覆盖）
+BIN="${BIN_PATH}"
+SCRIPT="${SCRIPT_FILE}"
+case "\${1:-}" in
+  "")
+    [ -f "\$SCRIPT" ] || { echo "未找到管理脚本：\$SCRIPT（请重新运行一键安装脚本）" >&2; exit 1; }
+    exec bash "\$SCRIPT" ;;
+  -c|--config|x25519|-V|--version)
+    [ -x "\$BIN" ] || { echo "未找到 xrayr 二进制：\$BIN" >&2; exit 1; }
+    exec "\$BIN" "\$@" ;;
+  *)
+    [ -f "\$SCRIPT" ] || { echo "未找到管理脚本：\$SCRIPT（请重新运行一键安装脚本）" >&2; exit 1; }
+    exec bash "\$SCRIPT" "\$@" ;;
+esac
+EOF
+  chmod 755 "$CMD_PATH" 2>/dev/null || true
+}
+
 write_service() {
   if has_systemd; then
     cat > "$SERVICE_FILE" <<EOF
@@ -387,10 +431,11 @@ print_install_summary() {
   echo "  xray：${XRAY_BIN}"
   echo "  配置：${CONFIG_FILE}"
   echo "  服务：${SERVICE_NAME}"
+  echo "  命令：终端输入 xrayr 回车即可打开管理菜单"
   echo
   info "下一步：修改配置后重启服务"
   echo "  ${CONFIG_FILE}（至少填写 Nodes[].ApiConfig 的 ApiHost/ApiKey/NodeID/NodeType）"
-  echo "  修改后执行：${SCRIPT_FILE} restart   或   systemctl restart ${SERVICE_NAME}"
+  echo "  修改后执行：xrayr restart   或   systemctl restart ${SERVICE_NAME}"
   echo
 }
 
@@ -413,6 +458,8 @@ do_install() {
   rm -f "$tmp"
 
   write_service
+  install_script_copy
+  install_cli_wrapper
   svc_enable || true
   svc_start || die "启动服务失败，请查看日志：$(log_hint)"
   sleep 1
@@ -434,6 +481,8 @@ do_update() {
   install -m 755 "$tmp" "$BIN_PATH" || die "替换二进制失败"
   rm -f "$tmp"
   write_service
+  install_script_copy
+  install_cli_wrapper
   svc_start || die "启动服务失败，请查看日志：$(log_hint)"
   ok "更新完成：$("$BIN_PATH" version 2>/dev/null | head -n1)"
 }
@@ -452,6 +501,10 @@ do_uninstall() {
   rm -f "$SERVICE_FILE" "$INIT_FILE"
   if has_systemd; then systemctl daemon-reload || true; fi
   rm -rf "$INSTALL_DIR"
+  if [ -f "$CMD_PATH" ] && grep -qF "$WRAPPER_MARK" "$CMD_PATH" 2>/dev/null; then
+    rm -f "$CMD_PATH"
+    echo "已删除命令入口：${CMD_PATH}"
+  fi
   if [ "$purge" -eq 1 ]; then
     rm -rf "$CONFIG_DIR"
     ok "已卸载 ${APP_NAME}，并删除配置目录 ${CONFIG_DIR}"
@@ -562,6 +615,7 @@ do_upgrade_script() {
     cp "$SCRIPT_FILE" "$self" 2>/dev/null && chmod 755 "$self" 2>/dev/null || true
   fi
   rm -f "$tmp"
+  install_cli_wrapper
   ok "维护脚本已更新：${SCRIPT_FILE}"
 }
 
@@ -570,6 +624,8 @@ show_help() {
 XrayR-rs 后端管理脚本（不适用于 Docker）
 
 用法：
+  xrayr                  打开交互菜单（安装后可用，等同 bash install.sh）
+  xrayr <命令>           等同 bash install.sh <命令>；-c/x25519 等参数转交真实二进制
   bash $0                交互菜单
   bash $0 <命令> [选项]
 

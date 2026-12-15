@@ -92,7 +92,8 @@ wget -N https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-rs/main/i
 1. 下载并安装 `xrayr`（优先使用 GitHub Release 预编译二进制，失败时自动从源码构建）；
 2. 安装 xray-core 到 `/usr/local/bin/xray`；
 3. 写入 `/etc/XrayR/` 默认配置（已存在的文件不会被覆盖）；
-4. 注册并启动 `xrayr` 服务（systemd unit 或 `/etc/init.d/xrayr`），并设置开机自启。
+4. 注册并启动 `xrayr` 服务（systemd unit 或 `/etc/init.d/xrayr`），并设置开机自启；
+5. 保存维护脚本到 `/usr/local/XrayR/install.sh` 并写入 `/usr/local/bin/xrayr` 命令入口（之后输入 `xrayr` 即可打开菜单）。
 
 菜单界面：
 
@@ -132,26 +133,43 @@ XrayR状态: 已运行
 | xray-core | `/usr/local/bin/xray` |
 | 服务名 | `xrayr` |
 | 维护脚本 | `/usr/local/XrayR/install.sh` |
+| 命令入口 | `/usr/local/bin/xrayr`（输入 `xrayr` 打开管理菜单） |
 
 安装完成后请编辑 `/etc/XrayR/config.yml`，至少填写 `Nodes[].ApiConfig` 的 `ApiHost` / `ApiKey` /
 `NodeID` / `NodeType`。保存后 XrayR 会自动热重载（约 3 秒），也可执行重启。
+
+安装完成后，直接在终端输入 `xrayr` 回车即可打开管理菜单（安装脚本会在 `/usr/local/bin/xrayr` 写入命令入口）：
+
+```bash
+xrayr                 # 打开管理菜单
+xrayr status          # 等同 bash install.sh status
+xrayr restart         # 等同 bash install.sh restart
+xrayr version         # 查看版本
+xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray   # 前台运行真实二进制
+xrayr x25519          # 生成 REALITY 密钥对（转交真实二进制）
+```
+
+命令入口的转发规则：无参数 → 管理菜单；`-c` / `--config` / `x25519` / `-V` / `--version` → 真实二进制
+`/usr/local/XrayR/xrayr`；其余参数 → 管理脚本子命令。卸载时会一并删除该入口（仅当它是本脚本生成的）。
 
 ---
 
 ## 4. 管理脚本命令
 
+安装后可用 `xrayr <命令>` 代替 `bash install.sh <命令>`（等价于 `bash /usr/local/XrayR/install.sh <命令>`）：
+
 ```bash
-bash install.sh                   # 交互菜单
-bash install.sh config            # 修改配置（/etc/XrayR/config.yml）
-bash install.sh install           # 安装
-bash install.sh update            # 更新 xrayr 二进制（配置保留）
-bash install.sh uninstall         # 卸载（默认保留 /etc/XrayR；--purge 一并删除）
-bash install.sh start|stop|restart
-bash install.sh status
-bash install.sh log               # 跟随日志（systemd 用 journalctl，否则 tail /var/log/xrayr.log）
-bash install.sh enable|disable    # 设置 / 取消开机自启
-bash install.sh version
-bash install.sh upgrade-script    # 从仓库 main 分支更新维护脚本
+xrayr                             # 交互菜单（等同 bash install.sh）
+xrayr config                      # 修改配置（/etc/XrayR/config.yml）
+xrayr install                     # 安装
+xrayr update                      # 更新 xrayr 二进制（配置保留）
+xrayr uninstall                   # 卸载（默认保留 /etc/XrayR；--purge 一并删除）
+xrayr start|stop|restart
+xrayr status
+xrayr log                         # 跟随日志（systemd 用 journalctl，否则 tail /var/log/xrayr.log）
+xrayr enable|disable              # 设置 / 取消开机自启
+xrayr version
+xrayr upgrade-script              # 从仓库 main 分支更新维护脚本（并刷新 xrayr 命令入口）
 ```
 
 可选环境变量：
