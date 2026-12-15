@@ -4,6 +4,8 @@
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20windows%20%7C%20macos-informational)](https://github.com/kaydencevioletvz39-cmd/xrayr-rs/releases)
 
+[简体中文](README.md) | [English](README.en.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Deutsch](README.de.md) | [Español](README.es.md)
+
 **多面板 Xray-core 后端管理框架 · Rust 重写版 · 版本 0.9.5**
 
 XrayR-rs 是 [XrayR 0.9.4](https://git.ftpd.top/subgate/XrayR)（Go 版）的 Rust 重写实现。它在保持与上游相同的
@@ -416,7 +418,7 @@ cargo test --features test-utils --test runtime_smoke -- --nocapture
 ```
 
 `fake-xray`（`src/bin/fake_xray.rs`）只在 `test-utils` feature 下编译，不会进入正式二进制。
-当前结果：**52 个单元测试 + 2 个 gRPC 集成测试 + 1 个全链路冒烟测试全部通过**。
+当前结果：**62 个单元测试 + 2 个 gRPC 集成测试 + 1 个全链路冒烟测试全部通过**。
 全链路测试覆盖：节点/用户拉取 → 生成 `config.json` → 启动 xray → gRPC `AddUser` → 流量统计读取/上报/清零 →
 访问日志解析 → 在线 IP 上报 → 审计规则命中上报。
 
@@ -429,7 +431,8 @@ xrayr-rs/
 ├── Cargo.toml / Cargo.lock
 ├── Dockerfile
 ├── LICENSE                     # MPL-2.0
-├── README.md
+├── README.md                   # 简体中文
+├── README.en.md / README.fr.md / README.it.md / README.de.md / README.es.md
 ├── PROJECT.md                  # 详细设计与实现文档
 ├── install.sh                  # Linux 管理脚本
 ├── .github/workflows/release.yml
