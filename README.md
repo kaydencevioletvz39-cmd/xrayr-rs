@@ -28,8 +28,9 @@ bash <(curl -Ls https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-r
 wget -N https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-rs/main/install.sh && bash install.sh
 ```
 
-脚本会自动完成：下载并安装 `xrayr`（优先使用 GitHub Release 预编译二进制，失败则从源码构建）、
-安装 `xray-core`、写入 `/etc/XrayR/` 默认配置、注册并启动 `xrayr` 服务，然后进入管理菜单：
+运行后进入管理菜单；选择 `1. 安装 XrayR` 会自动完成：下载并安装 `xrayr`（优先使用 GitHub Release
+预编译二进制，失败则从源码构建）、安装 `xray-core`、写入 `/etc/XrayR/` 默认配置、注册并启动 `xrayr`
+服务。安装后的菜单：
 
 ```
 XrayR 后端管理脚本，不适用于docker
