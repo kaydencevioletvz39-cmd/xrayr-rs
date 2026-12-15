@@ -139,8 +139,6 @@ pub fn de_string_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BT
 pub struct RawPanelConfig {
     #[serde(default)]
     pub log: Option<LogConfig>,
-    #[serde(default)]
-    pub subgate: Option<SubGateConfig>,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub dnsconfigpath: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
@@ -173,18 +171,6 @@ impl Default for LogConfig {
             errorpath: None,
         }
     }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct SubGateConfig {
-    #[serde(default, deserialize_with = "de_bool_default")]
-    pub enable: bool,
-    #[serde(default, deserialize_with = "de_opt_string")]
-    pub datapath: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_string")]
-    pub userlogpath: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_string")]
-    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -740,7 +726,6 @@ pub struct ResolvedNodeConfig {
 #[derive(Debug, Clone)]
 pub struct PanelConfig {
     pub log: LogConfig,
-    pub subgate: Option<SubGateConfig>,
     pub dns_config_path: String,
     pub route_config_path: String,
     pub inbound_config_path: String,
@@ -806,7 +791,6 @@ impl PanelConfig {
             .collect();
         Self {
             log,
-            subgate: raw.subgate,
             dns_config_path: raw.dnsconfigpath.unwrap_or_default(),
             route_config_path: raw.routeconfigpath.unwrap_or_default(),
             inbound_config_path: raw.inboundconfigpath.unwrap_or_default(),
@@ -850,9 +834,6 @@ mod tests {
         let yaml = r#"
 Log:
   Level: warning
-SubGate:
-  Enable: true
-  Token: abcdefgh
 Nodes:
   - PanelType: "SSpanel"
     ApiConfig:
@@ -868,7 +849,6 @@ Nodes:
 "#;
         let cfg = PanelConfig::from_yaml_str(yaml, Path::new("config/config.yml")).unwrap();
         assert_eq!(cfg.log_level(), "warning");
-        assert!(cfg.subgate.as_ref().unwrap().enable);
         assert_eq!(cfg.nodes.len(), 1);
         let n = &cfg.nodes[0];
         assert_eq!(n.panel_type, "SSpanel");
@@ -917,7 +897,6 @@ Nodes:
             "www.amazon.com:443"
         );
         assert_eq!(n.controller_config.global_device_limit.redis_addr, "127.0.0.1:6379");
-        assert!(!cfg.subgate.as_ref().unwrap().enable);
         assert_eq!(cfg.log_level(), "warning");
     }
 
@@ -927,9 +906,6 @@ Nodes:
 Log:
   Level: warning
   AccessPath: 123
-SubGate:
-  Enable: "true"
-  Token: 9876543210
 Nodes:
   - PanelType: "SSpanel"
     ApiConfig:
@@ -954,8 +930,6 @@ Nodes:
 "#;
         let cfg = PanelConfig::from_yaml_str(yaml, Path::new("c.yml")).unwrap();
         assert_eq!(cfg.access_log_path(), Some("123"));
-        assert!(cfg.subgate.as_ref().unwrap().enable);
-        assert_eq!(cfg.subgate.as_ref().unwrap().token.as_deref(), Some("9876543210"));
         let n = &cfg.nodes[0];
         assert_eq!(n.api_config.key, "123");
         assert_eq!(n.api_config.node_id, 41);

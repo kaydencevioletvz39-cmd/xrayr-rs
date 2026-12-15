@@ -6,14 +6,10 @@
 /config/config.yml
 /config/config.json
 /config/cert/
-/config/subgate.json
-/config/subgate/
 /config/access.log
 /config/error.log
 /access.log
 /error.log
-/subgate.json
-/subgate/
 /cert/
 /.lego/
 

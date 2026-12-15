@@ -10,7 +10,7 @@ xray-core 改为**外置 `xray` 二进制 + 本地 gRPC 控制**的架构。
   TCP/WS/HTTP(2)/gRPC/QUIC/HTTPUpgrade/SplitHTTP、TLS、fallback、ProxyProtocol、sniffing
 - 证书：`none` / `file` / `http`(HTTP-01) / `dns`(DNS-01：Cloudflare、阿里云 alidns、外部 exec hook)
 - 其他：流量统计与上报、在线 IP 上报、审计规则、本地/全局设备限制、限速令牌桶与自动限速状态机、
-  配置文件热重载、SubGate 访问监控模块
+  配置文件热重载
 
 ---
 
@@ -56,9 +56,8 @@ cp config/config.yml.example config/config.yml
 | 文件 | 说明 |
 | --- | --- |
 | `config.json` | 由当前节点信息生成的完整 xray-core 配置（每次节点变化都会重写） |
-| `access.log` | 未配置 `Log.AccessPath` 时的默认访问日志（在线 IP / 审计 / SubGate 依赖它） |
+| `access.log` | 未配置 `Log.AccessPath` 时的默认访问日志（在线 IP / 审计依赖它） |
 | `cert/` | ACME 账户与证书（`cert/accounts/*.json`、`cert/certificates/<domain>.crt/.key`） |
-| `subgate.json`、`subgate/` | 开启 SubGate 后的状态文件与按用户拆分的访问日志 |
 
 常用环境变量：
 
@@ -69,7 +68,6 @@ cp config/config.yml.example config/config.yml
 | `ACME_DIRECTORY_URL` | 覆盖 ACME 目录地址（默认 Let's Encrypt 生产环境，可指向 staging 测试） |
 | `ACME_HTTP_BIND` | HTTP-01 挑战监听地址，默认 `0.0.0.0:80` |
 | `DNS_HOOK` | `Provider: exec` 时执行的命令：`<hook> present <fqdn> <value>` / `<hook> cleanup <fqdn> <value>` |
-| `SUBSCRIBE_BLACKLIST` | SubGate 黑名单正则（逗号分隔），状态文件内 `blacklist` 为空时生效 |
 
 ---
 
@@ -84,7 +82,6 @@ cp config/config.yml.example config/config.yml
                     │   cert_monitor（ACME 续期）                                         │
                     │ runtime/App  编排、配置生成、热重载、重启 xray                           │
                     │ cert/  ACME(HTTP-01/DNS-01) + DER/CSR                                │
-                    │ subgate/ 授权、按用户日志、黑名单命中统计                                │
                     └───────┬───────────────────────────────▲────────────────────────────┘
                             │ 写 config.json，spawn          │ gRPC 127.0.0.1:<api_port>
                             │ `xray run -c config.json`      │ HandlerService.AlterInbound(Add/RemoveUser)
@@ -97,10 +94,10 @@ cp config/config.yml.example config/config.yml
                             ▼
               common/accesslog  tail + 解析（src_ip / dest / inbound / email）
                             │ 广播
-              ┌─────────────┼──────────────────┐
-              ▼             ▼                  ▼
-        limiter 在线IP/设备限制   rule 审计规则匹配      SubGate 用户日志+黑名单
-              │             │
+              ┌─────────────┴──────────────┐
+              ▼                            ▼
+        limiter 在线IP/设备限制   rule 审计规则匹配
+              │                            │
               └──── 结果由 controller.user_monitor 汇总上报面板 ────┘
 ```
 
@@ -118,8 +115,7 @@ cp config/config.yml.example config/config.yml
 | `common/rule` | `src/common/rule.rs` | 规则匹配与违规结果去重/取出 |
 | `common/serverstatus` | `src/common/serverstatus.rs` | sysinfo 采样 CPU/内存/磁盘/uptime |
 | `common/mylego` | `src/cert/*` | 自实现 ACME v2（JWS ES256 + CSR + HTTP-01/DNS-01），30 天续期 |
-| `subgate`（上游 zip 中缺失） | `src/subgate.rs` | 按配置与调用语义兼容重写（见 3.7） |
-| `app/mydispatcher` | `src/common/accesslog.rs` + `limiter`/`rule`/`subgate` | 用 xray access log 代替进程内 dispatcher hook |
+| `app/mydispatcher` | `src/common/accesslog.rs` + `limiter`/`rule` | 用 xray access log 代替进程内 dispatcher hook |
 
 ---
 
@@ -168,7 +164,7 @@ Go 版一致。
 Go 版在自定义 dispatcher 里拿到每个连接的 `(sourceIP, destination, email)`。Rust 版强制生成访问日志
 （`Log.AccessPath`，未配置则用 `<配置目录>/access.log`），`common/accesslog.rs` 从文件末尾开始 tail
 （200ms 轮询，处理截断/轮转），解析 `accepted` 行得到 `src_ip`、`tcp|udp:host:port`、入站/出站 tag
-与 `email`，广播给 limiter、规则管理与 SubGate。
+与 `email`，广播给 limiter 与规则管理。
 
 ### 3.5 设备限制、在线 IP、限速与自动限速
 
@@ -199,31 +195,7 @@ Go 版在自定义 dispatcher 里拿到每个连接的 `(sourceIP, destination, 
   从 email 末段解析 UID，按 `(uid, rule_id)` 去重，由 `user_monitor` 取出并调用 `ReportIllegal`。
 - **差异**：同 3.5，命中后只上报不阻断连接。
 
-### 3.7 SubGate 模块
-
-上游 `cmd/root.go` 与 `panel/config.go` 引用了 `subgate` 包（`New/Start/Stop/Hook`，配置
-`Enable/DataPath/UserLogPath/Token`），但提供的 `XrayR-0.9.4.zip` 中**没有 `subgate/` 目录**，无法逐行
-对照。Rust 版按配置注释与调用语义做了兼容实现：
-
-- `Start()`：`Token` 必填且至少 8 个字符；计算机器指纹与 token 的 SHA-256 并写入状态文件
-  （`DataPath`，默认 `<配置目录>/subgate.json`）。若状态文件中的 `token_hash`/`machine_id` 与当前不符，
-  启动失败（授权失败是致命错误，与 `cmd/root.go` 注释一致）。
-- 事件：每个 `accepted` 连接都会调用 SubGate 事件处理（等价于 `SetAccessHook(sg.Hook())`）：
-  把 `{ts, src_ip, dest, email, blacklisted}` 以 JSON Lines 追加到
-  `UserLogPath/<user>.log`（默认 `<配置目录>/subgate/`）。
-- 黑名单：正则列表来自状态文件的 `blacklist` 字段；状态文件为空时读取 `SUBSCRIBE_BLACKLIST`（逗号分隔）。
-  命中时累加该用户的 `hits`（`count/last_ts/last_dest`）并持久化到 `subgate.json`。
-- 状态文件示例：
-  ```json
-  {
-    "token_hash": "…", "machine_id": "…", "authorized": true,
-    "blacklist": ["(?i)torrent"],
-    "hits": {"V2ray_0.0.0.0_443|u@x.com|1": {"count": 3, "last_ts": 1797000000, "last_dest": "tracker.example.org"}},
-    "total_events": 42
-  }
-  ```
-
-### 3.8 TLS 证书（ACME）
+### 3.7 TLS 证书（ACME）
 
 - `CertMode: file`：直接使用 `CertFile`/`KeyFile`（相对路径按配置目录解析）。
 - `CertMode: http`：HTTP-01，内置临时 HTTP 服务器（`ACME_HTTP_BIND`，默认 `0.0.0.0:80`）。
@@ -242,15 +214,15 @@ Go 版在自定义 dispatcher 里拿到每个连接的 `(sourceIP, destination, 
   实现，会返回明确错误并提示改用 `http`/`dns`/`file`。lego 的数十种 DNS provider 未逐一移植，只保留了
   最常用的 Cloudflare、阿里云以及通用 exec hook。
 
-### 3.9 配置解析与热重载
+### 3.8 配置解析与热重载
 
 - 与 Go 版一致：YAML 键大小写不敏感（先递归小写化所有 key 再反序列化），`ConnectionConfig`、
   `ControllerConfig` 各字段缺省时回退到默认值（`ListenIP/SendIP=0.0.0.0`、`UpdatePeriodic=60`、
   `DNSType=AsIs`、`Handshake=4/ConnIdle=30/UplinkOnly=2/DownlinkOnly=4/BufferSize=64` 等）。
-- 热重载：每 1 秒比较配置文件 mtime，变化后（距上次重载 ≥ 3 秒）关闭旧 `App`（停止任务、结束 xray、
-  停止 SubGate），重新加载配置并启动新 `App`。
+- 热重载：每 1 秒比较配置文件 mtime，变化后（距上次重载 ≥ 3 秒）关闭旧 `App`（停止任务、结束 xray），
+  重新加载配置并启动新 `App`。
 
-### 3.10 面板客户端细节
+### 3.9 面板客户端细节
 
 - 所有客户端都保留原实现的重试次数（3 次）、超时（`ApiConfig.Timeout`，默认 5 秒）、ETag/`If-None-Match`
   与 `304 -> NotModified` 语义，以及各面板特有的查询参数/请求头：
@@ -277,7 +249,7 @@ Go 版在自定义 dispatcher 里拿到每个连接的 `(sourceIP, destination, 
 
 ```bash
 # 单元测试（配置、7 个面板解析、入站/出站/用户构建、xray 配置生成、
-# 访问日志解析、限速器、规则、SubGate、CSR/DER、ACME 签名工具等）
+# 访问日志解析、限速器、规则、CSR/DER、ACME 签名工具等）
 cargo test
 
 # gRPC 客户端往返测试（内置 h2 模拟 gRPC 服务端，校验 AlterInbound/GetStats/RestartLogger 帧与 protobuf）
@@ -289,7 +261,7 @@ cargo test --features test-utils --test runtime_smoke -- --nocapture
 
 `fake-xray`（`src/bin/fake_xray.rs`）只在 `test-utils` feature 下编译，不会进入正式二进制。
 全链路测试覆盖：节点/用户拉取 → 生成 `config.json` → 启动 xray → gRPC `AddUser` → 流量统计读取/上报/清零 →
-访问日志解析 → 在线 IP 上报 → 审计规则命中上报 → SubGate 用户日志与黑名单命中持久化。
+访问日志解析 → 在线 IP 上报 → 审计规则命中上报。
 
 ---
 
@@ -308,7 +280,6 @@ xrayr-rs/
     ├── lib.rs
     ├── config.rs               # 配置模型、大小写不敏感解析、默认值
     ├── runtime.rs              # App：编排、xray 生命周期、访问事件分发、节点变化重载
-    ├── subgate.rs              # SubGate 授权/日志/黑名单
     ├── api/                    # 面板 API 客户端（7 个实现 + mod.rs）
     ├── xray/                   # config_gen / inbound / outbound / user / proto / grpc / 进程管理
     ├── service/controller.rs   # 节点/用户/证书监控与上报
@@ -325,6 +296,5 @@ xrayr-rs/
 | 数据面按用户限速 / 设备超限拒绝 / 规则阻断 | dispatcher 内直接生效 | 控制面完整判定与记账，数据面不阻断（需 tc/nftables 或面板侧） |
 | 证书 TLS-ALPN-01 (`CertMode: tls`) | lego 支持 | 未实现，返回明确错误 |
 | DNS-01 provider | lego 全部 provider | cloudflare / alidns / exec hook |
-| SubGate | 上游 `subgate/` 源码缺失 | 按配置与调用语义兼容重写 |
 | 在线 IP 语义 | 每个上报周期重置一次 | 滑动窗口（`2×UpdatePeriodic`，最少 60 秒） |
 | 依赖版本 | Go modules | 为兼容无 C 编译器环境锁定部分 crate 版本（见 `Cargo.toml`） |

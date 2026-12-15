@@ -137,11 +137,6 @@ async fn runtime_smoke_full_pipeline() {
 Log:
   Level: info
   AccessPath: {dir}/access.log
-SubGate:
-  Enable: true
-  DataPath: {dir}/subgate.json
-  UserLogPath: {dir}/subgate
-  Token: "smoke-test-token-123456"
 Nodes:
   - PanelType: "SSpanel"
     ApiConfig:
@@ -165,7 +160,6 @@ Nodes:
     );
     let config_path = dir.join("config.yml");
     std::fs::write(&config_path, yaml).unwrap();
-    std::env::set_var("SUBSCRIBE_BLACKLIST", "(?i)torrent");
 
     let cfg = PanelConfig::load(&config_path).unwrap();
     assert_eq!(cfg.nodes.len(), 1);
@@ -219,13 +213,5 @@ Nodes:
     assert_eq!(xray_cfg["inbounds"][1]["streamSettings"]["wsSettings"]["path"], "/ws");
 
     app.shutdown().await;
-    // SubGate state persisted with the blacklist hit for the user.
-    let sg_text = std::fs::read_to_string(dir.join("subgate.json")).unwrap();
-    assert!(sg_text.contains("tracker.torrent.org"), "subgate state: {}", sg_text);
-    let sg: serde_json::Value = serde_json::from_str(&sg_text).unwrap();
-    let hits = sg["hits"].as_object().unwrap();
-    assert!(hits.values().any(|h| h["count"].as_u64().unwrap_or(0) >= 1), "hits: {}", sg_text);
-
-    std::env::remove_var("SUBSCRIBE_BLACKLIST");
     let _ = std::fs::remove_dir_all(&dir);
 }

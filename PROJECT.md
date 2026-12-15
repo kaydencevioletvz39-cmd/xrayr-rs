@@ -1,7 +1,7 @@
 # XrayR-rs 项目整体文档
 
 > 用 Rust 对 [XrayR 0.9.4](https://git.ftpd.top/subgate/XrayR)（Go 版）的完整重写。
-> 代码规模：**35 个 Rust 源文件 / 10,505 行**；54 个单元测试 + 2 个 gRPC 集成测试 + 1 个全链路冒烟测试全部通过。
+> 代码规模：**32 个 Rust 源文件 / 9,700 行**；52 个单元测试 + 2 个 gRPC 集成测试 + 1 个全链路冒烟测试全部通过。
 > 文档版本：2026-12-15　对应代码：`E:\xrayr\xrayr-rs`（v0.9.4）
 
 ---
@@ -23,10 +23,9 @@
    - 5.8 [审计规则 `common/rule.rs`](#58-审计规则)
    - 5.9 [系统状态 `common/serverstatus.rs`](#59-系统状态)
    - 5.10 [证书与 ACME `cert/`](#510-证书与-acme-cert)
-   - 5.11 [SubGate `subgate.rs`](#511-subgate-subgaters)
-   - 5.12 [控制器 `service/controller.rs`](#512-控制器-servicecontrollerrs)
-   - 5.13 [运行时编排 `runtime.rs`](#513-运行时编排-runtimers)
-   - 5.14 [CLI 与热重载 `main.rs`](#514-cli-与热重载-mainrs)
+   - 5.11 [控制器 `service/controller.rs`](#511-控制器-servicecontrollerrs)
+   - 5.12 [运行时编排 `runtime.rs`](#512-运行时编排-runtimers)
+   - 5.13 [CLI 与热重载 `main.rs`](#513-cli-与热重载-mainrs)
 6. [配置参考（config.yml）](#6-配置参考configyml)
 7. [面板 API 端点对照表](#7-面板-api-端点对照表)
 8. [Xray 配置生成规则](#8-xray-配置生成规则)
@@ -41,9 +40,9 @@
 
 XrayR 是一个"多面板 Xray 后端框架"：对接 SSPanel/V2board 等前端面板，拉取节点与用户信息，生成代理入站配置，统计流量并上报，管理证书、在线设备、审计规则等。
 
-Go 版把 xray-core 作为库**内嵌**进进程，并替换了默认 dispatcher（`app/mydispatcher`）来实现在线 IP、限速、规则拦截、SubGate 钩子等连接级逻辑。Rust 无法直接内嵌 Go 的 xray-core，因此本重写采用**外置核心**架构：
+Go 版把 xray-core 作为库**内嵌**进进程，并替换了默认 dispatcher（`app/mydispatcher`）来实现在线 IP、限速、规则拦截等连接级逻辑。Rust 无法直接内嵌 Go 的 xray-core，因此本重写采用**外置核心**架构：
 
-- Rust 进程负责全部控制面：面板对接、配置生成、证书、用户同步、流量统计、上报、在线/设备/限速记账、规则匹配、SubGate。
+- Rust 进程负责全部控制面：面板对接、配置生成、证书、用户同步、流量统计、上报、在线/设备/限速记账、规则匹配。
 - 生成标准 `config.json` 并拉起外部 `xray run -c config.json` 进程。
 - 通过本地 gRPC（`HandlerService` / `StatsService` / `LoggerService`）管理用户与读取统计。
 - 通过 tail 解析 xray 的 `access.log` 获取每条被接受连接的 `(src_ip, dest, inbound_tag, email)`，替代 Go 版进程内 dispatcher 钩子。
@@ -67,7 +66,6 @@ Go 版把 xray-core 作为库**内嵌**进进程，并替换了默认 dispatcher
 | 限速 | `determineRate` 节点/用户取小；令牌桶 `TokenBucket`；自动限速状态机（WarnTimes / LimitSpeed / LimitDuration） |
 | 审计规则 | 面板规则 + 本地 `rulelist`；访问日志目标匹配；`ReportIllegal` 上报 |
 | 配置热重载 | 1 秒 mtime 轮询 + 3 秒去抖，关闭旧实例并重启 |
-| SubGate | 机器/Token 授权绑定、按用户 JSONL 访问日志、黑名单正则命中统计持久化 |
 | CLI | `xrayr [-c config] [--xray bin]`、`xrayr version`、`xrayr x25519 [-i key]` |
 | 纯 Rust 依赖 | ACME、x25519、P-256 ECDSA、CSR/DER、RESP2 Redis 客户端均自实现，Windows GNU 工具链无需 C 编译器即可构建 |
 
@@ -84,7 +82,6 @@ Go 版把 xray-core 作为库**内嵌**进进程，并替换了默认 dispatcher
                     │   cert_monitor（ACME 续期）                                         │
                     │ runtime/App  编排、配置生成、热重载、重启 xray                           │
                     │ cert/  ACME(HTTP-01/DNS-01) + DER/CSR                                │
-                    │ subgate/ 授权、按用户日志、黑名单命中统计                                │
                     └───────┬───────────────────────────────▲────────────────────────────┘
                             │ 写 config.json，spawn          │ gRPC 127.0.0.1:<api_port>
                             │ `xray run -c config.json`      │ HandlerService.AlterInbound(Add/RemoveUser)
@@ -97,25 +94,24 @@ Go 版把 xray-core 作为库**内嵌**进进程，并替换了默认 dispatcher
                             ▼
               common/accesslog  tail + 解析（src_ip / dest / inbound / email）
                             │ broadcast 广播
-              ┌─────────────┼──────────────────┐
-              ▼             ▼                  ▼
-        limiter 在线IP/设备限制   rule 审计规则匹配      SubGate 用户日志+黑名单
-              │             │
+              ┌─────────────┴──────────────┐
+              ▼                            ▼
+        limiter 在线IP/设备限制   rule 审计规则匹配
+              │                            │
               └──── 结果由 controller.user_monitor 汇总上报面板 ────┘
 ```
 
 ### 启动时序（`App::start`）
 
 1. 初始化日志（`tracing`，可重载过滤器）。
-2. 若 `SubGate.Enable=true`：`SubGate::start` 校验 Token 与状态文件绑定，失败则整体启动失败。
-3. 逐节点创建面板客户端（`build_api`）与 `Controller`，调用 `initialize()`：拉取 `GetNodeInfo`（端口为 0 报错）与 `GetUserList`（失败致命）。
-4. 选取空闲本地端口作为 xray API 端口；确定访问日志路径（`Log.AccessPath` 或 `<配置目录>/access.log`）。
-5. 为需要 TLS 的节点解析证书（`CertManager::ensure_cert`：file 模式取路径；http/dns 模式已有证书直接复用，否则走 ACME 签发）。
-6. `build_config` 生成完整 `config.json`，`XrayInstance::start` 写文件、拉起 xray、轮询 gRPC 就绪（最多 15 秒，提前退出报错）。
-7. 为每个节点：gRPC 注册全部用户 → `limiter.add_inbound_limiter` → 拉取并注册审计规则。
-8. 启动后台任务：
+2. 逐节点创建面板客户端（`build_api`）与 `Controller`，调用 `initialize()`：拉取 `GetNodeInfo`（端口为 0 报错）与 `GetUserList`（失败致命）。
+3. 选取空闲本地端口作为 xray API 端口；确定访问日志路径（`Log.AccessPath` 或 `<配置目录>/access.log`）。
+4. 为需要 TLS 的节点解析证书（`CertManager::ensure_cert`：file 模式取路径；http/dns 模式已有证书直接复用，否则走 ACME 签发）。
+5. `build_config` 生成完整 `config.json`，`XrayInstance::start` 写文件、拉起 xray、轮询 gRPC 就绪（最多 15 秒，提前退出报错）。
+6. 为每个节点：gRPC 注册全部用户 → `limiter.add_inbound_limiter` → 拉取并注册审计规则。
+7. 启动后台任务：
    - 访问日志 tailer（`run_tailer`）；
-   - 访问事件分发器（limiter → rule → SubGate）；
+   - 访问事件分发器（limiter → rule）；
    - 每节点周期监控任务（间隔 `UpdatePeriodic` 秒）。
 
 ### 一次监控周期（`Controller::monitor`）
@@ -153,7 +149,6 @@ xrayr-rs/
 │   ├── lib.rs                  # 模块导出
 │   ├── config.rs               # 配置模型、大小写不敏感 + 弱类型解析、默认值
 │   ├── runtime.rs              # App：启动/关闭/节点变化重载/访问事件分发
-│   ├── subgate.rs              # SubGate 授权/日志/黑名单
 │   ├── api/                    # 面板 API 客户端
 │   │   ├── mod.rs              # 模型、Api trait、错误、HTTP 工具、serde 辅助
 │   │   ├── sspanel.rs / v2board.rs / pmpanel.rs / proxypanel.rs
@@ -195,7 +190,7 @@ xrayr-rs/
 | `src/cert/acme.rs` | 543 | `src/service/controller.rs` | 537 |
 | `src/api/proxypanel.rs` | 452 | `src/xray/inbound.rs` | 425 |
 | `src/api/mod.rs` | 391 | `src/api/bunpanel.rs` | 385 |
-| `src/subgate.rs` | 375 | `src/api/v2raysocks.rs` | 371 |
+| `src/api/v2raysocks.rs` | 371 | `src/common/accesslog.rs` | 239 |
 | `src/api/gov2panel.rs` | 356 | `src/cert/dns.rs` | 341 |
 | `src/runtime.rs` | 328 | `src/api/pmpanel.rs` | 324 |
 | `src/xray/user.rs` | 266 | `src/xray/config_gen.rs` | 241 |
@@ -428,24 +423,7 @@ TypedMessage 类型 URL 常量：`xray.app.proxyman.command.AddUserOperation`、
 | `cloudflare` | `CLOUDFLARE_DNS_API_TOKEN` / `CF_API_TOKEN` / `CLOUDFLARE_API_TOKEN` | 逐级后缀查 zone `GET /client/v4/zones?name=`；创建 TXT `POST /zones/{id}/dns_records`；cleanup 删除记录；token 格式 `zone_id|record_id` |
 | `alidns` / `aliyun` | `ALICLOUD_ACCESS_KEY`（或 `_ID`）+ `ALICLOUD_SECRET_KEY` | RPC 风格 `https://alidns.aliyuncs.com/`，HMAC-SHA1 签名（RFC3986 编码、UTC 时间戳 `YYYY-MM-DDTHH:MM:SSZ`）；`DescribeDomainRecords` 找 zone、`AddDomainRecord` 建 TXT、`DeleteDomainRecord` 清理；token 为 `RecordId` |
 
-### 5.11 SubGate `subgate.rs`
-
-> 上游 zip 中 `subgate/` 目录缺失（`cmd/root.go` 与 `panel/config.go` 有引用但无源码），本模块按配置注释与调用语义兼容重写。
-
-- `SubGate::start(cfg, config_dir)`：
-  - `Token` 去空格后必填且长度 ≥ 8，否则返回 `SubGate startup failed: ...`（`App::start` 直接失败）；
-  - `token_hash = SHA256(token)`；`machine_id = SHA256(hostname-os-arch)` 前 16 位；
-  - 状态文件 `DataPath`（默认 `<配置目录>/subgate.json`）：若已存在且 `token_hash` 或 `machine_id` 不符 → 启动失败；
-  - 黑名单：状态文件 `blacklist` 为空时读取 `SUBSCRIBE_BLACKLIST`（逗号分隔正则）；
-  - 创建 `UserLogPath`（默认 `<配置目录>/subgate/`）与状态目录，写入授权状态并 flush。
-- 后台 worker（`tokio::spawn`）：
-  - 收到事件 → 追加 JSON 行到 `UserLogPath/<sanitized_email>.log`：`{ts, src_ip, dest, email, blacklisted}`；
-  - `total_events += 1`；命中黑名单时累加 `hits[email] = {count, last_ts, last_dest}` 并置脏、告警日志；
-  - 每 5 秒 flush 一次（仅脏时），停止/`Drop` 时再 flush。
-- `hook()` / `emit(src_ip, dest, email)`：由 `runtime::App::handle_access_event` 对每个带 email 的 `accepted` 事件调用。
-- `snapshot()` 返回当前状态；`stop()` 发送停止信号、中止任务并 flush。
-
-### 5.12 控制器 `service/controller.rs`
+### 5.11 控制器 `service/controller.rs`
 
 - `Controller { panel_type, api: Arc<dyn Api>, config, client_info, node_info: RwLock<NodeInfo>, tag: RwLock<String>, users: RwLock<Vec<UserInfo>>, started_at, auto_limit: Mutex<AutoLimitState>, last_cert_check }`。
 - `node_tag(node, cfg) = "{NodeType}_{ListenIP}_{Port}"`。
@@ -470,16 +448,16 @@ TypedMessage 类型 URL 常量：`xray.app.proxyman.command.AddUserOperation`、
 - `compare_user_list(old, new)`：按完整 `UserInfo` 做集合差，保持原顺序（速度等字段变化视为删+增，与 Go 一致）。
 - 辅助：`unix_now()`、`format_ts()`（`MM-DD HH:MM:SS` UTC）。
 
-### 5.13 运行时编排 `runtime.rs`
+### 5.12 运行时编排 `runtime.rs`
 
-- `App { config, config_dir, xray_bin, cert_manager, controllers, xray: tokio::Mutex<Option<XrayInstance>>, xray_client, api_port, access_log, op_lock, limiter, rules, subgate, access_tx: broadcast::Sender<AccessEvent>, shutdown_tx: watch::Sender<bool>, tasks }`。
+- `App { config, config_dir, xray_bin, cert_manager, controllers, xray: tokio::Mutex<Option<XrayInstance>>, xray_client, api_port, access_log, op_lock, limiter, rules, access_tx: broadcast::Sender<AccessEvent>, shutdown_tx: watch::Sender<bool>, tasks }`。
 - `App::start(config, xray_bin)`：见"启动时序"；广播通道容量 8192。
-- `handle_access_event(ev)`：`limiter.on_access` → 若有 email：`rules.detect`（命中打印 `User ... access ... reject by rule`）→ `subgate.emit(src_ip, dest_host, email)`。
+- `handle_access_event(ev)`：`limiter.on_access` → 若有 email：`rules.detect`（命中打印 `User ... access ... reject by rule`）。
 - `reload_with_node_change(changed, new_node, new_users)`（调用方已持 `op_lock`）：更新节点/tag/用户 → 重新 `build_node_specs`（解析证书）→ `build_config` → `instance.start` 重启 → 为所有控制器重注册用户、重建 limiter、重新拉规则。
-- `shutdown()`：发停止信号 → 等 100ms → abort 所有任务 → 停 xray → 停 SubGate。
+- `shutdown()`：发停止信号 → 等 100ms → abort 所有任务 → 停 xray。
 - `pick_free_port()`：绑定 `127.0.0.1:0` 取端口后释放。
 
-### 5.14 CLI 与热重载 `main.rs`
+### 5.13 CLI 与热重载 `main.rs`
 
 - clap 定义：全局参数 `-c/--config`、`--xray`；子命令 `version`、`x25519 [-i/--input]`；无子命令进入运行模式。
 - `x25519`：随机 32 字节或 Base64URL(no pad) 解码输入 → clamp（`[0]&=248; [31]&=127; [31]|=64`）→ `x25519-dalek` 计算公钥 → 输出 `Private key: ...` / `Public key: ...`（与 Go 版一致，已用 RFC 7748 向量校验）。
@@ -500,10 +478,6 @@ TypedMessage 类型 URL 常量：`xray.app.proxyman.command.AddUserOperation`、
 | `Log.Level` | string | `none` | xray 日志级别：`none/error/warning/info/debug` |
 | `Log.AccessPath` | string | 空 | 访问日志路径；为空时使用 `<配置目录>/access.log` |
 | `Log.ErrorPath` | string | 空 | xray 错误日志路径（空则输出到 stdout） |
-| `SubGate.Enable` | bool | false | 启用 SubGate |
-| `SubGate.DataPath` | string | `<配置目录>/subgate.json` | 状态文件 |
-| `SubGate.UserLogPath` | string | `<配置目录>/subgate` | 每用户日志目录 |
-| `SubGate.Token` | string | 空 | 授权 Token（≥8 字符，与状态文件绑定） |
 | `DnsConfigPath` | string | 空 | 自定义 DNS JSON（如 `dns.json`） |
 | `RouteConfigPath` | string | 空 | 自定义路由 JSON（如 `route.json`） |
 | `InboundConfigPath` | string | 空 | 自定义入站 JSON 数组（如 `custom_inbound.json`） |
@@ -610,7 +584,6 @@ cp config/config.yml.example config/config.yml
 | `ACME_DIRECTORY_URL` | 覆盖 ACME 目录地址（可指向 staging 测试） |
 | `ACME_HTTP_BIND` | HTTP-01 监听地址，默认 `0.0.0.0:80` |
 | `DNS_HOOK` | `Provider: exec` 时执行的外部命令 |
-| `SUBSCRIBE_BLACKLIST` | SubGate 黑名单正则（逗号分隔） |
 | `XRAY_LOCATION_ASSET` / `XRAY_LOCATION_CONFIG` | 程序自动设置为配置目录，并传给 xray 子进程 |
 
 ### 9.5 Docker
@@ -624,7 +597,6 @@ cp config/config.yml.example config/config.yml
 | `config.json` | `<配置目录>/config.json` |
 | `access.log` | `Log.AccessPath` 或 `<配置目录>/access.log` |
 | 证书/账户 | `<配置目录>/cert/accounts/<email>.json`、`cert/certificates/<domain>.crt/.key/.json` |
-| SubGate | `<配置目录>/subgate.json`、`<配置目录>/subgate/<user>.log` |
 
 ---
 
@@ -634,7 +606,7 @@ cp config/config.yml.example config/config.yml
 
 | 套件 | 命令 | 结果 |
 | --- | --- | --- |
-| 单元测试（lib） | `cargo test` | **54 passed** |
+| 单元测试（lib） | `cargo test` | **52 passed** |
 | gRPC 往返 | `cargo test --test grpc_roundtrip` | **2 passed** |
 | 全链路冒烟 | `cargo test --features test-utils --test runtime_smoke -- --nocapture` | **1 passed**（约 5 秒） |
 | Release 构建 | `cargo build --release --bin xrayr` | 成功，`xrayr.exe` 约 6.3 MB |
@@ -654,7 +626,6 @@ cp config/config.yml.example config/config.yml
 - `common::redis_mini`：RESP 编码、bulk/nil/error 解析。
 - `common::serverstatus`：采样值范围。
 - `cert`：目录布局、无效证书触发续期、file 模式校验、`tls` 模式明确报错、RFC3986 编码、UTC 时间戳、alidns 签名确定性、base_domain、CSR DER 解析 + ES256 验签。
-- `subgate`：Token 校验、hook 写用户日志与黑名单命中、状态持久化、换 Token 重启被拒。
 - `service::controller`：用户列表 diff、节点 tag、证书需求判定、时间戳格式。
 
 ### 10.3 集成测试
@@ -667,8 +638,7 @@ cp config/config.yml.example config/config.yml
   4. 流量上报内容 `user_id=1, u=600, d=1400` 且上报后计数清零；
   5. 访问日志解析 → 在线 IP 上报；
   6. 审计规则（本地 rulelist + 面板规则）命中 → `detectlog` 上报；
-  7. SubGate 状态文件写入黑名单命中记录；
-  8. 关闭时持久化状态。
+  7. 关闭时正常退出。
 
 ### 10.4 其他已验证项
 
@@ -694,8 +664,7 @@ cp config/config.yml.example config/config.yml
 | `common/rule` | `src/common/rule.rs` | 审计规则 |
 | `common/serverstatus` | `src/common/serverstatus.rs` | 系统状态 |
 | `common/mylego` | `src/cert/*` | 自实现 ACME |
-| `subgate`（缺失） | `src/subgate.rs` | 兼容重写 |
-| `app/mydispatcher` | `src/common/accesslog.rs` + limiter/rule/subgate | 访问日志替代 dispatcher hook |
+| `app/mydispatcher` | `src/common/accesslog.rs` + limiter/rule | 访问日志替代 dispatcher hook |
 
 ### 11.2 差异与限制（务必了解）
 
@@ -710,7 +679,6 @@ cp config/config.yml.example config/config.yml
 | DNS-01 Provider | lego 全量 provider | `cloudflare`、`alidns`/`aliyun`、`exec`/`manual`（`DNS_HOOK`） |
 | 在线 IP 语义 | 每次上报后重置 `UserOnlineIP` | 滑动窗口（`2×UpdatePeriodic`，最少 60 秒） |
 | 全局设备限制判定 | 先判 `len(ipMap) > deviceLimit` 再添加（允许 deviceLimit+1 个） | `len(ipMap) >= deviceLimit` 即拒绝新 IP（修正了 Go 的边界） |
-| SubGate | 上游 zip 缺失源码 | 按配置/调用语义兼容重写（见 §5.11） |
 | 节点变化检测 | `reflect.DeepEqual(NodeInfo)` | `NodeInfo: PartialEq` 字段比较，等价 |
 | 依赖 | Go modules | 为兼容无 C 编译器环境精确锁定部分 crate 版本 |
 
@@ -749,7 +717,6 @@ cp config/config.yml.example config/config.yml
 | 审计规则 | `src/common/rule.rs::RuleManager::detect` / `get_detect_result` |
 | 证书签发 | `src/cert/mod.rs::CertManager::ensure_cert` / `renew_cert` |
 | ACME | `src/cert/acme.rs::obtain_certificate` |
-| SubGate | `src/subgate.rs::SubGate::start` / `emit` / `stop` |
 | 面板客户端工厂 | `src/api/mod.rs::build_api` |
 
 ### 12.3 常用命令

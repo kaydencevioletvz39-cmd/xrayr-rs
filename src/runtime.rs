@@ -1,5 +1,5 @@
 //! Runtime orchestration: owns the controllers, the supervised xray process, the limiter, the
-//! audit rules, SubGate and the access-log event pipeline. Equivalent of `panel/panel.go` +
+//! audit rules and the access-log event pipeline. Equivalent of `panel/panel.go` +
 //! `cmd/root.go` run loop.
 
 use crate::api::build_api;
@@ -9,7 +9,6 @@ use crate::common::limiter::Limiter;
 use crate::common::rule::RuleManager;
 use crate::config::PanelConfig;
 use crate::service::controller::{node_needs_cert, node_tag, Controller};
-use crate::subgate::SubGate;
 use crate::xray::config_gen::{build_config, NodeSpec};
 use crate::xray::{XrayClient, XrayInstance};
 use std::path::PathBuf;
@@ -39,7 +38,6 @@ pub struct App {
     pub op_lock: tokio::sync::Mutex<()>,
     pub limiter: Arc<Limiter>,
     pub rules: Arc<RuleManager>,
-    pub subgate: Option<Arc<SubGate>>,
     pub access_tx: broadcast::Sender<AccessEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -49,29 +47,15 @@ impl App {
     pub async fn start(config: PanelConfig, xray_bin: PathBuf) -> Result<Arc<App>, String> {
         let config_dir = std::fs::canonicalize(&config.config_dir).unwrap_or_else(|_| config.config_dir.clone());
 
-        // SubGate (authorization failure is fatal, mirrors cmd/root.go).
-        let subgate = match &config.subgate {
-            Some(sg) if sg.enable => Some(SubGate::start(sg, &config_dir)?),
-            _ => None,
-        };
-
         // Controllers: build API clients and fetch initial node info / users.
         let mut controllers: Vec<Arc<Controller>> = Vec::new();
         for node_cfg in &config.nodes {
             let api = match build_api(&node_cfg.panel_type, node_cfg.api_config.clone()) {
                 Ok(a) => a,
-                Err(e) => {
-                    if let Some(sg) = &subgate {
-                        sg.stop();
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             };
             let ctrl = Controller::new(node_cfg.panel_type.clone(), api, node_cfg.controller_config.clone());
             if let Err(e) = ctrl.initialize().await {
-                if let Some(sg) = &subgate {
-                    sg.stop();
-                }
                 return Err(e);
             }
             controllers.push(ctrl);
@@ -119,7 +103,6 @@ impl App {
             op_lock: tokio::sync::Mutex::new(()),
             limiter,
             rules,
-            subgate,
             access_tx,
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
@@ -162,7 +145,7 @@ impl App {
             }));
         }
 
-        // Access event dispatcher: limiter + audit rules + SubGate
+        // Access event dispatcher: limiter + audit rules
         {
             let app_ref = app.clone();
             let mut shutdown = shutdown_rx.clone();
@@ -232,9 +215,6 @@ impl App {
         if self.rules.detect(&ev.inbound_tag, &ev.dest, &ev.email) {
             tracing::error!("User {} access {} reject by rule", ev.email, ev.dest);
         }
-        if let Some(sg) = &self.subgate {
-            sg.emit(&ev.src_ip, &ev.dest_host, &ev.email);
-        }
     }
 
     /// Rebuild the xray config after a node changed, restart xray, re-register all users, limiters
@@ -283,7 +263,7 @@ impl App {
         Ok(())
     }
 
-    /// Stop background tasks, the xray process and SubGate.
+    /// Stop background tasks and the xray process.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         // Give tasks a moment to observe the shutdown signal, then abort the rest.
@@ -294,9 +274,6 @@ impl App {
         }
         if let Some(mut instance) = self.xray.lock().await.take() {
             instance.stop().await;
-        }
-        if let Some(sg) = &self.subgate {
-            sg.stop();
         }
         tracing::info!("XrayR stopped");
     }

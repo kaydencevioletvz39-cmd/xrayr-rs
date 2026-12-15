@@ -1,8 +1,8 @@
 //! Xray access-log parsing and tailing.
 //!
 //! In the Go project the custom dispatcher calls in-process hooks for online-IP tracking,
-//! audit rules and SubGate. When supervising a stock `xray` binary we get the same facts from
-//! its access log:
+//! audit rules. When supervising a stock `xray` binary we get the same facts from its access
+//! log:
 //!
 //! `2026/12/15 15:04:05 from 1.2.3.4:54321 accepted tcp:example.com:443 [tag >> freedom] email: tag|u@x.com|42`
 
