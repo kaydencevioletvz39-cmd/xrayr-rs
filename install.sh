@@ -11,6 +11,8 @@
 #   XRAYR_ASSET   Release 资产后缀（默认按架构：amd64 / arm64 / armv7）
 
 set -o pipefail
+# 非登录 shell（如 cron / 部分 SSH 场景）可能缺少标准 PATH
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 APP_NAME="XrayR"
 SERVICE_NAME="xrayr"
