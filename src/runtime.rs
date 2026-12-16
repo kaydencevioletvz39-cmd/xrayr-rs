@@ -85,10 +85,9 @@ impl App {
         let xray_config = build_config(&config, &specs, api_port, &access_log, kernel)?;
         instance.start(&xray_config).await?;
         tracing::info!("Data-plane kernel: {} ({})", kernel.name(), xray_bin.display());
-        if !kernel.has_grpc() {
-            tracing::warn!(
-                "kernel {} has no gRPC API: users are baked into config.json and any user change restarts the kernel; \
-                 traffic statistics, online-device tracking and audit rules are unavailable",
+        if kernel.bakes_users() {
+            tracing::info!(
+                "kernel {} bakes the initial user list into config.json; further user changes use gRPC AlterInbound",
                 kernel.name()
             );
         }
@@ -124,7 +123,7 @@ impl App {
             let tag = ctrl.current_tag();
             let node = ctrl.node();
             let users = ctrl.current_users();
-            if app.kernel.has_grpc() {
+            if !app.kernel.bakes_users() {
                 match ctrl.add_all_users(&app.xray_client).await {
                     Ok(n) => tracing::info!("node {}: added {} users to inbound {}", ctrl.client_info.node_id, n, tag),
                     Err(e) => tracing::error!("node {}: add users failed: {}", ctrl.client_info.node_id, e),
@@ -255,7 +254,7 @@ impl App {
             let tag = ctrl.current_tag();
             let node = ctrl.node();
             let users = ctrl.current_users();
-            if self.kernel.has_grpc() {
+            if !self.kernel.bakes_users() {
                 if let Err(e) = ctrl.add_all_users(&self.xray_client).await {
                     tracing::error!("node {}: add users after restart failed: {}", ctrl.client_info.node_id, e);
                 }

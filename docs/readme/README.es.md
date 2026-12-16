@@ -104,7 +104,7 @@ Al ejecutarse entra en el menú de gestión; elegir `1. 安装 XrayR` (instalar)
 5. guardado del script de mantenimiento en `/usr/local/XrayR/install.sh` y creación del comando
    `/usr/local/bin/xrayr` (después, escribir `xrayr` abre el menú).
 
-Antes de instalar, el script muestra los kernels disponibles: `1) Xray-core` (predeterminado, completo) o `2) X-Rust` (núcleo Rust opcional, [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust); usuarios estáticos, sin gRPC, sin estadísticas de tráfico). En modo no interactivo usa `--kernel xrust` o `KERNEL=xrust`; luego se cambia desde el menú `11. Cambiar kernel` o con `xrayr switch-kernel`.
+Antes de instalar, el script muestra los kernels disponibles: `1) Xray-core` (predeterminado, completo) o `2) X-Rust` (núcleo Rust opcional, [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust) ≥ 0.1.1; misma API gRPC, estadísticas de tráfico y registro de accesos que Xray-core). En modo no interactivo usa `--kernel xrust` o `KERNEL=xrust`; luego se cambia desde el menú `11. Cambiar kernel` o con `xrayr switch-kernel`.
 
 Menú (la salida del script está en chino):
 
@@ -184,7 +184,8 @@ xrayr status
 xrayr log                         # seguir los registros (journalctl con systemd, si no tail /var/log/xrayr.log)
 xrayr enable|disable              # activar / desactivar el autoarranque
 xrayr version
-xrayr upgrade-script              # actualizar el script de mantenimiento desde la rama main (y refrescar el comando xrayr)xrayr switch-kernel               # cambiar el kernel (Xray-core / X-Rust)
+xrayr upgrade-script              # actualizar el script de mantenimiento desde la rama main (y refrescar el comando xrayr)
+xrayr switch-kernel               # cambiar el kernel (Xray-core / X-Rust)
 ```
 
 Variables de entorno opcionales:
@@ -212,7 +213,7 @@ Se necesita un ejecutable `xray` (en Windows, `xray.exe`) de **Xray-core v1.8.20
 - indicado con `--xray /path/to/xray`; o
 - apuntado por la variable de entorno `XRAY_BIN=/path/to/xray`.
 
-También se puede usar [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust): `--xray /usr/local/bin/x-rust` o `XRAY_BIN=/usr/local/bin/x-rust` (se detecta por el nombre del binario; `XRAYR_KERNEL=xray|xrust` lo fuerza). X-Rust no tiene API gRPC: los usuarios del panel se escriben en `config.json`, cualquier cambio de usuario reinicia el núcleo y las estadísticas de tráfico / dispositivos en línea / reglas de auditoría no están disponibles. REALITY, XTLS Vision, XHTTP, mKCP, QUIC, h2, PROXY protocol y plugins SIP003 de Shadowsocks se rechazan al generar la configuración; el enrutamiento conserva solo reglas domain/ip/port/network/inboundTag.
+También se puede usar [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust): `--xray /usr/local/bin/x-rust` o `XRAY_BIN=/usr/local/bin/x-rust` (se detecta por el nombre del binario; `XRAYR_KERNEL=xray|xrust` lo fuerza). X-Rust ≥ 0.1.1 también expone la API gRPC, estadísticas y un registro de accesos en formato Xray: la configuración mantiene `api`/`stats`/`policy`/`log.access`/`log.error`, los usuarios se añaden/quitan por gRPC y el tráfico se lee por usuario. La lista inicial sigue escribiéndose en `config.json` porque X-Rust exige al menos un cliente por inbound al arrancar. PROXY protocol, ofuscación de cabecera HTTP sobre TCP, `xver` de REALITY, Shadowsocks-Plugin y Shadowsocks multiusuario no AEAD/SS2022 se rechazan al generar la configuración; el enrutamiento conserva solo reglas domain/ip/port/network/inboundTag y se omite `sniffing`.
 
 ### 5.2 Configuración
 
@@ -407,7 +408,7 @@ Campos comunes de `Nodes[]`:
 | Objetos del panel enviados como `null` / `[]` (Xboard, paneles PHP) | `encoding/json` los ignora silenciosamente | se deserializan como valores nulos; ya no falla el arranque con `invalid type: null` |
 | Grafía de las claves de transporte VLESS | solo `network_settings` con `EnableVless` | gana la grafía que contiene datos, por lo que el `networkSettings` de Xboard funciona |
 | `device_limit` por usuario del panel (Xboard) | sin usar (TODO) | efectivo cuando `ApiConfig.DeviceLimit` es 0 |
-| Núcleo opcional X-Rust | no compatible | se elige con `--xray .../x-rust` o `--kernel xrust`: VMess, VLESS (sin Vision), Trojan, Shadowsocks (incl. SS2022) sobre tcp/ws/httpupgrade/grpc + TLS; sin gRPC, sin estadísticas de tráfico / dispositivos en línea / auditoría; los cambios de usuario reinician el núcleo |
+| Núcleo opcional X-Rust | no compatible | se elige con `--xray .../x-rust` o `--kernel xrust` (requiere X-Rust ≥ 0.1.1): VMess, VLESS (con Vision/REALITY), Trojan, Shadowsocks (incl. SS2022) sobre tcp/ws/httpupgrade/grpc/h2/xhttp/mkcp/quic + TLS/REALITY; API gRPC, estadísticas y registro de accesos como Xray-core; usuarios iniciales escritos en `config.json`; sigue sin sniffing, enrutamiento geosite/geoip, PROXY protocol, ofuscación de cabecera TCP, SS-Plugin ni SS multiusuario no AEAD |
 
 ---
 

@@ -38,7 +38,7 @@ xray-core 改为**外置 `xray` 进程 + 本地 gRPC 控制**的架构：Rust �
 | 分类 | 能力 |
 | --- | --- |
 | 面板类型 | SSpanel、NewV2board / V2board / Xboard、PMpanel、Proxypanel、V2RaySocks、GoV2Panel、BunPanel |
-| 数据面内核 | Xray-core（默认，gRPC 控制面完整）或 [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust)（可选，Rust 新内核；静态配置、无 gRPC） |
+| 数据面内核 | Xray-core（默认）或 [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust)（可选，Rust 新内核 ≥ 0.1.1：同样提供 gRPC API / 流量统计 / access 日志） |
 | 节点协议 | VMess、VLESS（含 `xtls-rprx-vision` flow）、Trojan、Shadowsocks（含 2022 多用户）、Shadowsocks-Plugin（双入站）、dokodemo-door |
 | 传输层 | tcp、ws/websocket、http/h2、grpc、quic、httpupgrade、splithttp、mkcp / domainsocket（透传） |
 | 安全层 | TLS（证书文件 / ACME）、REALITY（本地配置或面板下发）、`rejectUnknownSni`、fallback（VLESS/Trojan）、ProxyProtocol、sniffing |
@@ -213,10 +213,14 @@ xrayr switch-kernel               # 切换数据面内核（Xray-core / X-Rust�
 
 也可以使用 [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust)（读取 Xray 风格 JSON 的 Rust 内核）：
 `--xray /usr/local/bin/x-rust` 或 `XRAY_BIN=/usr/local/bin/x-rust`。内核按二进制文件名识别（含 `x-rust` / `xrust` 即
-判为 X-Rust），`XRAYR_KERNEL=xray|xrust` 可强制指定。X-Rust 没有 gRPC API：面板用户会直接写入 `config.json`，用户变化时
-重建配置并重启内核，因此**流量统计、在线设备、审计规则不可用**；REALITY、XTLS Vision、XHTTP、mKCP、QUIC、h2、PROXY
-protocol、Shadowsocks SIP003 插件等在生成配置时会明确报错（需换回 Xray-core）；路由只保留 X-Rust 支持的
-`domain` / `ip` / `port` / `network` / `inboundTag` 规则，其余规则会被丢弃并记录警告。
+判为 X-Rust），`XRAYR_KERNEL=xray|xrust` 可强制指定。**需要 X-Rust ≥ 0.1.1**（提供 gRPC `HandlerService` /
+`StatsService` / `LoggerService`、逐用户流量统计与 Xray 格式的 access 日志）：配置里照常输出 `api` 入站、`stats`、
+`policy`、`log.access` / `log.error`，启动后与 Xray-core 一样通过 gRPC 动态增删用户、读取流量并解析 access 日志
+（在线设备 / 审计规则同样可用）。唯一区别是 X-Rust 要求每个入站在启动时至少有一个客户端，所以初始用户列表仍会写入
+`config.json`（后续变更走 gRPC，不再重启内核）。生成配置时仍会明确拒绝 X-Rust 不支持的特性：PROXY protocol /
+`acceptProxyProtocol`、TCP HTTP 伪装头、REALITY `xver`、Shadowsocks-Plugin 节点类型、Shadowsocks 非 AEAD/SS2022
+多用户；路由只保留 X-Rust 支持的 `domain` / `ip` / `port` / `network` / `inboundTag` 规则（`geosite:` / `geoip:` 等
+不生效的规则会被丢弃并记录警告），且不输出 `sniffing`。
 
 ### 5.2 配置
 
@@ -397,7 +401,7 @@ Nodes:
 | 面板下发对象为 `null` / `[]`（Xboard、PHP 面板） | `encoding/json` 静默忽略 | 反序列化为零值，不再因 `invalid type: null` 启动失败 |
 | VLESS 传输参数拼写 | `EnableVless` 时只读 `network_settings` | 两种拼写按是否有数据自动选择，Xboard 的 `networkSettings` 可用 |
 | 面板逐用户 `device_limit`（Xboard） | 未使用（TODO） | `ApiConfig.DeviceLimit` 为 0 时生效 |
-| 可选内核 X-Rust | 不支持 | 安装菜单 / `--kernel xrust` / `--xray .../x-rust` 选用：仅 VMess、VLESS（无 Vision）、Trojan、Shadowsocks（含 SS2022）+ tcp/ws/httpupgrade/grpc + TLS；无 gRPC、无流量统计 / 在线设备 / 审计；用户变更会重启内核 |
+| 可选内核 X-Rust | 不支持 | 安装菜单 / `--kernel xrust` / `--xray .../x-rust` 选用（需 X-Rust ≥ 0.1.1）：VMess、VLESS（含 Vision / REALITY）、Trojan、Shadowsocks（含 SS2022）、tcp/ws/httpupgrade/grpc/h2/xhttp/mkcp/quic + TLS/REALITY；同样走 gRPC 动态用户 / 流量统计 / access 日志；初始用户写入 `config.json`；仍不支持嗅探、geosite/geoip 路由、PROXY protocol、TCP 伪装头、SS-Plugin、SS 非 AEAD 多用户 |
 
 ---
 

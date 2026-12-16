@@ -21,7 +21,10 @@ pub enum KernelKind {
     /// Official Xray-core: gRPC HandlerService/StatsService/LoggerService, dynamic users.
     Xray,
     /// X-Rust (<https://github.com/kaydencevioletvz39-cmd/X-Rust>): Xray-style JSON config,
-    /// no gRPC API, no stats, users are baked into the config and a change restarts it.
+    /// since v0.1.1 it also serves the Xray gRPC API (dynamic users, stats, log restart) and
+    /// writes an Xray-compatible access log when `api`/`stats`/`log.access` are configured.
+    /// Unlike Xray-core it still requires at least one client per inbound at startup, so the
+    /// initial user list is baked into `config.json` as well.
     Xrust,
 }
 
@@ -49,9 +52,17 @@ impl KernelKind {
         }
     }
 
-    /// Whether the kernel exposes the Xray gRPC API (dynamic users, traffic stats).
+    /// Whether the kernel exposes the Xray gRPC API (dynamic users, traffic stats, log restart).
+    /// Both kernels do, as long as the generated config contains the `api`/`stats` sections.
     pub fn has_grpc(self) -> bool {
-        matches!(self, KernelKind::Xray)
+        true
+    }
+
+    /// Whether the initial user list must be written into `config.json` (X-Rust rejects
+    /// VLESS/VMess/Trojan inbounds without a single client). Users are still added/removed
+    /// live over gRPC afterwards.
+    pub fn bakes_users(self) -> bool {
+        matches!(self, KernelKind::Xrust)
     }
 
     pub fn name(self) -> &'static str {
@@ -178,8 +189,8 @@ impl XrayInstance {
             })
     }
 
-    /// X-Rust has no gRPC API: validate the generated config with `check`, start it and make
-    /// sure the process is still alive shortly after startup.
+    /// X-Rust: validate the generated config with `check` first, then start it and wait for the
+    /// gRPC API (the `api` inbound) to answer.
     async fn start_xrust(&mut self) -> Result<(), String> {
         tracing::info!("Checking X-Rust config: {} check -c {}", self.bin.display(), self.config_path.display());
         let output = Command::new(&self.bin)
@@ -205,21 +216,33 @@ impl XrayInstance {
         tracing::info!("Starting X-Rust: {} run -c {}", self.bin.display(), self.config_path.display());
         let child = self.spawn_child()?;
         self.child = Some(child);
-        // X-Rust has no readiness endpoint; a short grace period catches immediate exits
-        // (port in use, invalid TLS files, ...).
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        if let Some(child) = self.child.as_mut() {
-            if let Ok(Some(status)) = child.try_wait() {
-                self.child = None;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    self.child = None;
+                    return Err(format!(
+                        "X-Rust exited early with {} (config: {})",
+                        status,
+                        self.config_path.display()
+                    ));
+                }
+            }
+            if self.client.is_ready().await {
+                tracing::info!("X-Rust API is ready on 127.0.0.1:{}", self.api_port);
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
                 return Err(format!(
-                    "X-Rust exited early with {} (config: {})",
-                    status,
+                    "timed out waiting for the X-Rust API on 127.0.0.1:{} (config: {}); \
+                     X-Rust v0.1.1 or newer is required for the gRPC API",
+                    self.api_port,
                     self.config_path.display()
                 ));
             }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tracing::info!("X-Rust kernel is running (no gRPC API: users are baked into config.json)");
-        Ok(())
     }
 
     pub async fn stop(&mut self) {
@@ -250,7 +273,9 @@ mod tests {
         assert_eq!(KernelKind::detect(Path::new("target/debug/fake-xray")), KernelKind::Xray);
         assert_eq!(KernelKind::detect(Path::new("/usr/local/bin/x-rust")), KernelKind::Xrust);
         assert_eq!(KernelKind::detect(Path::new("/usr/local/bin/x_rust")), KernelKind::Xrust);
-        assert!(KernelKind::Xrust.has_grpc() == false);
+        assert!(KernelKind::Xrust.has_grpc());
         assert!(KernelKind::Xray.has_grpc());
+        assert!(KernelKind::Xrust.bakes_users());
+        assert!(!KernelKind::Xray.bakes_users());
     }
 }

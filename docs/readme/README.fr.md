@@ -104,7 +104,7 @@ Vous arrivez dans le menu de gestion ; choisir `1. 安装 XrayR` (installer) eff
 5. enregistrement du script de maintenance dans `/usr/local/XrayR/install.sh` et création de la commande
    `/usr/local/bin/xrayr` (taper ensuite `xrayr` ouvre le menu).
 
-Avant l'installation, le script affiche les noyaux disponibles : `1) Xray-core` (par défaut, complet) ou `2) X-Rust` (noyau Rust optionnel, [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust) ; utilisateurs statiques, pas de gRPC, pas de statistiques de trafic). En mode non interactif utilisez `--kernel xrust` ou `KERNEL=xrust` ; le changement se fait ensuite par le menu `11. Changer de noyau` ou `xrayr switch-kernel`.
+Avant l'installation, le script affiche les noyaux disponibles : `1) Xray-core` (par défaut, complet) ou `2) X-Rust` (noyau Rust optionnel, [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust) ≥ 0.1.1 ; même API gRPC, statistiques de trafic et journal d'accès que Xray-core). En mode non interactif utilisez `--kernel xrust` ou `KERNEL=xrust` ; le changement se fait ensuite par le menu `11. Changer de noyau` ou `xrayr switch-kernel`.
 
 Menu (la sortie du script est en chinois) :
 
@@ -184,7 +184,8 @@ xrayr status
 xrayr log                         # suivre les journaux (journalctl sous systemd, sinon tail /var/log/xrayr.log)
 xrayr enable|disable              # activer / désactiver le démarrage automatique
 xrayr version
-xrayr upgrade-script              # mettre à jour le script de maintenance depuis la branche main (et rafraîchir l'entrée xrayr)xrayr switch-kernel               # changer de noyau (Xray-core / X-Rust)
+xrayr upgrade-script              # mettre à jour le script de maintenance depuis la branche main (et rafraîchir l'entrée xrayr)
+xrayr switch-kernel               # changer de noyau (Xray-core / X-Rust)
 ```
 
 Variables d'environnement facultatives :
@@ -211,7 +212,7 @@ Il faut un exécutable `xray` (sous Windows : `xray.exe`) de **Xray-core v1.8.20
 - indiqué via `--xray /path/to/xray` ; ou
 - pointé par la variable d'environnement `XRAY_BIN=/path/to/xray`.
 
-[X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust) est également utilisable : `--xray /usr/local/bin/x-rust` ou `XRAY_BIN=/usr/local/bin/x-rust` (détecté par le nom du binaire ; `XRAYR_KERNEL=xray|xrust` force le choix). X-Rust n'a pas d'API gRPC : les utilisateurs du panneau sont écrits dans `config.json`, tout changement d'utilisateur redémarre le noyau, et les statistiques de trafic / appareils en ligne / règles d'audit ne sont pas disponibles. REALITY, XTLS Vision, XHTTP, mKCP, QUIC, h2, PROXY protocol et plugins SIP003 SHADOWSOCKS sont refusés à la génération ; le routage ne conserve que les règles domain/ip/port/network/inboundTag.
+[X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust) est également utilisable : `--xray /usr/local/bin/x-rust` ou `XRAY_BIN=/usr/local/bin/x-rust` (détecté par le nom du binaire ; `XRAYR_KERNEL=xray|xrust` force le choix). X-Rust ≥ 0.1.1 fournit aussi l'API gRPC, les statistiques et un journal d'accès au format Xray : la configuration garde `api`/`stats`/`policy`/`log.access`/`log.error`, les utilisateurs sont ajoutés/supprimés par gRPC et le trafic est lu par utilisateur. La liste initiale reste écrite dans `config.json` car X-Rust exige au moins un client par inbound au démarrage. PROXY protocol, obfuscation d'en-tête HTTP sur TCP, `xver` de REALITY, Shadowsocks-Plugin et le multi-utilisateur Shadowsocks non AEAD/SS2022 sont refusés à la génération ; le routage ne conserve que les règles domain/ip/port/network/inboundTag et `sniffing` est omis.
 
 ### 5.2 Configuration
 
@@ -405,7 +406,7 @@ Champs `Nodes[]` courants :
 | Objets du panneau envoyés en `null` / `[]` (Xboard, panneaux PHP) | `encoding/json` les ignore silencieusement | désérialisés en valeurs nulles ; plus d'échec de démarrage sur `invalid type: null` |
 | Orthographe des clés de transport VLESS | uniquement `network_settings` avec `EnableVless` | l'orthographe qui contient des données est retenue, donc le `networkSettings` de Xboard fonctionne |
 | `device_limit` par utilisateur du panneau (Xboard) | inutilisé (TODO) | effectif lorsque `ApiConfig.DeviceLimit` vaut 0 |
-| Noyau optionnel X-Rust | non pris en charge | sélection via `--xray .../x-rust` ou `--kernel xrust` : VMess, VLESS (sans Vision), Trojan, Shadowsocks (SS2022 inclus) sur tcp/ws/httpupgrade/grpc + TLS ; pas de gRPC, pas de statistiques de trafic / appareils en ligne / audit ; un changement d'utilisateur redémarre le noyau |
+| Noyau optionnel X-Rust | non pris en charge | sélection via `--xray .../x-rust` ou `--kernel xrust` (X-Rust ≥ 0.1.1 requis) : VMess, VLESS (avec Vision/REALITY), Trojan, Shadowsocks (SS2022 inclus) sur tcp/ws/httpupgrade/grpc/h2/xhttp/mkcp/quic + TLS/REALITY ; API gRPC, statistiques et journal d'accès comme Xray-core ; utilisateurs initiaux écrits dans `config.json` ; toujours pas de sniffing, routage geosite/geoip, PROXY protocol, obfuscation d'en-tête TCP, SS-Plugin ni SS multi-utilisateur non AEAD |
 
 ---
 

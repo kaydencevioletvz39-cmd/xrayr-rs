@@ -223,9 +223,9 @@ prompt_kernel() {
   echo
   echo "请选择数据面内核（可选项）："
   echo "  1) Xray-core —— 官方 Xray 内核，功能完整（REALITY / XTLS Vision / XHTTP / mKCP / QUIC 等）【默认】"
-  echo "  2) X-Rust    —— Rust 新内核（实验性 v0.1）：VMess / VLESS(无 Vision) / Trojan / Shadowsocks(含 SS2022)"
-  echo "                  仅 tcp / ws / httpupgrade / grpc + TLS，不支持 REALITY、XHTTP、mKCP、QUIC；"
-  echo "                  无 gRPC API（无流量统计 / 在线设备 / 审计规则），用户改动会重启内核"
+  echo "  2) X-Rust    —— Rust 新内核（需 ≥ 0.1.1，优先下载 Release 资产）：VMess / VLESS(含 Vision/REALITY) / Trojan / Shadowsocks(含 SS2022)"
+  echo "                  支持 tcp / ws / httpupgrade / grpc / h2 / xhttp / mkcp / quic + TLS/REALITY，"
+  echo "                  与 Xray-core 一样提供 gRPC 动态用户 / 流量统计 / access 日志；不支持嗅探、geosite/geoip 路由"
   echo
   read -r -p "请输入选择 [1-2]（默认 1）: " choice || choice=""
   case "$choice" in

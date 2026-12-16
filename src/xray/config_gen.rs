@@ -50,17 +50,15 @@ pub fn build_config(
     let mut inbounds: Vec<Value> = Vec::new();
     let mut outbounds: Vec<Value> = Vec::new();
 
-    // Local API inbound (dokodemo-door routed to the api outbound tag "api").
-    // X-Rust has no gRPC API and rejects unknown protocols, so this is Xray-core only.
-    if !xrust {
-        inbounds.push(json!({
-            "tag": "api",
-            "listen": "127.0.0.1",
-            "port": api_port,
-            "protocol": "dokodemo-door",
-            "settings": { "address": "127.0.0.1" },
-        }));
-    }
+    // Local API inbound (dokodemo-door serving the gRPC API on 127.0.0.1:<api_port>).
+    // Both Xray-core and X-Rust (>= 0.1.1) serve HandlerService/StatsService/LoggerService here.
+    inbounds.push(json!({
+        "tag": "api",
+        "listen": "127.0.0.1",
+        "port": api_port,
+        "protocol": "dokodemo-door",
+        "settings": { "address": "127.0.0.1" },
+    }));
 
     for spec in specs {
         if spec.node.node_type == "Shadowsocks-Plugin" {
@@ -116,14 +114,11 @@ pub fn build_config(
     } else {
         Map::new()
     };
-    let mut rules: Vec<Value> = Vec::new();
-    if !xrust {
-        rules.push(json!({
-            "type": "field",
-            "inboundTag": ["api"],
-            "outboundTag": "api",
-        }));
-    }
+    let mut rules: Vec<Value> = vec![json!({
+        "type": "field",
+        "inboundTag": ["api"],
+        "outboundTag": "api",
+    })];
     if let Some(existing) = routing.remove("rules") {
         if let Some(arr) = existing.as_array() {
             rules.extend(arr.iter().cloned());
@@ -136,6 +131,7 @@ pub fn build_config(
         let known: std::collections::HashSet<String> = outbounds
             .iter()
             .filter_map(|o| o.get("tag").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            .chain(std::iter::once("api".to_string()))
             .collect();
         let before = rules.len();
         rules.retain(|r| xrust_rule_supported(r, &known));
@@ -149,45 +145,39 @@ pub fn build_config(
     routing.insert("rules".into(), Value::Array(rules));
 
     let mut root = Map::new();
-    if xrust {
-        // X-Rust only reads log.loglevel; it has no API/stats/policy/DNS sections and writes
-        // no access log file.
-        root.insert("log".into(), json!({ "loglevel": panel.log_level() }));
-    } else {
-        root.insert(
-            "log".into(),
-            json!({
-                "loglevel": panel.log_level(),
-                "access": access_log,
-                "error": panel.error_log_path().unwrap_or(""),
-            }),
-        );
-        root.insert(
-            "api".into(),
-            json!({
-                "tag": "api",
-                "services": ["HandlerService", "StatsService", "LoggerService"],
-            }),
-        );
-        root.insert("stats".into(), json!({}));
-        root.insert(
-            "policy".into(),
-            json!({
-                "levels": {
-                    "0": {
-                        "handshake": panel.connection.handshake,
-                        "connIdle": panel.connection.conn_idle,
-                        "uplinkOnly": panel.connection.uplink_only,
-                        "downlinkOnly": panel.connection.downlink_only,
-                        "bufferSize": panel.connection.buffer_size,
-                        "statsUserUplink": true,
-                        "statsUserDownlink": true,
-                    }
+    root.insert(
+        "log".into(),
+        json!({
+            "loglevel": panel.log_level(),
+            "access": access_log,
+            "error": panel.error_log_path().unwrap_or(""),
+        }),
+    );
+    root.insert(
+        "api".into(),
+        json!({
+            "tag": "api",
+            "services": ["HandlerService", "StatsService", "LoggerService"],
+        }),
+    );
+    root.insert("stats".into(), json!({}));
+    root.insert(
+        "policy".into(),
+        json!({
+            "levels": {
+                "0": {
+                    "handshake": panel.connection.handshake,
+                    "connIdle": panel.connection.conn_idle,
+                    "uplinkOnly": panel.connection.uplink_only,
+                    "downlinkOnly": panel.connection.downlink_only,
+                    "bufferSize": panel.connection.buffer_size,
+                    "statsUserUplink": true,
+                    "statsUserDownlink": true,
                 }
-            }),
-        );
-    }
-    if !xrust && !panel.dns_config_path.is_empty() {
+            }
+        }),
+    );
+    if !panel.dns_config_path.is_empty() {
         let path = panel.resolve_path(&panel.dns_config_path);
         let dns = read_json_file(&path)?;
         root.insert("dns".into(), dns);
@@ -254,28 +244,18 @@ fn validate_xrust_node(spec: &NodeSpec) -> Result<(), String> {
         }
     }
     if n.enable_reality {
-        return Err(format!(
-            "X-Rust does not support REALITY ({}): use TLS or switch back to the Xray-core kernel",
-            id
-        ));
-    }
-    if !n.vless_flow.is_empty() {
-        return Err(format!(
-            "X-Rust does not support VLESS flow / XTLS Vision ({})",
-            id
-        ));
+        // X-Rust implements REALITY (X25519 / X25519MLKEM768, shortIds, serverNames, maxTimeDiff)
+        // but not the `xver` PROXY-protocol variants.
+        let xver = n.reality_config.as_ref().map(|r| r.proxy_protocol_ver).unwrap_or(0);
+        if xver != 0 {
+            return Err(format!(
+                "X-Rust does not support REALITY xver {} ({}): set Xver to 0 for this node",
+                xver, id
+            ));
+        }
     }
     let transport = crate::xray::inbound::transport_protocol_build(&n.transport_protocol)
         .map_err(|e| format!("{} ({})", e, id))?;
-    match transport {
-        "tcp" | "websocket" | "httpupgrade" | "grpc" => {}
-        other => {
-            return Err(format!(
-                "X-Rust does not support transport {} ({}): supported transports are tcp / ws / httpupgrade / grpc",
-                other, id
-            ))
-        }
-    }
     if transport == "tcp" && n.header.as_ref().map_or(false, |h| !h.is_null()) {
         return Err(format!(
             "X-Rust does not support the TCP HTTP header obfuscation ({})",
@@ -309,8 +289,9 @@ fn validate_xrust_node(spec: &NodeSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// Bake the panel users into the inbound settings. X-Rust has no gRPC user API, so the client
-/// list must be part of `config.json`; the conventions follow `xray::user::build_users`.
+/// Bake the initial panel users into the inbound settings. X-Rust rejects VLESS/VMess/Trojan
+/// inbounds without a single client at startup, so the client list must be part of `config.json`;
+/// further user changes go through gRPC `AlterInbound` (see `xray::user::build_users`).
 fn apply_xrust_users(spec: &NodeSpec, inbound: &mut Value) -> Result<(), String> {
     let node = &spec.node;
     let tag = &spec.tag;
@@ -333,9 +314,18 @@ fn apply_xrust_users(spec: &NodeSpec, inbound: &mut Value) -> Result<(), String>
         .ok_or_else(|| format!("inbound settings of node {} is not an object", tag))?;
     match node.node_type.as_str() {
         "V2ray" | "Vmess" | "Vless" => {
+            let vless = node.enable_vless || node.node_type == "Vless";
             let clients: Vec<Value> = users
                 .iter()
-                .map(|u| json!({ "id": u.uuid, "email": build_user_tag(tag, u) }))
+                .map(|u| {
+                    let mut c = Map::new();
+                    c.insert("id".into(), json!(u.uuid));
+                    c.insert("email".into(), json!(build_user_tag(tag, u)));
+                    if vless && !node.vless_flow.is_empty() {
+                        c.insert("flow".into(), json!(node.vless_flow));
+                    }
+                    Value::Object(c)
+                })
                 .collect();
             settings.insert("clients".into(), Value::Array(clients));
         }
@@ -486,7 +476,7 @@ Nodes:
     }
 
     #[test]
-    fn xrust_config_bakes_users_and_drops_api() {
+    fn xrust_config_keeps_api_stats_and_bakes_users() {
         let p = panel();
         let node = NodeInfo {
             node_type: "V2ray".into(),
@@ -506,22 +496,27 @@ Nodes:
             users: vec![user(1, "11111111-1111-1111-1111-111111111111", "pw")],
         }];
         let cfg = build_config(&p, &specs, 10085, "access.log", KernelKind::Xrust).unwrap();
-        assert!(cfg.get("api").is_none());
-        assert!(cfg.get("stats").is_none());
-        assert!(cfg.get("policy").is_none());
-        assert!(cfg["log"].get("access").is_none());
+        // X-Rust >= 0.1.1 serves the gRPC API, stats and an Xray-compatible access log.
+        assert_eq!(cfg["api"]["tag"], "api");
+        assert!(cfg["api"]["services"].as_array().unwrap().contains(&json!("HandlerService")));
+        assert_eq!(cfg["stats"], json!({}));
+        assert_eq!(cfg["policy"]["levels"]["0"]["statsUserUplink"], true);
+        assert_eq!(cfg["log"]["access"], "access.log");
         let inbounds = cfg["inbounds"].as_array().unwrap();
-        assert_eq!(inbounds.len(), 1);
-        assert_eq!(inbounds[0]["tag"], "V2ray_0.0.0.0_443");
-        assert_eq!(inbounds[0]["streamSettings"]["network"], "ws");
-        assert!(inbounds[0].get("sniffing").is_none());
-        assert_eq!(inbounds[0]["settings"]["clients"][0]["id"], "11111111-1111-1111-1111-111111111111");
+        assert_eq!(inbounds.len(), 2);
+        assert_eq!(inbounds[0]["tag"], "api");
+        assert_eq!(inbounds[0]["protocol"], "dokodemo-door");
+        assert_eq!(inbounds[1]["tag"], "V2ray_0.0.0.0_443");
+        assert_eq!(inbounds[1]["streamSettings"]["network"], "ws");
+        assert!(inbounds[1].get("sniffing").is_none());
+        assert_eq!(inbounds[1]["settings"]["clients"][0]["id"], "11111111-1111-1111-1111-111111111111");
         let rules = cfg["routing"]["rules"].as_array().unwrap();
-        assert!(rules.iter().all(|r| r["outboundTag"] != "api"));
+        assert_eq!(rules[0]["outboundTag"], "api");
+        assert_eq!(rules[0]["inboundTag"][0], "api");
     }
 
     #[test]
-    fn xrust_rejects_unsupported_node_features() {
+    fn xrust_node_feature_validation() {
         let p = panel();
         let base = || NodeSpec {
             tag: "Vless_0.0.0.0_443".into(),
@@ -538,30 +533,57 @@ Nodes:
             users: vec![user(1, "u", "p")],
         };
 
+        // REALITY (xver 0) and XTLS Vision are supported by X-Rust now.
         let mut s = base();
         s.node.enable_reality = true;
-        let err = build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).unwrap_err();
-        assert!(err.contains("REALITY"), "{}", err);
-
-        let mut s = base();
         s.node.vless_flow = "xtls-rprx-vision".into();
-        let err = build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).unwrap_err();
-        assert!(err.contains("flow"), "{}", err);
+        s.node.transport_protocol = "tcp".into();
+        assert!(build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).is_ok());
 
+        // REALITY xver (PROXY protocol) is not implemented by X-Rust.
+        let mut s = base();
+        s.node.enable_reality = true;
+        s.node.reality_config = Some(crate::api::RealityConfig { proxy_protocol_ver: 2, ..Default::default() });
+        let err = build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).unwrap_err();
+        assert!(err.contains("xver"), "{}", err);
+
+        // h2 is supported by X-Rust.
         let mut s = base();
         s.node.transport_protocol = "h2".into();
+        assert!(build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).is_ok());
+
+        // Still unsupported: PROXY protocol, TCP HTTP header obfuscation, empty user list.
+        let mut s = base();
+        s.controller.enable_proxy_protocol = true;
         let err = build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).unwrap_err();
-        assert!(err.contains("transport http"), "{}", err);
+        assert!(err.contains("PROXY protocol"), "{}", err);
+
+        let mut s = base();
+        s.node.transport_protocol = "tcp".into();
+        s.node.header = Some(json!({"type": "http"}));
+        let err = build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).unwrap_err();
+        assert!(err.contains("TCP HTTP header"), "{}", err);
 
         let mut s = base();
         s.users.clear();
         let err = build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).unwrap_err();
         assert!(err.contains("at least one user"), "{}", err);
 
-        // Xray-core accepts everything above.
+        // Shadowsocks legacy cipher with multiple users and Shadowsocks-Plugin are still rejected.
         let mut s = base();
-        s.node.enable_reality = true;
-        assert!(build_config(&p, &[s], 10085, "a.log", KernelKind::Xray).is_ok());
+        s.node.node_type = "Shadowsocks".into();
+        s.node.cypher_method = "aes-256-cfb".into();
+        s.node.transport_protocol = "tcp".into();
+        s.users.push(user(2, "u2", "p2"));
+        let err = build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).unwrap_err();
+        assert!(err.contains("only one user"), "{}", err);
+
+        let mut s = base();
+        s.node.node_type = "Shadowsocks-Plugin".into();
+        s.node.cypher_method = "aes-256-gcm".into();
+        s.node.transport_protocol = "ws".into();
+        let err = build_config(&p, &[s], 10085, "a.log", KernelKind::Xrust).unwrap_err();
+        assert!(err.contains("node type"), "{}", err);
     }
 
     #[test]
@@ -584,7 +606,7 @@ Nodes:
             users: vec![user(1, "u1", "pw1"), user(2, "u2", "pw2")],
         }];
         let cfg = build_config(&p, &specs, 10085, "a.log", KernelKind::Xrust).unwrap();
-        let s = &cfg["inbounds"][0]["settings"];
+        let s = &cfg["inbounds"][1]["settings"];
         assert_eq!(s["method"], "aes-256-gcm");
         assert!(s.get("password").is_none());
         assert_eq!(s["clients"][0]["method"], "aes-256-gcm");
@@ -610,7 +632,7 @@ Nodes:
             users: vec![user(1, "0123456789abcdef", "0123456789abcdef")],
         }];
         let cfg = build_config(&p, &specs22, 10085, "a.log", KernelKind::Xrust).unwrap();
-        let s = &cfg["inbounds"][0]["settings"];
+        let s = &cfg["inbounds"][1]["settings"];
         assert_eq!(s["password"], "MASTER");
         assert!(s["clients"][0].get("method").is_none());
         assert_eq!(s["clients"][0]["password"], "MDEyMzQ1Njc4OWFiY2RlZg==");
@@ -655,8 +677,9 @@ Nodes:
         }];
         let cfg = build_config(&p, &specs, 10085, "a.log", KernelKind::Xrust).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0]["domain"][0], "domain:example.com");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["outboundTag"], "api");
+        assert_eq!(rules[1]["domain"][0], "domain:example.com");
         // Xray-core keeps every rule untouched.
         let cfg_xray = build_config(&p, &specs, 10085, "a.log", KernelKind::Xray).unwrap();
         assert_eq!(cfg_xray["routing"]["rules"].as_array().unwrap().len(), 4);
