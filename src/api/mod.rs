@@ -236,7 +236,7 @@ impl Http {
         let timeout = if timeout_secs > 0 { timeout_secs } else { 5 };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout))
-            .user_agent("XrayR-rs/0.9.5")
+            .user_agent("XrayR-rs/0.9.6")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { client }
