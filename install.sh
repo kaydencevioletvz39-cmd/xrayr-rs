@@ -4,11 +4,15 @@
 #   xrayr                              # 安装后：打开交互菜单（等同 bash install.sh）
 #   xrayr <命令>                       # 等同 bash install.sh <命令>
 #   bash install.sh                     # 交互菜单
-#   bash install.sh install             # 非交互：安装
+#   bash install.sh install             # 安装（交互时可选择数据面内核：Xray-core / X-Rust）
+#   bash install.sh install --kernel xrust   # 指定内核（xray | xrust）
 #   bash install.sh update|uninstall|start|stop|restart|status|log|enable|disable|version|config|upgrade-script
 # 环境变量：
 #   XRAYR_BIN     指定本地 xrayr 二进制（不从 GitHub Release 下载 / 不从源码构建）
+#   KERNEL        数据面内核：xray（Xray-core，默认）或 xrust（X-Rust）；设置后安装时不询问
 #   XRAY_BIN      指定 xray-core 二进制路径（默认 /usr/local/bin/xray）
+#   XRUST_BIN     指定 X-Rust 二进制安装路径（默认 /usr/local/bin/x-rust）
+#   XRAYR_XRUST_SRC  本地 X-Rust 二进制（不从 Release 下载 / 不从源码构建）
 #   XRAY_VERSION  xray-core 版本（默认 1.8.20）
 #   XRAYR_ASSET   Release 资产后缀（默认按架构：amd64 / arm64 / armv7）
 # 注：本脚本仅支持 Linux（systemd / SysV）。Windows / macOS 请直接下载 Release 中的对应二进制：
@@ -27,16 +31,24 @@ BIN_PATH="$INSTALL_DIR/xrayr"
 CONFIG_DIR="/etc/XrayR"
 CONFIG_FILE="$CONFIG_DIR/config.yml"
 XRAY_BIN="${XRAY_BIN:-/usr/local/bin/xray}"
+XRUST_BIN="${XRUST_BIN:-/usr/local/bin/x-rust}"
+XRUST_REPO="kaydencevioletvz39-cmd/X-Rust"
+XRUST_BRANCH="main"
 XRAY_VERSION="${XRAY_VERSION:-1.8.20}"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 INIT_FILE="/etc/init.d/${SERVICE_NAME}"
 SCRIPT_FILE="$INSTALL_DIR/install.sh"
+KERNEL_STATE="$INSTALL_DIR/kernel"
 CMD_PATH="/usr/local/bin/xrayr"
 WRAPPER_MARK="# xrayr-rs management wrapper"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/install.sh"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
 TARBALL_URL="https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz"
 LOG_FILE="/var/log/${SERVICE_NAME}.log"
+KERNEL="${KERNEL:-}"
+KERNEL_MODE=""
+KERNEL_BIN=""
+SELECTED_KERNEL=""
 
 if [ -t 1 ]; then
   RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -156,6 +168,73 @@ enabled_text() {
 }
 
 # ---------------------------------------------------------------------------
+# 数据面内核选择（Xray-core / X-Rust）
+# ---------------------------------------------------------------------------
+
+kernel_label() {
+  case "$1" in
+    xrust) printf 'X-Rust' ;;
+    *)     printf 'Xray-core' ;;
+  esac
+}
+
+# 读取安装时保存的内核选择；没有状态文件时回落到服务文件里的 --xray 路径
+current_kernel() {
+  local k="" path
+  if [ -f "$KERNEL_STATE" ]; then
+    k="$(tr -d ' \r\n' < "$KERNEL_STATE" 2>/dev/null)"
+  fi
+  case "$k" in
+    xray|xrust) printf '%s' "$k"; return 0 ;;
+  esac
+  if [ -f "$SERVICE_FILE" ]; then
+    path="$(sed -n 's/^ExecStart=.*--xray[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' "$SERVICE_FILE" 2>/dev/null | head -n1)"
+    case "$path" in
+      *x-rust*|*x_rust*|*xrust*) printf 'xrust'; return 0 ;;
+    esac
+  fi
+  printf 'xray'
+}
+
+save_kernel() {
+  mkdir -p "$INSTALL_DIR" 2>/dev/null || true
+  printf '%s' "$1" > "$KERNEL_STATE" 2>/dev/null || warn "保存内核选择失败：${KERNEL_STATE}"
+}
+
+kernel_bin_path() {
+  case "$1" in
+    xrust) printf '%s' "$XRUST_BIN" ;;
+    *)     printf '%s' "$XRAY_BIN" ;;
+  esac
+}
+
+# 展示内核可选项，结果写入全局变量 SELECTED_KERNEL。
+# $1 为默认内核；设置了 KERNEL 环境变量时直接采用，非交互终端不询问。
+prompt_kernel() {
+  local default="${1:-xray}" choice
+  SELECTED_KERNEL="$default"
+  case "${KERNEL:-}" in
+    xray|xray-core) SELECTED_KERNEL="xray"; return 0 ;;
+    xrust|x-rust|X-Rust) SELECTED_KERNEL="xrust"; return 0 ;;
+  esac
+  if [ ! -t 0 ]; then
+    return 0
+  fi
+  echo
+  echo "请选择数据面内核（可选项）："
+  echo "  1) Xray-core —— 官方 Xray 内核，功能完整（REALITY / XTLS Vision / XHTTP / mKCP / QUIC 等）【默认】"
+  echo "  2) X-Rust    —— Rust 新内核（实验性 v0.1）：VMess / VLESS(无 Vision) / Trojan / Shadowsocks(含 SS2022)"
+  echo "                  仅 tcp / ws / httpupgrade / grpc + TLS，不支持 REALITY、XHTTP、mKCP、QUIC；"
+  echo "                  无 gRPC API（无流量统计 / 在线设备 / 审计规则），用户改动会重启内核"
+  echo
+  read -r -p "请输入选择 [1-2]（默认 1）: " choice || choice=""
+  case "$choice" in
+    2|xrust|x-rust|X-Rust) SELECTED_KERNEL="xrust" ;;
+    *)                     SELECTED_KERNEL="xray" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # 下载 / 构建 xrayr 二进制
 # ---------------------------------------------------------------------------
 
@@ -178,9 +257,7 @@ local_binary() {
   return 1
 }
 
-build_from_source() {
-  local dest="$1" tmp
-  info "未找到可用的 Release 资产，改为从源码构建（需要 Rust 工具链，耗时数分钟）..."
+ensure_cargo() {
   ensure_cmd git git git git
   ensure_cmd curl curl curl curl
   ensure_cmd tar tar tar tar
@@ -191,8 +268,9 @@ build_from_source() {
   # shellcheck disable=SC1090
   [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
   command -v cargo >/dev/null 2>&1 || die "未找到 cargo，请手动安装 Rust 后重试"
+}
 
-  # native-tls 构建依赖
+ensure_build_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libssl-dev >/dev/null || \
@@ -204,7 +282,13 @@ build_from_source() {
   elif command -v apk >/dev/null 2>&1; then
     apk add --no-cache build-base pkgconf openssl-dev >/dev/null || true
   fi
+}
 
+build_from_source() {
+  local dest="$1" tmp
+  info "未找到可用的 Release 资产，改为从源码构建（需要 Rust 工具链，耗时数分钟）..."
+  ensure_cargo
+  ensure_build_deps
   tmp="$(mktemp -d)"
   if ! git clone --depth 1 --branch "$BRANCH" "https://github.com/${REPO}.git" "$tmp/src" >/dev/null 2>&1; then
     curl -fsSL "$TARBALL_URL" -o "$tmp/src.tar.gz" || die "下载源码失败"
@@ -215,6 +299,71 @@ build_from_source() {
   cp "$tmp/src/target/release/xrayr" "$dest" || die "复制构建产物失败"
   rm -rf "$tmp"
   ok "源码构建完成"
+}
+
+local_xrust_binary() {
+  if [ -n "${XRAYR_XRUST_SRC:-}" ] && [ -x "${XRAYR_XRUST_SRC}" ]; then
+    printf '%s' "${XRAYR_XRUST_SRC}"
+    return 0
+  fi
+  local dir
+  dir="$(script_dir)"
+  if [ -x "$dir/target/release/x-rust" ]; then
+    printf '%s' "$dir/target/release/x-rust"
+    return 0
+  fi
+  return 1
+}
+
+build_xrust_from_source() {
+  local dest="$1" tmp
+  info "未找到可用的 X-Rust Release 资产，改为从源码构建（需要 Rust 与 C 编译器，耗时数分钟）..."
+  ensure_cargo
+  ensure_build_deps
+  tmp="$(mktemp -d)"
+  if ! git clone --depth 1 --branch "$XRUST_BRANCH" "https://github.com/${XRUST_REPO}.git" "$tmp/src" >/dev/null 2>&1; then
+    curl -fsSL "https://github.com/${XRUST_REPO}/archive/refs/heads/${XRUST_BRANCH}.tar.gz" -o "$tmp/src.tar.gz" || die "下载 X-Rust 源码失败"
+    mkdir -p "$tmp/src"
+    tar -xzf "$tmp/src.tar.gz" -C "$tmp/src" --strip-components=1 || die "解压 X-Rust 源码失败"
+  fi
+  ( cd "$tmp/src" && cargo build --release --locked --bin x-rust ) || die "X-Rust 源码构建失败"
+  cp "$tmp/src/target/release/x-rust" "$dest" || die "复制 X-Rust 构建产物失败"
+  rm -rf "$tmp"
+  ok "X-Rust 源码构建完成"
+}
+
+fetch_xrust_binary() {
+  local dest="$1" tmp asset url
+  ensure_cmd curl curl curl curl
+  if tmp="$(local_xrust_binary)"; then
+    info "使用本地 X-Rust 二进制：$tmp"
+    cp "$tmp" "$dest" || die "复制本地 X-Rust 二进制失败"
+    chmod +x "$dest"
+    return 0
+  fi
+  asset="x-rust-linux-$(detect_arch)"
+  url="https://github.com/${XRUST_REPO}/releases/latest/download/${asset}"
+  info "下载最新 X-Rust Release：$url"
+  if curl -fsSL --connect-timeout 15 --retry 2 -o "$dest" "$url" 2>/dev/null; then
+    chmod +x "$dest"
+    ok "下载完成"
+    return 0
+  fi
+  build_xrust_from_source "$dest"
+}
+
+install_xrust() {
+  if [ -x "$XRUST_BIN" ]; then
+    info "已存在 X-Rust：$XRUST_BIN（$("$XRUST_BIN" --version 2>/dev/null | head -n1)）"
+    return 0
+  fi
+  local tmp
+  mkdir -p "$(dirname "$XRUST_BIN")" || die "创建目录失败"
+  tmp="$(mktemp)"
+  fetch_xrust_binary "$tmp"
+  install -m 755 "$tmp" "$XRUST_BIN" || die "安装 X-Rust 失败"
+  rm -f "$tmp"
+  ok "X-Rust 已安装到 $XRUST_BIN"
 }
 
 fetch_xrayr_binary() {
@@ -343,7 +492,7 @@ Type=simple
 WorkingDirectory=${CONFIG_DIR}
 Environment=XRAY_LOCATION_ASSET=${CONFIG_DIR}
 Environment=XRAY_LOCATION_CONFIG=${CONFIG_DIR}
-ExecStart=${BIN_PATH} -c ${CONFIG_FILE} --xray ${XRAY_BIN}
+ExecStart=${BIN_PATH} -c ${CONFIG_FILE} --xray ${KERNEL_BIN}
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65535
@@ -370,7 +519,7 @@ EOF
 
 DAEMON="${BIN_PATH}"
 CONFIG="${CONFIG_FILE}"
-XRAY="${XRAY_BIN}"
+XRAY="${KERNEL_BIN}"
 PIDFILE="/var/run/${SERVICE_NAME}.pid"
 LOGFILE="${LOG_FILE}"
 NAME="${SERVICE_NAME}"
@@ -428,7 +577,7 @@ print_install_summary() {
   echo
   ok "${APP_NAME} 安装完成"
   echo "  程序：${BIN_PATH}"
-  echo "  xray：${XRAY_BIN}"
+  echo "  内核：$(kernel_label "${KERNEL_MODE:-xray}")（${KERNEL_BIN:-$(kernel_bin_path "${KERNEL_MODE:-xray}")}）"
   echo "  配置：${CONFIG_FILE}"
   echo "  服务：${SERVICE_NAME}"
   echo "  命令：终端输入 xrayr 回车即可打开管理菜单"
@@ -436,6 +585,7 @@ print_install_summary() {
   info "下一步：修改配置后重启服务"
   echo "  ${CONFIG_FILE}（至少填写 Nodes[].ApiConfig 的 ApiHost/ApiKey/NodeID/NodeType）"
   echo "  修改后执行：xrayr restart   或   systemctl restart ${SERVICE_NAME}"
+  echo "  切换内核：xrayr switch-kernel（Xray-core / X-Rust）"
   echo
 }
 
@@ -446,9 +596,18 @@ do_install() {
   fi
   [ -f "$BIN_PATH" ] && warn "检测到已安装的 ${BIN_PATH}，将执行覆盖安装（配置保留）"
 
+  # 安装前展示数据面内核可选项（KERNEL 环境变量或 --kernel 可跳过询问）
+  prompt_kernel "$(current_kernel)"
+  KERNEL_MODE="$SELECTED_KERNEL"
+  KERNEL_BIN="$(kernel_bin_path "$KERNEL_MODE")"
+  info "数据面内核：$(kernel_label "$KERNEL_MODE")（${KERNEL_BIN}）"
+
   mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" || die "创建目录失败"
   install_configs
-  install_xray_core
+  case "$KERNEL_MODE" in
+    xrust) install_xrust ;;
+    *)     install_xray_core ;;
+  esac
 
   local tmp
   tmp="$(mktemp)"
@@ -458,6 +617,7 @@ do_install() {
   rm -f "$tmp"
 
   write_service
+  save_kernel "$KERNEL_MODE"
   install_script_copy
   install_cli_wrapper
   svc_enable || true
@@ -472,6 +632,8 @@ do_install() {
 do_update() {
   need_root
   [ -x "$BIN_PATH" ] || die "尚未安装 ${APP_NAME}，请先执行：bash $0 install"
+  KERNEL_MODE="$(current_kernel)"
+  KERNEL_BIN="$(kernel_bin_path "$KERNEL_MODE")"
   local was_active=0 tmp
   service_active && was_active=1
   info "更新 ${APP_NAME}（配置保留）..."
@@ -511,7 +673,7 @@ do_uninstall() {
   else
     ok "已卸载 ${APP_NAME}（配置保留在 ${CONFIG_DIR}）"
   fi
-  echo "xray-core（${XRAY_BIN}）未删除，如需删除请手动处理。"
+  echo "内核二进制（${XRAY_BIN} / ${XRUST_BIN}）未删除，如需删除请手动处理。"
 }
 
 do_start() {
@@ -536,6 +698,40 @@ do_restart() {
   if service_active; then ok "${APP_NAME} 已重启"; else die "重启失败，请查看日志：$(log_hint)"; fi
 }
 
+do_switch_kernel() {
+  need_root
+  [ -x "$BIN_PATH" ] || die "尚未安装 ${APP_NAME}，请先执行：bash $0 install"
+  local cur
+  cur="$(current_kernel)"
+  prompt_kernel "$cur"
+  KERNEL_MODE="$SELECTED_KERNEL"
+  KERNEL_BIN="$(kernel_bin_path "$KERNEL_MODE")"
+  if [ "$KERNEL_MODE" = "$cur" ] && [ -x "$KERNEL_BIN" ]; then
+    ok "当前内核已是 $(kernel_label "$KERNEL_MODE")（${KERNEL_BIN}）"
+    return 0
+  fi
+  info "切换内核：$(kernel_label "$cur") → $(kernel_label "$KERNEL_MODE")"
+  if [ ! -x "$KERNEL_BIN" ]; then
+    case "$KERNEL_MODE" in
+      xrust) install_xrust ;;
+      *)     install_xray_core ;;
+    esac
+  fi
+  save_kernel "$KERNEL_MODE"
+  write_service
+  if service_active; then
+    svc_restart || die "重启服务失败，请查看日志：$(log_hint)"
+  else
+    svc_start || die "启动服务失败，请查看日志：$(log_hint)"
+  fi
+  sleep 1
+  if service_active; then
+    ok "已切换到 $(kernel_label "$KERNEL_MODE")（${KERNEL_BIN}），服务已重启"
+  else
+    die "切换后服务未运行，请查看日志：$(log_hint)"
+  fi
+}
+
 log_hint() {
   if has_systemd; then printf 'journalctl -u %s -n 100 --no-pager' "$SERVICE_NAME"; else printf '%s' "$LOG_FILE"; fi
 }
@@ -543,6 +739,7 @@ log_hint() {
 do_status() {
   echo "XrayR状态: $(status_text)"
   echo "是否开机自启: $(enabled_text)"
+  echo "内核: $(kernel_label "$(current_kernel)")（$(kernel_bin_path "$(current_kernel)")）"
   echo
   if has_systemd && command -v systemctl >/dev/null 2>&1; then
     systemctl status "$SERVICE_NAME" --no-pager -l 2>/dev/null || true
@@ -631,9 +828,10 @@ XrayR-rs 后端管理脚本（不适用于 Docker）
 
 命令：
   config            修改配置（${CONFIG_FILE}）
-  install           安装 ${APP_NAME}
+  install           安装 ${APP_NAME}（交互时先选择内核：Xray-core / X-Rust）
   update            更新 ${APP_NAME}（保留配置）
   uninstall         卸载 ${APP_NAME}
+  switch-kernel     切换数据面内核（Xray-core / X-Rust）
   start|stop|restart  启动 / 停止 / 重启
   status            查看状态
   log               查看日志（跟随）
@@ -646,7 +844,13 @@ XrayR-rs 后端管理脚本（不适用于 Docker）
   --purge           卸载时同时删除配置目录
   --local <path>    使用本地 xrayr 二进制（等同 XRAYR_BIN）
   --xray <path>     指定 xray-core 路径（等同 XRAY_BIN）
+  --kernel <name>   数据面内核：xray（Xray-core，默认）或 xrust（X-Rust）
   -h, --help        显示帮助
+
+环境变量：
+  KERNEL=xray|xrust      内核选择（设置后安装/切换时不询问）
+  XRUST_BIN=<path>       X-Rust 安装路径（默认 /usr/local/bin/x-rust）
+  XRAYR_XRUST_SRC=<path> 使用本地 X-Rust 二进制
 EOF
 }
 
@@ -670,12 +874,14 @@ menu() {
     echo "————————————————"
     echo "  9. 设置 XrayR 开机自启"
     echo " 10. 取消 XrayR 开机自启"
+    echo " 11. 切换内核（当前: $(kernel_label "$(current_kernel)")）"
     echo "————————————————"
     echo " 12. 查看 XrayR 版本"
     echo " 13. 升级维护脚本"
     echo
     echo "XrayR状态: $(status_text)"
     echo "是否开机自启: $(enabled_text)"
+    echo "内核: $(kernel_label "$(current_kernel)")"
     echo
     read -r -p "请输入选择 [0-13]: " choice || exit 0
     case "$choice" in
@@ -690,6 +896,7 @@ menu() {
       8)  do_log ;;
       9)  do_enable ;;
       10) do_disable ;;
+      11) do_switch_kernel ;;
       12) do_version ;;
       13) do_upgrade_script ;;
       *)  warn "输入有误，请输入 0-13" ;;
@@ -710,6 +917,9 @@ main() {
     --xray)
       [ -n "${1:-}" ] || die "--xray 需要一个二进制路径"
       XRAY_BIN="$1"; shift; cmd="${1:-}"; [ -n "$cmd" ] && shift ;;
+    --kernel)
+      [ -n "${1:-}" ] || die "--kernel 需要 xray 或 xrust"
+      KERNEL="$1"; shift; cmd="${1:-}"; [ -n "$cmd" ] && shift ;;
   esac
 
   while [ $# -gt 0 ]; do
@@ -718,6 +928,7 @@ main() {
       --purge)  PURGE=1 ;;
       --local)  [ -n "${2:-}" ] || die "--local 需要一个二进制路径"; XRAYR_BIN="$2"; shift ;;
       --xray)   [ -n "${2:-}" ] || die "--xray 需要一个二进制路径"; XRAY_BIN="$2"; shift ;;
+      --kernel) [ -n "${2:-}" ] || die "--kernel 需要 xray 或 xrust"; KERNEL="$2"; shift ;;
       -h|--help) show_help; exit 0 ;;
       *) die "未知参数：$1（使用 --help 查看用法）" ;;
     esac
@@ -730,6 +941,7 @@ main() {
     install)        do_install ;;
     update)         do_update ;;
     uninstall)      do_uninstall ;;
+    switch-kernel)  do_switch_kernel ;;
     start)          do_start ;;
     stop)           do_stop ;;
     restart)        do_restart ;;

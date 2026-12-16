@@ -38,6 +38,7 @@ xray-core 改为**外置 `xray` 进程 + 本地 gRPC 控制**的架构：Rust �
 | 分类 | 能力 |
 | --- | --- |
 | 面板类型 | SSpanel、NewV2board / V2board / Xboard、PMpanel、Proxypanel、V2RaySocks、GoV2Panel、BunPanel |
+| 数据面内核 | Xray-core（默认，gRPC 控制面完整）或 [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust)（可选，Rust 新内核；静态配置、无 gRPC） |
 | 节点协议 | VMess、VLESS（含 `xtls-rprx-vision` flow）、Trojan、Shadowsocks（含 2022 多用户）、Shadowsocks-Plugin（双入站）、dokodemo-door |
 | 传输层 | tcp、ws/websocket、http/h2、grpc、quic、httpupgrade、splithttp、mkcp / domainsocket（透传） |
 | 安全层 | TLS（证书文件 / ACME）、REALITY（本地配置或面板下发）、`rejectUnknownSni`、fallback（VLESS/Trojan）、ProxyProtocol、sniffing |
@@ -97,6 +98,10 @@ wget -N https://raw.githubusercontent.com/kaydencevioletvz39-cmd/xrayr-rs/main/i
 4. 注册并启动 `xrayr` 服务（systemd unit 或 `/etc/init.d/xrayr`），并设置开机自启；
 5. 保存维护脚本到 `/usr/local/XrayR/install.sh` 并写入 `/usr/local/bin/xrayr` 命令入口（之后输入 `xrayr` 即可打开菜单）。
 
+安装前脚本会先显示数据面内核可选项：`1) Xray-core`（默认）或 `2) X-Rust`。选择 X-Rust 时不安装 xray-core，改为获取
+X-Rust（优先 Release 资产，否则源码构建，需要 Rust 与 C 编译器）并安装到 `/usr/local/bin/x-rust`；非交互场景可用
+`--kernel xrust` 或环境变量 `KERNEL=xrust` 指定。之后可随时在菜单 `11. 切换内核` 或 `xrayr switch-kernel` 中切换。
+
 菜单界面：
 
 ```
@@ -116,12 +121,14 @@ XrayR 后端管理脚本，不适用于docker
 ————————————————
   9. 设置 XrayR 开机自启
  10. 取消 XrayR 开机自启
+ 11. 切换内核（当前: Xray-core）
 ————————————————
  12. 查看 XrayR 版本
  13. 升级维护脚本
 
 XrayR状态: 已运行
 是否开机自启: 是
+内核: Xray-core
 
 请输入选择 [0-13]:
 ```
@@ -136,6 +143,8 @@ XrayR状态: 已运行
 | 服务名 | `xrayr` |
 | 维护脚本 | `/usr/local/XrayR/install.sh` |
 | 命令入口 | `/usr/local/bin/xrayr`（输入 `xrayr` 打开管理菜单） |
+| 内核选择 | `/usr/local/XrayR/kernel`（`xray` / `xrust`） |
+| X-Rust 内核 | `/usr/local/bin/x-rust`（仅选择 X-Rust 时安装） |
 
 安装完成后请编辑 `/etc/XrayR/config.yml`，至少填写 `Nodes[].ApiConfig` 的 `ApiHost` / `ApiKey` /
 `NodeID` / `NodeType`。保存后 XrayR 会自动热重载（约 3 秒），也可执行重启。
@@ -172,6 +181,7 @@ xrayr log                         # 跟随日志（systemd 用 journalctl，否�
 xrayr enable|disable              # 设置 / 取消开机自启
 xrayr version
 xrayr upgrade-script              # 从仓库 main 分支更新维护脚本（并刷新 xrayr 命令入口）
+xrayr switch-kernel               # 切换数据面内核（Xray-core / X-Rust）
 ```
 
 可选环境变量：
@@ -182,6 +192,9 @@ xrayr upgrade-script              # 从仓库 main 分支更新维护脚本（�
 | `XRAY_BIN` | 指定 xray-core 路径（默认 `/usr/local/bin/xray`） |
 | `XRAY_VERSION` | xray-core 版本（默认 `1.8.20`） |
 | `XRAYR_ASSET` | 覆盖 Release 资产后缀（默认按架构：`amd64` / `arm64` / `armv7`） |
+| `KERNEL` | 数据面内核：`xray`（默认）或 `xrust`；设置后安装/切换时不询问 |
+| `XRUST_BIN` | X-Rust 安装路径（默认 `/usr/local/bin/x-rust`） |
+| `XRAYR_XRUST_SRC` | 使用本地 X-Rust 二进制（不从 Release 下载 / 不从源码构建） |
 
 二进制获取优先级：`XRAYR_BIN` → 仓库内 `target/release/xrayr` → Release 资产
 `xrayr-linux-{amd64,arm64,armv7}` → 源码构建（自动安装 Rust 工具链）。
@@ -197,6 +210,13 @@ xrayr upgrade-script              # 从仓库 main 分支更新维护脚本（�
 - 放在 `PATH` 中；或
 - 通过 `--xray /path/to/xray` 指定；或
 - 设置环境变量 `XRAY_BIN=/path/to/xray`。
+
+也可以使用 [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust)（读取 Xray 风格 JSON 的 Rust 内核）：
+`--xray /usr/local/bin/x-rust` 或 `XRAY_BIN=/usr/local/bin/x-rust`。内核按二进制文件名识别（含 `x-rust` / `xrust` 即
+判为 X-Rust），`XRAYR_KERNEL=xray|xrust` 可强制指定。X-Rust 没有 gRPC API：面板用户会直接写入 `config.json`，用户变化时
+重建配置并重启内核，因此**流量统计、在线设备、审计规则不可用**；REALITY、XTLS Vision、XHTTP、mKCP、QUIC、h2、PROXY
+protocol、Shadowsocks SIP003 插件等在生成配置时会明确报错（需换回 Xray-core）；路由只保留 X-Rust 支持的
+`domain` / `ip` / `port` / `network` / `inboundTag` 规则，其余规则会被丢弃并记录警告。
 
 ### 5.2 配置
 
@@ -289,7 +309,7 @@ Nodes:
 
 ## 6. 配置参考
 
-完整字段说明见 [`PROJECT.md`](PROJECT.md) 第 6 节。常用顶层字段：
+完整字段说明见 [`config/config.yml.example`](config/config.yml.example) 与 `src/config.rs`。常用顶层字段：
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -377,6 +397,7 @@ Nodes:
 | 面板下发对象为 `null` / `[]`（Xboard、PHP 面板） | `encoding/json` 静默忽略 | 反序列化为零值，不再因 `invalid type: null` 启动失败 |
 | VLESS 传输参数拼写 | `EnableVless` 时只读 `network_settings` | 两种拼写按是否有数据自动选择，Xboard 的 `networkSettings` 可用 |
 | 面板逐用户 `device_limit`（Xboard） | 未使用（TODO） | `ApiConfig.DeviceLimit` 为 0 时生效 |
+| 可选内核 X-Rust | 不支持 | 安装菜单 / `--kernel xrust` / `--xray .../x-rust` 选用：仅 VMess、VLESS（无 Vision）、Trojan、Shadowsocks（含 SS2022）+ tcp/ws/httpupgrade/grpc + TLS；无 gRPC、无流量统计 / 在线设备 / 审计；用户变更会重启内核 |
 
 ---
 
@@ -418,7 +439,7 @@ cargo test --features test-utils --test runtime_smoke -- --nocapture
 ```
 
 `fake-xray`（`src/bin/fake_xray.rs`）只在 `test-utils` feature 下编译，不会进入正式二进制。
-当前结果：**62 个单元测试 + 2 个 gRPC 集成测试 + 1 个全链路冒烟测试全部通过**。
+当前结果：**67 个单元测试 + 2 个 gRPC 集成测试 + 1 个全链路冒烟测试全部通过**。
 全链路测试覆盖：节点/用户拉取 → 生成 `config.json` → 启动 xray → gRPC `AddUser` → 流量统计读取/上报/清零 →
 访问日志解析 → 在线 IP 上报 → 审计规则命中上报。
 
@@ -433,7 +454,6 @@ xrayr-rs/
 ├── LICENSE                     # MPL-2.0
 ├── README.md                   # 简体中文
 ├── docs/readme/                # README.en.md / README.fr.md / README.it.md / README.de.md / README.es.md
-├── PROJECT.md                  # 详细设计与实现文档
 ├── install.sh                  # Linux 管理脚本
 ├── .github/workflows/release.yml
 ├── config/                     # 示例配置（与上游 release/config 一致，含 geoip.dat/geosite.dat）

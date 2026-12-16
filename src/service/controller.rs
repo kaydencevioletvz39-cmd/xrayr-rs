@@ -205,6 +205,15 @@ impl Controller {
         }
         let tag = self.current_tag();
         if users_changed {
+            if !app.kernel.has_grpc() {
+                // Kernel without gRPC user API (X-Rust): users live in config.json, so a user
+                // change requires regenerating the config and restarting the kernel.
+                let node = self.node();
+                if let Err(e) = app.reload_with_node_change(self, node, new_users.clone()).await {
+                    tracing::error!("reload kernel with changed users failed: {}", e);
+                }
+                return;
+            }
             let (deleted, added) = compare_user_list(&old_users, &new_users);
             let client = app.xray_client();
             for u in &deleted {
@@ -302,7 +311,8 @@ impl Controller {
             }
         }
 
-        // 3. Collect traffic counters
+        // 3. Collect traffic counters (gRPC StatsService; unavailable on kernels without gRPC)
+        if app.kernel.has_grpc() {
         let users = self.current_users();
         let mut traffic: Vec<UserTraffic> = Vec::new();
         let mut reset_tags: Vec<String> = Vec::new();
@@ -375,6 +385,12 @@ impl Controller {
                     let _ = client.get_stat(&down_name, true).await;
                 }
             }
+        }
+        } else {
+            tracing::debug!(
+                "kernel {} has no StatsService; skipping traffic statistics",
+                app.kernel.name()
+            );
         }
 
         // 4. Online devices

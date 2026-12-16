@@ -19,7 +19,9 @@ struct Cli {
     /// Config file for XrayR.
     #[arg(short = 'c', long = "config", global = true)]
     config: Option<String>,
-    /// Path to the xray-core binary (default: $XRAY_BIN or `xray` from PATH).
+    /// Path to the data-plane kernel binary: Xray-core or X-Rust (default: $XRAY_BIN or `xray`
+    /// from PATH). X-Rust is detected from the binary name (`x-rust`); `XRAYR_KERNEL=xray|xrust`
+    /// overrides the detection.
     #[arg(long = "xray", global = true)]
     xray: Option<String>,
     #[command(subcommand)]

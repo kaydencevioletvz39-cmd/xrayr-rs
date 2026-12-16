@@ -104,6 +104,8 @@ Si entra nel menu di gestione; scegliendo `1. 安装 XrayR` (installa) vengono e
 5. salvataggio dello script di manutenzione in `/usr/local/XrayR/install.sh` e creazione del comando
    `/usr/local/bin/xrayr` (digitando poi `xrayr` si apre il menu).
 
+Prima dell'installazione lo script mostra i kernel disponibili: `1) Xray-core` (predefinito, completo) oppure `2) X-Rust` (kernel Rust opzionale, [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust); utenti statici, nessun gRPC, nessuna statistica del traffico). In modalità non interattiva usa `--kernel xrust` o `KERNEL=xrust`; si cambia poi dal menu `11. Cambia kernel` o con `xrayr switch-kernel`.
+
 Menu (l'output dello script è in cinese):
 
 ```
@@ -182,7 +184,7 @@ xrayr status
 xrayr log                         # segui i log (journalctl su systemd, altrimenti tail /var/log/xrayr.log)
 xrayr enable|disable              # attiva / disattiva l'avvio automatico
 xrayr version
-xrayr upgrade-script              # aggiorna lo script di manutenzione dal branch main (e aggiorna il comando xrayr)
+xrayr upgrade-script              # aggiorna lo script di manutenzione dal branch main (e aggiorna il comando xrayr)xrayr switch-kernel               # cambia il kernel (Xray-core / X-Rust)
 ```
 
 Variabili d'ambiente opzionali:
@@ -208,6 +210,8 @@ Serve un eseguibile `xray` (su Windows `xray.exe`) di **Xray-core v1.8.20 o succ
 - presente nel `PATH`; oppure
 - indicato con `--xray /path/to/xray`; oppure
 - puntato dalla variabile d'ambiente `XRAY_BIN=/path/to/xray`.
+
+È possibile usare anche [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust): `--xray /usr/local/bin/x-rust` o `XRAY_BIN=/usr/local/bin/x-rust` (rilevato dal nome del binario; `XRAYR_KERNEL=xray|xrust` forza la scelta). X-Rust non ha API gRPC: gli utenti del pannello vengono scritti in `config.json`, un cambio utente riavvia il kernel, e statistiche del traffico / dispositivi online / regole di audit non sono disponibili. REALITY, XTLS Vision, XHTTP, mKCP, QUIC, h2, PROXY protocol e plugin SIP003 di Shadowsocks vengono rifiutati in fase di generazione; il routing conserva solo le regole domain/ip/port/network/inboundTag.
 
 ### 5.2 Configurazione
 
@@ -310,7 +314,7 @@ VMess/VLESS/Trojan/Shadowsocks):
 
 ## 6. Riferimento alla configurazione
 
-Il riferimento completo dei campi è nella sezione 6 di [`PROJECT.md`](../../PROJECT.md) (in cinese). Campi di primo livello
+Il riferimento completo dei campi è in [`config/config.yml.example`](../../config/config.yml.example) e `src/config.rs`. Campi di primo livello
 comuni:
 
 | Campo | Tipo | Predefinito | Descrizione |
@@ -402,6 +406,7 @@ Campi `Nodes[]` comuni:
 | Oggetti del pannello inviati come `null` / `[]` (Xboard, pannelli PHP) | `encoding/json` li ignora silenziosamente | deserializzati come valori nulli; niente più errori di avvio `invalid type: null` |
 | Grafia delle chiavi di trasporto VLESS | solo `network_settings` con `EnableVless` | vince la grafia che contiene dati, quindi il `networkSettings` di Xboard funziona |
 | `device_limit` per utente del pannello (Xboard) | inutilizzato (TODO) | efficace quando `ApiConfig.DeviceLimit` è 0 |
+| Kernel opzionale X-Rust | non supportato | si seleziona con `--xray .../x-rust` o `--kernel xrust`: VMess, VLESS (senza Vision), Trojan, Shadowsocks (incl. SS2022) su tcp/ws/httpupgrade/grpc + TLS; nessun gRPC, nessuna statistica del traffico / dispositivi online / audit; i cambi utente riavviano il kernel |
 
 ---
 
@@ -460,7 +465,6 @@ xrayr-rs/
 ├── LICENSE                     # MPL-2.0
 ├── README.md                   # cinese semplificato
 ├── docs/readme/                # README.en.md / README.fr.md / README.it.md / README.de.md / README.es.md
-├── PROJECT.md                  # documento dettagliato di progettazione e implementazione (cinese)
 ├── install.sh                  # script di gestione Linux
 ├── .github/workflows/release.yml
 ├── config/                     # configurazione di esempio (identica a release/config upstream, con geoip.dat/geosite.dat)

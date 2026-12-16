@@ -104,6 +104,8 @@ Vous arrivez dans le menu de gestion ; choisir `1. 安装 XrayR` (installer) eff
 5. enregistrement du script de maintenance dans `/usr/local/XrayR/install.sh` et création de la commande
    `/usr/local/bin/xrayr` (taper ensuite `xrayr` ouvre le menu).
 
+Avant l'installation, le script affiche les noyaux disponibles : `1) Xray-core` (par défaut, complet) ou `2) X-Rust` (noyau Rust optionnel, [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust) ; utilisateurs statiques, pas de gRPC, pas de statistiques de trafic). En mode non interactif utilisez `--kernel xrust` ou `KERNEL=xrust` ; le changement se fait ensuite par le menu `11. Changer de noyau` ou `xrayr switch-kernel`.
+
 Menu (la sortie du script est en chinois) :
 
 ```
@@ -182,7 +184,7 @@ xrayr status
 xrayr log                         # suivre les journaux (journalctl sous systemd, sinon tail /var/log/xrayr.log)
 xrayr enable|disable              # activer / désactiver le démarrage automatique
 xrayr version
-xrayr upgrade-script              # mettre à jour le script de maintenance depuis la branche main (et rafraîchir l'entrée xrayr)
+xrayr upgrade-script              # mettre à jour le script de maintenance depuis la branche main (et rafraîchir l'entrée xrayr)xrayr switch-kernel               # changer de noyau (Xray-core / X-Rust)
 ```
 
 Variables d'environnement facultatives :
@@ -208,6 +210,8 @@ Il faut un exécutable `xray` (sous Windows : `xray.exe`) de **Xray-core v1.8.20
 - présent dans le `PATH` ; ou
 - indiqué via `--xray /path/to/xray` ; ou
 - pointé par la variable d'environnement `XRAY_BIN=/path/to/xray`.
+
+[X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust) est également utilisable : `--xray /usr/local/bin/x-rust` ou `XRAY_BIN=/usr/local/bin/x-rust` (détecté par le nom du binaire ; `XRAYR_KERNEL=xray|xrust` force le choix). X-Rust n'a pas d'API gRPC : les utilisateurs du panneau sont écrits dans `config.json`, tout changement d'utilisateur redémarre le noyau, et les statistiques de trafic / appareils en ligne / règles d'audit ne sont pas disponibles. REALITY, XTLS Vision, XHTTP, mKCP, QUIC, h2, PROXY protocol et plugins SIP003 SHADOWSOCKS sont refusés à la génération ; le routage ne conserve que les règles domain/ip/port/network/inboundTag.
 
 ### 5.2 Configuration
 
@@ -309,7 +313,7 @@ VMess/VLESS/Trojan/Shadowsocks) :
 
 ## 6. Référence de configuration
 
-La référence complète des champs se trouve dans la section 6 de [`PROJECT.md`](../../PROJECT.md) (en chinois). Champs de
+La référence complète des champs se trouve dans [`config/config.yml.example`](../../config/config.yml.example) et `src/config.rs`. Champs de
 haut niveau courants :
 
 | Champ | Type | Défaut | Description |
@@ -401,6 +405,7 @@ Champs `Nodes[]` courants :
 | Objets du panneau envoyés en `null` / `[]` (Xboard, panneaux PHP) | `encoding/json` les ignore silencieusement | désérialisés en valeurs nulles ; plus d'échec de démarrage sur `invalid type: null` |
 | Orthographe des clés de transport VLESS | uniquement `network_settings` avec `EnableVless` | l'orthographe qui contient des données est retenue, donc le `networkSettings` de Xboard fonctionne |
 | `device_limit` par utilisateur du panneau (Xboard) | inutilisé (TODO) | effectif lorsque `ApiConfig.DeviceLimit` vaut 0 |
+| Noyau optionnel X-Rust | non pris en charge | sélection via `--xray .../x-rust` ou `--kernel xrust` : VMess, VLESS (sans Vision), Trojan, Shadowsocks (SS2022 inclus) sur tcp/ws/httpupgrade/grpc + TLS ; pas de gRPC, pas de statistiques de trafic / appareils en ligne / audit ; un changement d'utilisateur redémarre le noyau |
 
 ---
 
@@ -460,7 +465,6 @@ xrayr-rs/
 ├── LICENSE                     # MPL-2.0
 ├── README.md                   # chinois simplifié
 ├── docs/readme/                # README.en.md / README.fr.md / README.it.md / README.de.md / README.es.md
-├── PROJECT.md                  # documentation détaillée de conception et d'implémentation (chinois)
 ├── install.sh                  # script de gestion Linux
 ├── .github/workflows/release.yml
 ├── config/                     # configuration d'exemple (identique à release/config en amont, avec geoip.dat/geosite.dat)

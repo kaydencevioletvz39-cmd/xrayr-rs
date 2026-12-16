@@ -102,6 +102,8 @@ You land in the management menu; choosing `1. 安装 XrayR` (install) performs a
 5. Saves the maintenance script to `/usr/local/XrayR/install.sh` and writes the `/usr/local/bin/xrayr` command entry
    (afterwards typing `xrayr` opens the menu).
 
+Before installing, the script shows the data-plane kernel options: `1) Xray-core` (default, full-featured) or `2) X-Rust` (optional Rust kernel, [X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust); static users, no gRPC, no traffic statistics). Use `--kernel xrust` or `KERNEL=xrust` for non-interactive installs; switch later with menu `11. Switch kernel` or `xrayr switch-kernel`.
+
 Menu (the script's own output is in Chinese):
 
 ```
@@ -179,7 +181,7 @@ xrayr status
 xrayr log                         # follow logs (journalctl on systemd, otherwise tail /var/log/xrayr.log)
 xrayr enable|disable              # enable / disable autostart
 xrayr version
-xrayr upgrade-script              # update the maintenance script from the main branch (and refresh the xrayr entry)
+xrayr upgrade-script              # update the maintenance script from the main branch (and refresh the xrayr entry)xrayr switch-kernel               # switch the data-plane kernel (Xray-core / X-Rust)
 ```
 
 Optional environment variables:
@@ -205,6 +207,8 @@ You need an `xray` executable (Windows: `xray.exe`) of **Xray-core v1.8.20 or ne
 - on `PATH`; or
 - passed via `--xray /path/to/xray`; or
 - pointed to by the `XRAY_BIN=/path/to/xray` environment variable.
+
+[X-Rust](https://github.com/kaydencevioletvz39-cmd/X-Rust) works too: `--xray /usr/local/bin/x-rust` or `XRAY_BIN=/usr/local/bin/x-rust` (detected by the binary name; `XRAYR_KERNEL=xray|xrust` overrides). X-Rust has no gRPC API: panel users are written into `config.json`, a user change restarts the kernel, and traffic statistics / online devices / audit rules are unavailable. REALITY, XTLS Vision, XHTTP, mKCP, QUIC, h2, PROXY protocol and SS SIP003 plugins are rejected while generating the config; routing keeps only domain/ip/port/network/inboundTag rules.
 
 ### 5.2 Configuration
 
@@ -305,7 +309,7 @@ starting):
 
 ## 6. Configuration reference
 
-The complete field reference lives in section 6 of [`PROJECT.md`](../../PROJECT.md) (Chinese). Common top-level fields:
+The complete field reference lives in [`config/config.yml.example`](../../config/config.yml.example) and `src/config.rs`. Common top-level fields:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -395,6 +399,7 @@ Common `Nodes[]` fields:
 | Panel objects sent as `null` / `[]` (Xboard, PHP panels) | `encoding/json` silently ignores them | deserialized as zero values; no more startup failures on `invalid type: null` |
 | VLESS transport key spelling | only `network_settings` when `EnableVless` | the spelling that carries data wins, so Xboard's `networkSettings` works |
 | Panel per-user `device_limit` (Xboard) | unused (TODO) | effective when `ApiConfig.DeviceLimit` is 0 |
+| Optional kernel X-Rust | not supported | select it with `--xray .../x-rust` or `--kernel xrust`: VMess, VLESS (no Vision), Trojan, Shadowsocks (incl. SS2022) over tcp/ws/httpupgrade/grpc + TLS; no gRPC, no traffic statistics / online devices / audit; user changes restart the kernel |
 
 ---
 
@@ -451,7 +456,6 @@ xrayr-rs/
 ├── LICENSE                     # MPL-2.0
 ├── README.md                   # 简体中文
 ├── docs/readme/                # README.en.md / README.fr.md / README.it.md / README.de.md / README.es.md
-├── PROJECT.md                  # detailed design and implementation document (Chinese)
 ├── install.sh                  # Linux management script
 ├── .github/workflows/release.yml
 ├── config/                     # example configuration (same as upstream release/config, incl. geoip.dat/geosite.dat)

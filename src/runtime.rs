@@ -10,7 +10,7 @@ use crate::common::rule::RuleManager;
 use crate::config::PanelConfig;
 use crate::service::controller::{node_needs_cert, node_tag, Controller};
 use crate::xray::config_gen::{build_config, NodeSpec};
-use crate::xray::{XrayClient, XrayInstance};
+use crate::xray::{KernelKind, XrayClient, XrayInstance};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +29,7 @@ pub struct App {
     pub config: PanelConfig,
     pub config_dir: PathBuf,
     pub xray_bin: PathBuf,
+    pub kernel: KernelKind,
     pub cert_manager: Arc<CertManager>,
     pub controllers: Vec<Arc<Controller>>,
     pub xray: tokio::sync::Mutex<Option<XrayInstance>>,
@@ -46,6 +47,7 @@ pub struct App {
 impl App {
     pub async fn start(config: PanelConfig, xray_bin: PathBuf) -> Result<Arc<App>, String> {
         let config_dir = std::fs::canonicalize(&config.config_dir).unwrap_or_else(|_| config.config_dir.clone());
+        let kernel = KernelKind::detect(&xray_bin);
 
         // Controllers: build API clients and fetch initial node info / users.
         let mut controllers: Vec<Arc<Controller>> = Vec::new();
@@ -80,8 +82,16 @@ impl App {
 
         // Resolve certificates and build the initial config.
         let specs = build_node_specs(&config, &controllers, &cert_manager).await?;
-        let xray_config = build_config(&config, &specs, api_port, &access_log)?;
+        let xray_config = build_config(&config, &specs, api_port, &access_log, kernel)?;
         instance.start(&xray_config).await?;
+        tracing::info!("Data-plane kernel: {} ({})", kernel.name(), xray_bin.display());
+        if !kernel.has_grpc() {
+            tracing::warn!(
+                "kernel {} has no gRPC API: users are baked into config.json and any user change restarts the kernel; \
+                 traffic statistics, online-device tracking and audit rules are unavailable",
+                kernel.name()
+            );
+        }
 
         let limiter = Arc::new(Limiter::new(Duration::from_secs(
             config.nodes.iter().map(|n| n.controller_config.update_periodic).max().unwrap_or(60).max(30) * 2,
@@ -94,6 +104,7 @@ impl App {
             config,
             config_dir,
             xray_bin,
+            kernel,
             cert_manager,
             controllers,
             xray: tokio::sync::Mutex::new(Some(instance)),
@@ -113,9 +124,11 @@ impl App {
             let tag = ctrl.current_tag();
             let node = ctrl.node();
             let users = ctrl.current_users();
-            match ctrl.add_all_users(&app.xray_client).await {
-                Ok(n) => tracing::info!("node {}: added {} users to inbound {}", ctrl.client_info.node_id, n, tag),
-                Err(e) => tracing::error!("node {}: add users failed: {}", ctrl.client_info.node_id, e),
+            if app.kernel.has_grpc() {
+                match ctrl.add_all_users(&app.xray_client).await {
+                    Ok(n) => tracing::info!("node {}: added {} users to inbound {}", ctrl.client_info.node_id, n, tag),
+                    Err(e) => tracing::error!("node {}: add users failed: {}", ctrl.client_info.node_id, e),
+                }
             }
             if let Err(e) = app
                 .limiter
@@ -231,7 +244,7 @@ impl App {
         *changed.users.write().unwrap() = new_users;
 
         let specs = build_node_specs(&self.config, &self.controllers, &self.cert_manager).await?;
-        let xray_config = build_config(&self.config, &specs, self.api_port, &self.access_log)?;
+        let xray_config = build_config(&self.config, &specs, self.api_port, &self.access_log, self.kernel)?;
         {
             let mut guard = self.xray.lock().await;
             let instance = guard.as_mut().ok_or_else(|| "xray instance is not running".to_string())?;
@@ -242,8 +255,10 @@ impl App {
             let tag = ctrl.current_tag();
             let node = ctrl.node();
             let users = ctrl.current_users();
-            if let Err(e) = ctrl.add_all_users(&self.xray_client).await {
-                tracing::error!("node {}: add users after restart failed: {}", ctrl.client_info.node_id, e);
+            if self.kernel.has_grpc() {
+                if let Err(e) = ctrl.add_all_users(&self.xray_client).await {
+                    tracing::error!("node {}: add users after restart failed: {}", ctrl.client_info.node_id, e);
+                }
             }
             if let Err(e) = self
                 .limiter
@@ -296,8 +311,10 @@ async fn build_node_specs(
         specs.push(NodeSpec {
             tag: ctrl.current_tag(),
             node,
+            panel_type: ctrl.panel_type.clone(),
             controller: ctrl.config.clone(),
             cert_files,
+            users: ctrl.current_users(),
         });
     }
     let _ = config;

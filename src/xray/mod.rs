@@ -15,8 +15,56 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 
+/// Data-plane kernel family behind the external binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelKind {
+    /// Official Xray-core: gRPC HandlerService/StatsService/LoggerService, dynamic users.
+    Xray,
+    /// X-Rust (<https://github.com/kaydencevioletvz39-cmd/X-Rust>): Xray-style JSON config,
+    /// no gRPC API, no stats, users are baked into the config and a change restarts it.
+    Xrust,
+}
+
+impl KernelKind {
+    /// Detect the kernel from the binary name (`x-rust`, `x_rust`, `xrust` -> X-Rust).
+    /// `XRAYR_KERNEL=xray|xrust` overrides the detection.
+    pub fn detect(bin: &Path) -> Self {
+        if let Ok(v) = std::env::var("XRAYR_KERNEL") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "xrust" | "x-rust" | "x_rust" => return KernelKind::Xrust,
+                "xray" | "xray-core" => return KernelKind::Xray,
+                _ => {}
+            }
+        }
+        let stem = bin
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        if stem.contains("x-rust") || stem.contains("xrust") {
+            KernelKind::Xrust
+        } else {
+            KernelKind::Xray
+        }
+    }
+
+    /// Whether the kernel exposes the Xray gRPC API (dynamic users, traffic stats).
+    pub fn has_grpc(self) -> bool {
+        matches!(self, KernelKind::Xray)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            KernelKind::Xray => "xray-core",
+            KernelKind::Xrust => "X-Rust",
+        }
+    }
+}
+
 pub struct XrayInstance {
     bin: PathBuf,
+    kind: KernelKind,
     config_path: PathBuf,
     work_dir: PathBuf,
     api_port: u16,
@@ -28,9 +76,11 @@ pub struct XrayInstance {
 impl XrayInstance {
     pub fn new(bin: PathBuf, work_dir: PathBuf, api_port: u16, access_log: String) -> Result<Self, String> {
         let config_path = work_dir.join("config.json");
+        let kind = KernelKind::detect(&bin);
         let client = XrayClient::new(api_port, Duration::from_secs(10))?;
         Ok(Self {
             bin,
+            kind,
             config_path,
             work_dir,
             api_port,
@@ -42,6 +92,10 @@ impl XrayInstance {
 
     pub fn api_port(&self) -> u16 {
         self.api_port
+    }
+
+    pub fn kind(&self) -> KernelKind {
+        self.kind
     }
 
     pub fn access_log(&self) -> &str {
@@ -66,25 +120,12 @@ impl XrayInstance {
         std::fs::write(&self.config_path, text)
             .map_err(|e| format!("write {} failed: {}", self.config_path.display(), e))?;
 
+        if self.kind == KernelKind::Xrust {
+            return self.start_xrust().await;
+        }
+
         tracing::info!("Starting xray: {} run -c {}", self.bin.display(), self.config_path.display());
-        let child = Command::new(&self.bin)
-            .arg("run")
-            .arg("-c")
-            .arg(&self.config_path)
-            .env("XRAY_LOCATION_ASSET", &self.work_dir)
-            .env("XRAY_LOCATION_CONFIG", &self.work_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "failed to spawn xray binary '{}': {} (set --xray <path> or XRAY_BIN)",
-                    self.bin.display(),
-                    e
-                )
-            })?;
+        let child = self.spawn_child()?;
         self.child = Some(child);
 
         // Wait for the gRPC API to become ready.
@@ -115,6 +156,72 @@ impl XrayInstance {
         }
     }
 
+    fn spawn_child(&self) -> Result<Child, String> {
+        Command::new(&self.bin)
+            .arg("run")
+            .arg("-c")
+            .arg(&self.config_path)
+            .env("XRAY_LOCATION_ASSET", &self.work_dir)
+            .env("XRAY_LOCATION_CONFIG", &self.work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "failed to spawn {} binary '{}': {} (set --xray <path> or XRAY_BIN)",
+                    self.kind.name(),
+                    self.bin.display(),
+                    e
+                )
+            })
+    }
+
+    /// X-Rust has no gRPC API: validate the generated config with `check`, start it and make
+    /// sure the process is still alive shortly after startup.
+    async fn start_xrust(&mut self) -> Result<(), String> {
+        tracing::info!("Checking X-Rust config: {} check -c {}", self.bin.display(), self.config_path.display());
+        let output = Command::new(&self.bin)
+            .arg("check")
+            .arg("-c")
+            .arg(&self.config_path)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|e| format!("failed to run X-Rust '{}': {}", self.bin.display(), e))?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "X-Rust rejected {} ({}): {}{}",
+                self.config_path.display(),
+                output.status,
+                stdout.trim(),
+                stderr.trim()
+            ));
+        }
+
+        tracing::info!("Starting X-Rust: {} run -c {}", self.bin.display(), self.config_path.display());
+        let child = self.spawn_child()?;
+        self.child = Some(child);
+        // X-Rust has no readiness endpoint; a short grace period catches immediate exits
+        // (port in use, invalid TLS files, ...).
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if let Some(child) = self.child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                self.child = None;
+                return Err(format!(
+                    "X-Rust exited early with {} (config: {})",
+                    status,
+                    self.config_path.display()
+                ));
+            }
+        }
+        tracing::info!("X-Rust kernel is running (no gRPC API: users are baked into config.json)");
+        Ok(())
+    }
+
     pub async fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
@@ -128,5 +235,22 @@ impl XrayInstance {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KernelKind;
+    use std::path::Path;
+
+    #[test]
+    fn kernel_kind_from_binary_name() {
+        assert_eq!(KernelKind::detect(Path::new("/usr/local/bin/xray")), KernelKind::Xray);
+        assert_eq!(KernelKind::detect(Path::new("C:/XrayR/xray.exe")), KernelKind::Xray);
+        assert_eq!(KernelKind::detect(Path::new("target/debug/fake-xray")), KernelKind::Xray);
+        assert_eq!(KernelKind::detect(Path::new("/usr/local/bin/x-rust")), KernelKind::Xrust);
+        assert_eq!(KernelKind::detect(Path::new("/usr/local/bin/x_rust")), KernelKind::Xrust);
+        assert!(KernelKind::Xrust.has_grpc() == false);
+        assert!(KernelKind::Xray.has_grpc());
     }
 }
