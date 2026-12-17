@@ -43,7 +43,7 @@ xray-core 改为**外置 `xray` 进程 + 本地 gRPC 控制**的架构：Rust �
 | 传输层 | tcp、ws/websocket、http/h2、grpc、quic、httpupgrade、splithttp、mkcp / domainsocket（透传） |
 | 安全层 | TLS（证书文件 / ACME）、REALITY（本地配置或面板下发）、`rejectUnknownSni`、fallback（VLESS/Trojan）、ProxyProtocol、sniffing |
 | 证书 | `none` / `file` / `http`（HTTP-01）/ `dns`（DNS-01：Cloudflare、阿里云 alidns、外部 exec hook）；30 天自动续期 |
-| 用户管理 | gRPC `AlterInbound` + `AddUserOperation` / `RemoveUserOperation`，增量对比增删用户 |
+| 用户管理 | gRPC `AlterInbound` + `AddUserOperation` / `RemoveUserOperation`；期望名单（面板）与已生效名单（内核回执）分离，失败进入带退避的重试队列并上报健康状态（见 §8.1） |
 | 流量统计 | gRPC `StatsService.GetStats` 读取，上报成功后 `reset=true` 清零 |
 | 在线设备 | 访问日志驱动的滑动窗口统计 + 本地 / 全局（Redis）设备数限制 |
 | 限速 | 节点 / 用户速率取小；令牌桶；自动限速状态机（WarnTimes / LimitSpeed / LimitDuration） |
@@ -337,6 +337,7 @@ Nodes:
 | `ApiConfig.EnableVless` / `VlessFlow` | 启用 VLESS 及 flow（如 `xtls-rprx-vision`） |
 | `ApiConfig.SpeedLimit` / `DeviceLimit` | 本地限速（Mbps）/ 本地设备数限制，>0 时覆盖面板设置 |
 | `ApiConfig.RuleListPath` | 本地审计规则文件（每行一个正则，id=-1） |
+| `ApiConfig.ReportSyncHealth` | Xboard 可选，默认 `false`；开启后经 `POST /api/v2/server/report` 上报用户同步健康（见 §8.1） |
 | `ControllerConfig.ListenIP` / `SendIP` | 入站监听 IP / 出站 `sendThrough`（默认 `0.0.0.0`） |
 | `ControllerConfig.UpdatePeriodic` | 监控周期（秒），默认 60 |
 | `ControllerConfig.CertConfig` | 证书模式与 DNS-01 provider（`CertMode` / `CertDomain` / `Provider` / `DNSEnv` 等） |
@@ -378,6 +379,7 @@ Nodes:
   入站 tag 与 Go 版 `buildNodeTag()` 一致：`{NodeType}_{ListenIP}_{Port}`。
 - **动态用户管理**：通过 `AlterInbound` + `AddUserOperation` / `RemoveUserOperation` 完成增删用户；用户 email
   统一为 `{inboundTag}|{email}|{uid}`，流量计数器名为 `user>>>{email}>>>traffic>>>uplink|downlink`。
+- **用户同步状态机与失败上报**：见 §8.1。
 - **访问日志**：强制生成访问日志，`common/accesslog.rs` 从文件末尾开始 tail（200ms 轮询，处理截断/轮转），
   解析 `accepted` 行得到 `src_ip`、`tcp|udp:host:port`、入站/出站 tag 与 `email`，广播给 limiter 与规则管理。
 - **模块对照**：`api/*` 对应 7 个面板客户端，`panel/panel.go` 对应 `src/runtime.rs`，`common/limiter` 对应
@@ -401,7 +403,30 @@ Nodes:
 | 面板下发对象为 `null` / `[]`（Xboard、PHP 面板） | `encoding/json` 静默忽略 | 反序列化为零值，不再因 `invalid type: null` 启动失败 |
 | VLESS 传输参数拼写 | `EnableVless` 时只读 `network_settings` | 两种拼写按是否有数据自动选择，Xboard 的 `networkSettings` 可用 |
 | 面板逐用户 `device_limit`（Xboard） | 未使用（TODO） | `ApiConfig.DeviceLimit` 为 0 时生效 |
-| 可选内核 X-Rust | 不支持 | 安装菜单 / `--kernel xrust` / `--xray .../x-rust` 选用（需 X-Rust ≥ 0.1.1）：VMess、VLESS（含 Vision / REALITY）、Trojan、Shadowsocks（含 SS2022）、tcp/ws/httpupgrade/grpc/h2/xhttp/mkcp/quic + TLS/REALITY；同样走 gRPC 动态用户 / 流量统计 / access 日志；初始用户写入 `config.json`；仍不支持嗅探、geosite/geoip 路由、PROXY protocol、TCP 伪装头、SS-Plugin、SS 非 AEAD 多用户 |
+| 可选内核 X-Rust | 不支持 | 安装菜单 / `--kernel xrust` / `--xray .../x-rust` 选用（需 X-Rust ≥ 0.1.1）：VMess、VLESS（含 Vision / REALITY）、Trojan、Shadowsocks（经典 AEAD 多用户、legacy stream / `none` 单用户动态增删、SS2022 AES 多用户与 ChaCha20 单用户）、tcp/ws/httpupgrade/grpc/h2/xhttp/mkcp/quic + TLS/REALITY；同样走 gRPC 动态用户 / 流量统计 / access 日志；初始用户写入 `config.json`；仍不支持嗅探、geosite/geoip 路由、PROXY protocol、TCP 伪装头、SS-Plugin、SS 非 AEAD 多用户（legacy stream / `none` 仅支持单用户） |
+
+### 8.1 用户同步：期望 / 已生效 / 待重试与失败可见性
+
+内核没有“列出用户”的 RPC，因此 XrayR-rs 维护三层状态：`desired` 是最近一次成功拉取的面板名单，`applied` 是内核已明确确认生效的名单，两者之间的差异记录为带退避的 `pending` 操作。只有确定的内核回执才改变 `applied`：
+
+- `AddUser` 成功才进入 `applied`；超时、断连、`AlreadyExists` 等结果不确定的失败会在下次重试前先发 `RemoveUser` 清理，避免重复凭据（Xray-core 的 Shadowsocks 校验器追加时不去重）。
+- `RemoveUser` 成功，或内核明确回答“该用户不存在”才移出 `applied`；`inbound not found`、`failed to get handler`、`UNIMPLEMENTED` 等一律不算成功。
+- 凭据或限速变化按“先构建新凭据，再删旧、再加新”处理；新凭据构造失败（例如 SS2022 密钥长度非法）时旧凭据保持不动，并记为永久失败。
+- 失败不再只是 WARN：每次失败记 ERROR（操作、uid、错误分类、重试次数、下次重试时间；错误文本已脱敏），本轮汇总再记一条 ERROR；恢复成功记 INFO。退避为 `UpdatePeriodic × 2^(n-1)` 秒，上限 300 秒。传输层故障会中止本轮剩余 RPC，避免死内核放大超时。
+- 流量统计、限速器、在线设备只覆盖 `applied`：添加失败的用户不会被计费；删除失败的用户仍可能连接，所以继续被统计和限速，直到内核确认移除。
+- 每轮 `user_monitor` 都会重试 `pending`，即使面板返回 304 或暂时不可达；节点重载时，新的节点信息/tag/用户名单只在配置文件被内核接受后才提交。
+
+**面板可见性。** 七个面板协议中只有 Xboard 具备可用的状态上报通道：
+
+| 面板 | 行为 |
+| --- | --- |
+| Xboard（`ApiConfig.ReportSyncHealth: true`） | `POST /api/v2/server/report?node_id=…&token=…`；`status` 携带 CPU、内存、交换区、磁盘；`metrics.kernel_status` 表示用户表是否健康（存在任何未收敛用户即为 `false`），`metrics.node_sync` 携带类型化明细（desired/applied/pending 计数，pending 用户的 uid、动作、重试次数、错误分类）。只发计数、uid 与枚举，不含邮箱、UUID、密码/PSK 或原始内核错误。旧版 Xboard 返回 404/405 时自动停用该可选端点，仅首次记 WARN。 |
+| V2board / NewV2board | 没有节点状态上报端点，保持 no-op，不发送任何新请求 |
+| SSpanel / PMpanel / Proxypanel / V2RaySocks / GoV2Panel / BunPanel | 协议没有同步/错误字段，保持原有状态上报不变 |
+
+所有面板（无论是否支持上报）都会在 `config_dir/user-sync-status.json` 持续写入最新健康快照（`node_id`、`inbound`、`user_sync`），供 systemd/journal 或外部监控采集。上报请求本身失败只记 WARN，不影响本地重试与状态文件。Xboard 要展示类型化明细需在面板侧读取 `metrics.node_sync`（仓库外改动，未包含在本仓库）。
+
+**X-Rust 内核的 Shadowsocks 边界。** `2022-blake3-chacha20-poly1305` 在 X-Rust 上只有单用户实现；XrayR-rs 对 X-Rust + 该加密方式在配置生成阶段直接返回可读错误（提示改用 AES SS2022 或 Xray-core 内核），不再生成随后被 `x-rust check` 拒绝的 `clients`；Xray-core 内核不受影响。经典 legacy stream / `none` 节点只支持单用户；X-Rust 0.1.2 之后的构建支持在运行时 `RemoveUser` 撤销并按 email 重新 `AddUser`（先删后加），XrayR-rs 会为该单用户写入 `email` 以便归属与撤销。
 
 ---
 

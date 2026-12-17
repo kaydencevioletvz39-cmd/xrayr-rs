@@ -89,18 +89,12 @@ fn build_trojan_user(tag: &str, user: &UserInfo) -> User {
     user_with_account(tag, user, typed(TYPE_TROJAN_ACCOUNT, &account))
 }
 
-fn build_ss_user(tag: &str, user: &UserInfo, method: &str, panel_type: &str) -> Option<User> {
+fn build_ss_user(tag: &str, user: &UserInfo, method: &str, panel_type: &str) -> Result<User, String> {
     let e = build_user_tag(tag, user);
     if is_ss2022(method) {
-        let key = match check_shadowsocks_password(panel_type, &user.passwd, method) {
-            Ok(k) => k,
-            Err(err) => {
-                tracing::warn!("[UID: {}] {}", user.uid, err);
-                return None;
-            }
-        };
+        let key = check_shadowsocks_password(panel_type, &user.passwd, method)?;
         let account = Shadowsocks2022User { key, email: e, level: 0 };
-        Some(User {
+        Ok(User {
             level: 0,
             email: build_user_tag(tag, user),
             account: Some(typed(TYPE_SHADOWSOCKS_2022_USER, &account)),
@@ -111,22 +105,16 @@ fn build_ss_user(tag: &str, user: &UserInfo, method: &str, panel_type: &str) -> 
             cipher_type: cipher_from_string(method),
             iv_check: false,
         };
-        Some(user_with_account(tag, user, typed(TYPE_SHADOWSOCKS_ACCOUNT, &account)))
+        Ok(user_with_account(tag, user, typed(TYPE_SHADOWSOCKS_ACCOUNT, &account)))
     }
 }
 
-fn build_ss_plugin_user(tag: &str, user: &UserInfo, panel_type: &str) -> Option<User> {
+fn build_ss_plugin_user(tag: &str, user: &UserInfo, panel_type: &str) -> Result<User, String> {
     let e = build_user_tag(tag, user);
     if is_ss2022(&user.method) {
-        let key = match check_shadowsocks_password(panel_type, &user.passwd, &user.method) {
-            Ok(k) => k,
-            Err(err) => {
-                tracing::warn!("[UID: {}] {}", user.uid, err);
-                return None;
-            }
-        };
+        let key = check_shadowsocks_password(panel_type, &user.passwd, &user.method)?;
         let account = Shadowsocks2022User { key, email: e, level: 0 };
-        return Some(User {
+        return Ok(User {
             level: 0,
             email: build_user_tag(tag, user),
             account: Some(typed(TYPE_SHADOWSOCKS_2022_USER, &account)),
@@ -143,49 +131,79 @@ fn build_ss_plugin_user(tag: &str, user: &UserInfo, panel_type: &str) -> Option<
             cipher_type: cipher,
             iv_check: false,
         };
-        Some(user_with_account(tag, user, typed(TYPE_SHADOWSOCKS_ACCOUNT, &account)))
+        Ok(user_with_account(tag, user, typed(TYPE_SHADOWSOCKS_ACCOUNT, &account)))
     } else {
-        tracing::warn!("[UID: {}] unsupported shadowsocks cipher for plugin: {}", user.uid, user.method);
-        None
+        Err(format!("unsupported shadowsocks cipher for plugin: {}", user.method))
     }
+}
+
+/// Result of building one panel user for the kernel. A rejected user is a
+/// real failure (bad SS2022 key length, unsupported plugin cipher) that must
+/// stay visible to the user-sync reconciler instead of silently disappearing.
+#[derive(Debug, Clone)]
+pub enum UserBuildOutcome {
+    Built(User),
+    Rejected { user: UserInfo, reason: String },
+}
+
+/// Like [`build_users`], but reports per-user construction failures instead of
+/// dropping those users. The outer `Err` is still a node-wide error.
+pub fn build_users_checked(
+    panel_type: &str,
+    node: &NodeInfo,
+    users: &[UserInfo],
+    tag: &str,
+) -> Result<Vec<UserBuildOutcome>, String> {
+    let mut out = Vec::with_capacity(users.len());
+    match node.node_type.as_str() {
+        "V2ray" | "Vmess" | "Vless" => {
+            if node.enable_vless || (node.node_type == "Vless" && node.node_type != "Vmess") {
+                for u in users {
+                    out.push(UserBuildOutcome::Built(build_vless_user(tag, u, node)));
+                }
+            } else {
+                for u in users {
+                    out.push(UserBuildOutcome::Built(build_vmess_user(tag, u)));
+                }
+            }
+        }
+        "Trojan" => {
+            for u in users {
+                out.push(UserBuildOutcome::Built(build_trojan_user(tag, u)));
+            }
+        }
+        "Shadowsocks" => {
+            for u in users {
+                match build_ss_user(tag, u, &node.cypher_method, panel_type) {
+                    Ok(user) => out.push(UserBuildOutcome::Built(user)),
+                    Err(reason) => out.push(UserBuildOutcome::Rejected { user: u.clone(), reason }),
+                }
+            }
+        }
+        "Shadowsocks-Plugin" => {
+            for u in users {
+                match build_ss_plugin_user(tag, u, panel_type) {
+                    Ok(user) => out.push(UserBuildOutcome::Built(user)),
+                    Err(reason) => out.push(UserBuildOutcome::Rejected { user: u.clone(), reason }),
+                }
+            }
+        }
+        other => return Err(format!("unsupported node type: {}", other)),
+    }
+    Ok(out)
 }
 
 /// Build Xray protocol users for all panel users according to the node type.
 /// Mirrors `Controller.addNewUser` + `build*User`.
 pub fn build_users(panel_type: &str, node: &NodeInfo, users: &[UserInfo], tag: &str) -> Result<Vec<User>, String> {
     let mut out = Vec::with_capacity(users.len());
-    match node.node_type.as_str() {
-        "V2ray" | "Vmess" | "Vless" => {
-            if node.enable_vless || (node.node_type == "Vless" && node.node_type != "Vmess") {
-                for u in users {
-                    out.push(build_vless_user(tag, u, node));
-                }
-            } else {
-                for u in users {
-                    out.push(build_vmess_user(tag, u));
-                }
+    for outcome in build_users_checked(panel_type, node, users, tag)? {
+        match outcome {
+            UserBuildOutcome::Built(user) => out.push(user),
+            UserBuildOutcome::Rejected { user, reason } => {
+                tracing::warn!("[UID: {}] {}", user.uid, reason);
             }
         }
-        "Trojan" => {
-            for u in users {
-                out.push(build_trojan_user(tag, u));
-            }
-        }
-        "Shadowsocks" => {
-            for u in users {
-                if let Some(user) = build_ss_user(tag, u, &node.cypher_method, panel_type) {
-                    out.push(user);
-                }
-            }
-        }
-        "Shadowsocks-Plugin" => {
-            for u in users {
-                if let Some(user) = build_ss_plugin_user(tag, u, panel_type) {
-                    out.push(user);
-                }
-            }
-        }
-        other => return Err(format!("unsupported node type: {}", other)),
     }
     Ok(out)
 }
@@ -266,5 +284,32 @@ mod tests {
         let decoded = ShadowsocksAccount::decode(acc.value.as_slice()).unwrap();
         assert_eq!(decoded.password, "pass-1");
         assert_eq!(decoded.cipher_type, CIPHER_AES_256_GCM);
+    }
+    #[test]
+    fn build_users_checked_reports_invalid_ss2022_keys_instead_of_dropping_them() {
+        let node = NodeInfo {
+            node_type: "Shadowsocks".into(),
+            cypher_method: "2022-blake3-aes-256-gcm".into(),
+            ..Default::default()
+        };
+        let good = user(1, "", "0123456789abcdef0123456789abcdef0123456789", "");
+        let bad = user(2, "", "short-key", "");
+        let outcomes = build_users_checked("V2board", &node, &[good.clone(), bad.clone()], "tag").unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(&outcomes[0], UserBuildOutcome::Built(_)));
+        match &outcomes[1] {
+            UserBuildOutcome::Rejected { user: rejected, reason } => {
+                assert_eq!(rejected.uid, 2);
+                assert!(reason.contains("length"), "{reason}");
+            }
+            other => panic!("short SS2022 key must be reported as Rejected, got {other:?}"),
+        }
+        // The legacy wrapper still drops invalid users (old callers unchanged)...
+        let built = build_users("V2board", &node, &[good, bad.clone()], "tag").unwrap();
+        assert_eq!(built.len(), 1);
+        // ...and a node-wide unsupported type is still an outer error.
+        let mut other = node.clone();
+        other.node_type = "Hysteria2".into();
+        assert!(build_users_checked("V2board", &other, &[bad], "tag").is_err());
     }
 }

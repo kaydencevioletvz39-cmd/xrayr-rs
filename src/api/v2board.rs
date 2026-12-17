@@ -156,10 +156,29 @@ pub struct ApiClient {
     resp: Mutex<Option<ServerConfig>>,
     etags: Mutex<HashMap<String, String>>,
     debug: AtomicBool,
+    /// Xboard (not V2board) serves the v2 node report endpoint, which is the
+    /// only stock panel channel able to carry user-sync health. Opt-in via
+    /// ApiConfig.ReportSyncHealth so existing Xboard deployments see exactly
+    /// the same HTTP traffic until the operator enables it.
+    report_xboard_v2: bool,
+    /// Set after the panel answered 404/405 for the v2 report endpoint so an
+    /// older Xboard is not re-probed on every tick.
+    v2_report_unsupported: AtomicBool,
 }
 
 impl ApiClient {
     pub fn new(cfg: ApiConfig) -> Self {
+        Self::with_panel_kind(cfg, false)
+    }
+
+    /// Xboard keeps using the same UniProxy client for config/user/push, but
+    /// additionally supports the v2 `POST /api/v2/server/report` endpoint.
+    pub fn new_xboard(cfg: ApiConfig) -> Self {
+        let enabled = cfg.report_sync_health;
+        Self::with_panel_kind(cfg, enabled)
+    }
+
+    fn with_panel_kind(cfg: ApiConfig, report_xboard_v2: bool) -> Self {
         let local_rule_list = read_local_rule_list(&cfg.rule_list_path);
         Self {
             http: Http::new(cfg.timeout),
@@ -174,6 +193,8 @@ impl ApiClient {
             resp: Mutex::new(None),
             etags: Mutex::new(HashMap::new()),
             debug: AtomicBool::new(false),
+            report_xboard_v2,
+            v2_report_unsupported: AtomicBool::new(false),
         }
     }
 
@@ -457,6 +478,64 @@ impl Api for ApiClient {
         Ok(())
     }
 
+    /// User-sync aware status report.
+    ///
+    /// * Plain V2board / NewV2board: unchanged (no status endpoint exists).
+    /// * Xboard: `POST /api/v2/server/report` with a `status` object (cpu,
+    ///   mem, swap, disk) plus `metrics.kernel_status`. `kernel_status` is the
+    ///   stock Xboard knob for node health, so a degraded user table makes the
+    ///   node visibly unhealthy in the panel even without a panel patch.
+    ///   `metrics.node_sync` carries the typed breakdown
+    ///   ([`UserSyncHealth`]); newer/patched Xboard versions persist it,
+    ///   stock versions ignore unknown metric keys. Only counts, uids and
+    ///   error classes are sent - never credentials or raw kernel errors.
+    ///   If the endpoint is absent (older Xboard -> 404/405) it is disabled
+    ///   for this process and the local status file remains the record.
+    async fn report_node_status_with_sync(
+        &self,
+        status: &NodeStatus,
+        sync: &UserSyncHealth,
+    ) -> ApiResult<()> {
+        if !self.report_xboard_v2 || self.v2_report_unsupported.load(Ordering::Relaxed) {
+            return self.report_node_status(status).await;
+        }
+        let path = "/api/v2/server/report";
+        let body = build_v2_report_body(status, sync);
+        let rb = self
+            .http
+            .client
+            .post(self.url(path))
+            .query(&[
+                ("node_id", self.node_id.to_string()),
+                ("token", self.key.clone()),
+            ])
+            .json(&body);
+        let resp = match self.http.send(rb).await {
+            Ok(r) => r,
+            Err(e) => return Err(ApiError::other(format!("report v2 failed: {}", e))),
+        };
+        let code = resp.status().as_u16();
+        if code == 404 || code == 405 {
+            if !self.v2_report_unsupported.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "Xboard v2 report endpoint {} returned {}; user-sync health will only be written to the local status file",
+                    self.url(path),
+                    code
+                );
+            }
+            return Ok(());
+        }
+        let value = self.parse_response(resp, path).await?;
+        // Stock Xboard answers {"data": true}; accept any 2xx JSON without an
+        // explicit error envelope.
+        if let Some(ok) = value.get("data").and_then(|v| v.as_bool()) {
+            if !ok {
+                return Err(ApiError::other(format!("report v2 rejected: {}", body_snippet(&value.to_string()))));
+            }
+        }
+        Ok(())
+    }
+
     async fn report_node_online_users(&self, _online: &[OnlineUser]) -> ApiResult<()> {
         Ok(())
     }
@@ -503,6 +582,30 @@ impl ApiClient {
     }
 }
 
+/// Payload of Xboard's v2 node report, limited to what this client can
+/// truthfully supply: resource status and user-sync health.
+///
+/// `metrics.kernel_status` is set to the user-table health because that is
+/// the only stock Xboard field surfaced as node health; the kernel process
+/// itself is running (otherwise no report could be sent). The precise
+/// breakdown travels in `metrics.node_sync`.
+fn build_v2_report_body(status: &NodeStatus, sync: &UserSyncHealth) -> Value {
+    let cpu = status.cpu.clamp(0.0, 100.0);
+    json!({
+        "status": {
+            "cpu": cpu,
+            "mem": {"total": status.mem_total, "used": status.mem_used},
+            "swap": {"total": status.swap_total, "used": status.swap_used},
+            "disk": {"total": status.disk_total, "used": status.disk_used},
+        },
+        "metrics": {
+            "uptime": status.uptime,
+            "kernel_status": sync.ok,
+            "node_sync": sync,
+        }
+    })
+}
+
 // Keep the unused helper referenced for forks with `networkSettings` snake_case service_name.
 #[allow(dead_code)]
 fn _touch(_: &NetworkSettingsCamel) {}
@@ -510,6 +613,7 @@ fn _touch(_: &NetworkSettingsCamel) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn cfg(enable_vless: bool) -> ApiConfig {
         ApiConfig {
@@ -778,5 +882,217 @@ mod tests {
     // tiny executor for async calls in sync tests
     fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+
+    fn sync_health(pending: usize) -> UserSyncHealth {
+        UserSyncHealth {
+            ok: pending == 0,
+            desired: 2,
+            applied: 2 - pending,
+            pending,
+            pending_adds: pending,
+            permanent_failures: if pending > 0 { 1 } else { 0 },
+            oldest_failure_at: if pending > 0 { 100 } else { 0 },
+            updated_at: 200,
+            pending_users: if pending > 0 {
+                vec![PendingUserHealth {
+                    uid: 7,
+                    action: "add".into(),
+                    attempts: 3,
+                    permanent: true,
+                    error_kind: "invalid_argument".into(),
+                    since: 100,
+                    next_retry_at: 140,
+                }]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn sample_status() -> NodeStatus {
+        NodeStatus {
+            cpu: 12.5,
+            mem: 50.0,
+            disk: 25.0,
+            uptime: 3600,
+            mem_total: 1000,
+            mem_used: 500,
+            swap_total: 200,
+            swap_used: 20,
+            disk_total: 4000,
+            disk_used: 1000,
+            user_sync: None,
+        }
+    }
+
+    #[test]
+    fn v2_report_body_carries_typed_sync_without_secrets() {
+        let body = build_v2_report_body(&sample_status(), &sync_health(1));
+        assert_eq!(body["status"]["cpu"], 12.5);
+        assert_eq!(body["status"]["mem"]["total"], 1000);
+        assert_eq!(body["status"]["mem"]["used"], 500);
+        assert_eq!(body["status"]["swap"]["used"], 20);
+        assert_eq!(body["status"]["disk"]["total"], 4000);
+        assert_eq!(body["metrics"]["kernel_status"], false);
+        assert_eq!(body["metrics"]["uptime"], 3600);
+        let sync = &body["metrics"]["node_sync"];
+        assert_eq!(sync["ok"], false);
+        assert_eq!(sync["pending_adds"], 1);
+        assert_eq!(sync["pending_users"][0]["uid"], 7);
+        assert_eq!(sync["pending_users"][0]["action"], "add");
+        assert_eq!(sync["pending_users"][0]["error_kind"], "invalid_argument");
+        // Healthy table reports kernel_status=true; no raw credential fields.
+        let ok_body = build_v2_report_body(&sample_status(), &sync_health(0));
+        assert_eq!(ok_body["metrics"]["kernel_status"], true);
+        let text = format!("{}{}", body, ok_body);
+        for forbidden in ["password", "passwd", "uuid", "secret", "email", "alice"] {
+            assert!(!text.to_ascii_lowercase().contains(forbidden), "payload leaked {forbidden}: {text}");
+        }
+    }
+
+    /// Tiny HTTP panel mock: answers every request with `(status, body)` and
+    /// records method/path/query/body of each request.
+    fn spawn_panel(status: u16, response_body: &'static str) -> (u16, Arc<Mutex<Vec<(String, String, String)>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let log: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_clone = log.clone();
+        std::thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        use std::io::{Read, Write};
+                        stream.set_nonblocking(false).unwrap();
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break None,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        break Some(p);
+                                    }
+                                }
+                                Err(_) => break None,
+                            }
+                        };
+                        let Some(header_end) = header_end else { continue };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut cl = 0usize;
+                        for l in head.lines().skip(1) {
+                            if let Some((k, v)) = l.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    cl = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        while buf.len() < header_end + 4 + cl {
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        let req_line = head.lines().next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+                        let body = String::from_utf8_lossy(&buf[header_end + 4..buf.len().min(header_end + 4 + cl)]).to_string();
+                        log_clone.lock().unwrap().push((method, path, body));
+                        let reason = if status == 200 { "OK" } else { "Not Found" };
+                        let resp = format!(
+                            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            status, reason, response_body.len(), response_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, log)
+    }
+
+    fn api_cfg(port: u16, report_sync_health: bool) -> ApiConfig {
+        ApiConfig {
+            api_host: format!("http://127.0.0.1:{}", port),
+            node_id: 7,
+            key: "secret-token".into(),
+            node_type: "Shadowsocks".into(),
+            report_sync_health,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sync_health_is_pushed_only_when_xboard_opt_in_is_enabled() {
+        let (port, log) = spawn_panel(200, r#"{"data":true}"#);
+        let health = sync_health(1);
+
+        // Xboard + opt-in: POST /api/v2/server/report with node_id/token.
+        futures_lite_block_on(async {
+            let client = ApiClient::new_xboard(api_cfg(port, true));
+            client
+                .report_node_status_with_sync(&sample_status(), &health)
+                .await
+                .unwrap();
+        });
+        {
+            let entries = log.lock().unwrap();
+            assert_eq!(entries.len(), 1, "{:?}", *entries);
+            let (method, path, body) = &entries[0];
+            assert_eq!(method, "POST");
+            assert!(path.starts_with("/api/v2/server/report?"), "{}", path);
+            assert!(path.contains("node_id=7"), "{}", path);
+            assert!(path.contains("token=secret-token"), "{}", path);
+            let json: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(json["metrics"]["kernel_status"], false);
+            assert_eq!(json["metrics"]["node_sync"]["pending_adds"], 1);
+            assert!(!body.contains("alice"));
+        }
+        log.lock().unwrap().clear();
+
+        // Opt-in disabled (default) on Xboard: no HTTP traffic at all.
+        let cfg = api_cfg(port, false);
+        assert!(!cfg.report_sync_health);
+        futures_lite_block_on(async {
+            let client = ApiClient::new_xboard(cfg);
+            client
+                .report_node_status_with_sync(&sample_status(), &health)
+                .await
+                .unwrap();
+        });
+        assert!(log.lock().unwrap().is_empty(), "disabled reporting must stay a no-op");
+
+        // Plain V2board with the flag accidentally on: still a no-op (no such endpoint).
+        futures_lite_block_on(async {
+            let client = ApiClient::new(api_cfg(port, true));
+            client
+                .report_node_status_with_sync(&sample_status(), &health)
+                .await
+                .unwrap();
+        });
+        assert!(log.lock().unwrap().is_empty(), "plain V2board must never receive /api/v2/server/report");
+    }
+
+    #[test]
+    fn unsupported_v2_endpoint_is_probed_once_then_skipped() {
+        let (port, log) = spawn_panel(404, r#"{"message":"not found"}"#);
+        let health = sync_health(0);
+        futures_lite_block_on(async {
+            let client = ApiClient::new_xboard(api_cfg(port, true));
+            // First failure is tolerated (older Xboard) and remembered.
+            client.report_node_status_with_sync(&sample_status(), &health).await.unwrap();
+            client.report_node_status_with_sync(&sample_status(), &health).await.unwrap();
+            client.report_node_status_with_sync(&sample_status(), &health).await.unwrap();
+        });
+        assert_eq!(log.lock().unwrap().len(), 1, "404 must disable the optional endpoint");
     }
 }

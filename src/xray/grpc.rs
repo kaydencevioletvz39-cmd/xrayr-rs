@@ -6,6 +6,7 @@
 use super::proto::*;
 use http::uri::PathAndQuery;
 use prost::Message;
+use std::fmt;
 use std::time::Duration;
 use tonic::client::Grpc;
 use tonic::codec::ProstCodec;
@@ -15,6 +16,74 @@ use tonic::{Request, Status};
 const PATH_ALTER_INBOUND: &str = "/xray.app.proxyman.command.HandlerService/AlterInbound";
 const PATH_GET_STATS: &str = "/xray.app.stats.command.StatsService/GetStats";
 const PATH_RESTART_LOGGER: &str = "/xray.app.log.command.LoggerService/RestartLogger";
+
+/// A failed `AlterInbound` call with the gRPC status preserved. The user-sync
+/// reconciler needs to distinguish "the kernel definitively rejected this
+/// operation" from "the RPC may have been applied but the reply was lost".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelOpError {
+    /// `None` when the local API channel was never ready.
+    pub code: Option<tonic::Code>,
+    pub message: String,
+    /// Transport-level failure: outcome of a mutating RPC is unknown.
+    pub transport: bool,
+}
+
+impl KernelOpError {
+    fn from_status(status: Status) -> Self {
+        let code = status.code();
+        let message = status.message().to_string();
+        let lower = message.to_ascii_lowercase();
+        // tonic surfaces some connection failures as `Unknown` with a
+        // transport message instead of `Unavailable`.
+        let looks_transport = lower.contains("transport error")
+            || lower.contains("h2 protocol error")
+            || lower.contains("error trying to connect")
+            || lower.contains("connection reset")
+            || lower.contains("connection refused")
+            || lower.contains("broken pipe")
+            || lower.contains("channel closed");
+        let transport = matches!(
+            code,
+            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+        ) || (matches!(code, tonic::Code::Unknown) && looks_transport);
+        Self {
+            code: Some(code),
+            message,
+            transport,
+        }
+    }
+
+    /// Stable, low-cardinality classification that is safe to expose in health
+    /// reports (no credentials or user identifiers).
+    pub fn kind(&self) -> &'static str {
+        if self.transport {
+            return "transport";
+        }
+        match self.code {
+            None => "transport",
+            Some(tonic::Code::NotFound) => "not_found",
+            Some(tonic::Code::AlreadyExists) => "already_exists",
+            Some(tonic::Code::InvalidArgument) => "invalid_argument",
+            Some(tonic::Code::Unimplemented) => "unimplemented",
+            Some(tonic::Code::PermissionDenied) => "permission_denied",
+            Some(tonic::Code::Unauthenticated) => "unauthenticated",
+            Some(tonic::Code::FailedPrecondition) => "failed_precondition",
+            Some(tonic::Code::ResourceExhausted) => "resource_exhausted",
+            Some(tonic::Code::OutOfRange) => "out_of_range",
+            Some(tonic::Code::Internal) => "internal",
+            Some(tonic::Code::Aborted) => "aborted",
+            _ => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for KernelOpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Keep the historical message shape used by `add_user`/`remove_user`.
+        write!(f, "{}", self.message)
+    }
+}
 
 #[derive(Clone)]
 pub struct XrayClient {
@@ -49,21 +118,26 @@ impl XrayClient {
         Ok(resp.into_inner())
     }
 
-    async fn alter_inbound(&self, tag: &str, operation: TypedMessage) -> Result<(), String> {
+    async fn alter_inbound_checked(
+        &self,
+        tag: &str,
+        operation: TypedMessage,
+    ) -> Result<(), KernelOpError> {
         let req = AlterInboundRequest {
             tag: tag.to_string(),
             operation: Some(operation),
         };
-        let _: AlterInboundResponse = self
-            .unary(PATH_ALTER_INBOUND, req)
-            .await
-            .map_err(|s| format!("AlterInbound({}) failed: {}", tag, s.message()))?;
+        let _: AlterInboundResponse = self.unary(PATH_ALTER_INBOUND, req).await.map_err(|s| {
+            let mut e = KernelOpError::from_status(s);
+            e.message = format!("AlterInbound({}) failed: {}", tag, e.message);
+            e
+        })?;
         Ok(())
     }
 
-    pub async fn add_user(&self, inbound_tag: &str, user: User) -> Result<(), String> {
+    pub async fn add_user_checked(&self, inbound_tag: &str, user: User) -> Result<(), KernelOpError> {
         let op = AddUserOperation { user: Some(user) };
-        self.alter_inbound(
+        self.alter_inbound_checked(
             inbound_tag,
             TypedMessage {
                 r#type: TYPE_ADD_USER.to_string(),
@@ -73,11 +147,15 @@ impl XrayClient {
         .await
     }
 
-    pub async fn remove_user(&self, inbound_tag: &str, email: &str) -> Result<(), String> {
+    pub async fn remove_user_checked(
+        &self,
+        inbound_tag: &str,
+        email: &str,
+    ) -> Result<(), KernelOpError> {
         let op = RemoveUserOperation {
             email: email.to_string(),
         };
-        self.alter_inbound(
+        self.alter_inbound_checked(
             inbound_tag,
             TypedMessage {
                 r#type: TYPE_REMOVE_USER.to_string(),
@@ -85,6 +163,14 @@ impl XrayClient {
             },
         )
         .await
+    }
+
+    pub async fn add_user(&self, inbound_tag: &str, user: User) -> Result<(), String> {
+        self.add_user_checked(inbound_tag, user).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn remove_user(&self, inbound_tag: &str, email: &str) -> Result<(), String> {
+        self.remove_user_checked(inbound_tag, email).await.map_err(|e| e.to_string())
     }
 
     /// Read (and optionally reset) a stats counter. Returns 0 when the counter does not exist yet.

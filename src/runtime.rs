@@ -81,7 +81,7 @@ impl App {
         let mut instance = XrayInstance::new(xray_bin.clone(), config_dir.clone(), api_port, access_log.clone())?;
 
         // Resolve certificates and build the initial config.
-        let specs = build_node_specs(&config, &controllers, &cert_manager).await?;
+        let specs = build_node_specs(&config, &controllers, &cert_manager, None).await?;
         let xray_config = build_config(&config, &specs, api_port, &access_log, kernel)?;
         instance.start(&xray_config).await?;
         tracing::info!("Data-plane kernel: {} ({})", kernel.name(), xray_bin.display());
@@ -118,17 +118,27 @@ impl App {
             tasks: Mutex::new(Vec::new()),
         });
 
-        // Register users, limiters and rules for every controller.
+        // Register users, limiters and rules for every controller. Only users
+        // the kernel actually confirmed are registered with the limiter;
+        // failures stay pending and are retried by the monitor loop.
         for ctrl in &app.controllers {
             let tag = ctrl.current_tag();
             let node = ctrl.node();
-            let users = ctrl.current_users();
-            if !app.kernel.bakes_users() {
+            if app.kernel.bakes_users() {
+                // Structural single-user configs bake the sole configured
+                // user into config.json; multi-user inbounds are handled by
+                // the kernel's own tables from the same baked list.
+                ctrl.seed_applied_from_baked();
+            } else {
                 match ctrl.add_all_users(&app.xray_client).await {
                     Ok(n) => tracing::info!("node {}: added {} users to inbound {}", ctrl.client_info.node_id, n, tag),
                     Err(e) => tracing::error!("node {}: add users failed: {}", ctrl.client_info.node_id, e),
                 }
+                if ctrl.has_pending_user_ops() {
+                    ctrl.write_health_file(&app.config_dir);
+                }
             }
+            let users = ctrl.current_users();
             if let Err(e) = app
                 .limiter
                 .add_inbound_limiter(&tag, node.speed_limit, &users, &ctrl.config.global_device_limit)
@@ -237,28 +247,34 @@ impl App {
         new_node: crate::api::NodeInfo,
         new_users: Vec<crate::api::UserInfo>,
     ) -> Result<(), String> {
-        let new_tag = node_tag(&new_node, &changed.config);
-        *changed.node_info.write().unwrap() = new_node;
-        *changed.tag.write().unwrap() = new_tag;
-        *changed.users.write().unwrap() = new_users;
-
-        let specs = build_node_specs(&self.config, &self.controllers, &self.cert_manager).await?;
+        // Stage the new node/tag/desired list for the changed controller. The
+        // live snapshot is only overwritten after the rebuilt config has been
+        // accepted by the kernel; a failure leaves the old snapshot intact.
+        let staged = changed.stage_node_reload(new_node, new_users);
+        let override_spec = Some((changed.clone(), staged.clone()));
+        let specs = build_node_specs(&self.config, &self.controllers, &self.cert_manager, override_spec.as_ref()).await?;
         let xray_config = build_config(&self.config, &specs, self.api_port, &self.access_log, self.kernel)?;
         {
             let mut guard = self.xray.lock().await;
             let instance = guard.as_mut().ok_or_else(|| "xray instance is not running".to_string())?;
             instance.start(&xray_config).await?;
         }
+        // Kernel accepted the config: commit the new snapshot.
+        let new_tag = changed.apply_staged_node(staged);
+        tracing::info!("node {}: committed new node snapshot, inbound tag {}", changed.client_info.node_id, new_tag);
+        let _ = node_tag;
         // Counters were reset by the restart; rebuild per-node state.
         for ctrl in &self.controllers {
             let tag = ctrl.current_tag();
             let node = ctrl.node();
-            let users = ctrl.current_users();
-            if !self.kernel.bakes_users() {
+            if self.kernel.bakes_users() {
+                ctrl.seed_applied_from_baked();
+            } else {
                 if let Err(e) = ctrl.add_all_users(&self.xray_client).await {
                     tracing::error!("node {}: add users after restart failed: {}", ctrl.client_info.node_id, e);
                 }
             }
+            let users = ctrl.current_users();
             if let Err(e) = self
                 .limiter
                 .add_inbound_limiter(&tag, node.speed_limit, &users, &ctrl.config.global_device_limit)
@@ -298,22 +314,30 @@ async fn build_node_specs(
     config: &PanelConfig,
     controllers: &[Arc<Controller>],
     cert_manager: &Arc<CertManager>,
+    staged_override: Option<&(Arc<Controller>, crate::service::controller::StagedNode)>,
 ) -> Result<Vec<NodeSpec>, String> {
     let mut specs = Vec::with_capacity(controllers.len());
     for ctrl in controllers {
-        let node = ctrl.node();
+        let staged = staged_override.filter(|(c, _)| Arc::ptr_eq(c, ctrl)).map(|(_, s)| s);
+        let node = staged.map(|s| s.new_node.clone()).unwrap_or_else(|| ctrl.node());
         let cert_files = if node_needs_cert(&ctrl.config, &node) {
             Some(cert_manager.ensure_cert(&ctrl.config.cert_config).await?)
         } else {
             None
         };
         specs.push(NodeSpec {
-            tag: ctrl.current_tag(),
+            tag: staged
+                .map(|s| node_tag(&s.new_node, &ctrl.config))
+                .unwrap_or_else(|| ctrl.current_tag()),
             node,
             panel_type: ctrl.panel_type.clone(),
             controller: ctrl.config.clone(),
             cert_files,
-            users: ctrl.current_users(),
+            // Config baking needs the DESIRED list; the next reconcile will
+            // AddUser anything the config does not already provide.
+            users: staged
+                .map(|s| s.new_users.clone())
+                .unwrap_or_else(|| ctrl.desired_users()),
         });
     }
     let _ = config;

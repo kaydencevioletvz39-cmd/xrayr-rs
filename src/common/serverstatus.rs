@@ -11,6 +11,12 @@ pub struct SystemInfo {
     pub mem: f64,
     pub disk: f64,
     pub uptime: u64,
+    pub mem_total: u64,
+    pub mem_used: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub disk_total: u64,
+    pub disk_used: u64,
 }
 
 /// Sample the current system status. Percentages are in the 0..=100 range.
@@ -24,6 +30,10 @@ pub fn get_system_info() -> SystemInfo {
     sys.refresh_memory();
 
     let cpu = sys.global_cpu_info().cpu_usage() as f64;
+    let mem_total = sys.total_memory();
+    let mem_used = sys.used_memory();
+    let swap_total = sys.total_swap();
+    let swap_used = sys.used_swap();
     let mem = if sys.total_memory() > 0 {
         sys.used_memory() as f64 * 100.0 / sys.total_memory() as f64
     } else {
@@ -48,6 +58,12 @@ pub fn get_system_info() -> SystemInfo {
         mem,
         disk,
         uptime: System::uptime(),
+        mem_total,
+        mem_used,
+        swap_total,
+        swap_used,
+        disk_total: total,
+        disk_used: total.saturating_sub(available),
     }
 }
 

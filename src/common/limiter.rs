@@ -323,6 +323,30 @@ impl Limiter {
         self.inbounds.write().unwrap().remove(tag);
     }
 
+    /// Drop bookkeeping for users the kernel confirmed are gone. Speed buckets
+    /// were keyed by bare email in `InboundInfo::evaluate_local`, so those are
+    /// removed by the tag's `{tag}|{email}|{uid}` key suffix as well.
+    pub fn remove_inbound_limiter_users(&self, tag: &str, removed: &[UserInfo]) {
+        let info = self.inbounds.read().unwrap().get(tag).cloned();
+        let Some(info) = info else { return };
+        let mut users = info.users.write().unwrap();
+        let mut buckets = info.buckets.lock().unwrap();
+        for u in removed {
+            let key = format!("{}|{}|{}", tag, u.email, u.uid);
+            users.remove(&key);
+            buckets.remove(&format!("{}|{}|{}", tag, u.email, u.uid));
+            buckets.remove(&u.email);
+        }
+    }
+
+    /// Uid and limits of a currently applied user, if tracked.
+    pub fn inbound_user_limit(&self, tag: &str, email: &str, uid: i64) -> Option<UserLimit> {
+        let info = self.inbounds.read().unwrap().get(tag).cloned()?;
+        let key = format!("{}|{}|{}", tag, email, uid);
+        let found = info.users.read().unwrap().get(&key).cloned();
+        found
+    }
+
     /// Record an accepted connection and evaluate device/speed limits.
     pub async fn on_access(&self, event: &AccessEvent) -> AccessDecision {
         let info = self.inbounds.read().unwrap().get(&event.inbound_tag).cloned();

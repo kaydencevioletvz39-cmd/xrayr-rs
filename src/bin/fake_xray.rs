@@ -9,6 +9,7 @@ use bytes::Bytes;
 use h2::server;
 use prost::Message;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -49,6 +50,24 @@ async fn main() {
 
     let uplink: i64 = std::env::var("FAKE_XRAY_UPLINK").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     let downlink: i64 = std::env::var("FAKE_XRAY_DOWNLINK").ok().and_then(|v| v.parse().ok()).unwrap_or(1400);
+    // Optional failure injection for the runtime user-sync test:
+    // reject the first N AddUser calls whose email contains
+    // FAKE_XRAY_FAIL_ADD_MATCH (and likewise RemoveUser with
+    // FAKE_XRAY_FAIL_REMOVE_MATCH / FAKE_XRAY_FAIL_REMOVES) with an explicit
+    // gRPC error. Later calls succeed, so the test can observe pending ->
+    // retry -> recovered without the panel changing its user list again.
+    let fail_add_match = std::env::var("FAKE_XRAY_FAIL_ADD_MATCH").unwrap_or_default();
+    let fail_remove_match = std::env::var("FAKE_XRAY_FAIL_REMOVE_MATCH").unwrap_or_default();
+    let fail_adds: usize = std::env::var("FAKE_XRAY_FAIL_ADDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let fail_removes: usize = std::env::var("FAKE_XRAY_FAIL_REMOVES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let add_failures_left = Arc::new(AtomicUsize::new(fail_adds));
+    let remove_failures_left = Arc::new(AtomicUsize::new(fail_removes));
     let email = format!("{}||1", tag);
     let counters: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
     {
@@ -91,10 +110,18 @@ async fn main() {
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };
         let counters = counters.clone();
+        let add_failures_left = add_failures_left.clone();
+        let remove_failures_left = remove_failures_left.clone();
+        let fail_add_match = fail_add_match.clone();
+        let fail_remove_match = fail_remove_match.clone();
         tokio::spawn(async move {
             let Ok(mut conn) = server::handshake(stream).await else { return };
             while let Some(Ok((req, mut respond))) = conn.accept().await {
                 let counters = counters.clone();
+                let fail_add_match = fail_add_match.clone();
+                let fail_remove_match = fail_remove_match.clone();
+                let add_failures_left = add_failures_left.clone();
+                let remove_failures_left = remove_failures_left.clone();
                 tokio::spawn(async move {
                     let path = req.uri().path().to_string();
                     let mut body = req.into_body();
@@ -104,6 +131,8 @@ async fn main() {
                         let _ = body.flow_control().release_capacity(chunk.len());
                     }
                     let payload: &[u8] = if buf.len() >= 5 { &buf[5..] } else { &[] };
+                    let mut grpc_status: u32 = 0;
+                    let mut grpc_message = String::new();
                     let response_bytes: Vec<u8> = match path.as_str() {
                         "/xray.app.proxyman.command.HandlerService/AlterInbound" => {
                             if let Ok(req) = AlterInboundRequest::decode(payload) {
@@ -111,17 +140,49 @@ async fn main() {
                                     if op.r#type == TYPE_ADD_USER {
                                         if let Ok(add) = AddUserOperation::decode(op.value.as_slice()) {
                                             if let Some(u) = add.user {
-                                                println!("fake-xray: AddUser {} -> {}", u.email, req.tag);
+                                                if !fail_add_match.is_empty()
+                                                    && u.email.contains(&fail_add_match)
+                                                    && add_failures_left.load(Ordering::SeqCst) > 0
+                                                {
+                                                    add_failures_left.fetch_sub(1, Ordering::SeqCst);
+                                                    println!("fake-xray: REJECT AddUser {} -> {}", u.email, req.tag);
+                                                    grpc_status = 13; // INTERNAL
+                                                    grpc_message = format!("injected AddUser failure for {}", u.email);
+                                                } else {
+                                                    println!("fake-xray: AddUser {} -> {}", u.email, req.tag);
+                                                    // Synthetic per-user counters for confirmed users.
+                                                    let mut c = counters.lock().unwrap();
+                                                    c.entry(format!("user>>>{}>>>traffic>>>uplink", u.email)).or_insert(uplink);
+                                                    c.entry(format!("user>>>{}>>>traffic>>>downlink", u.email)).or_insert(downlink);
+                                                    drop(c);
+                                                }
                                             }
                                         }
                                     } else if op.r#type == TYPE_REMOVE_USER {
                                         if let Ok(rm) = RemoveUserOperation::decode(op.value.as_slice()) {
-                                            println!("fake-xray: RemoveUser {} <- {}", rm.email, req.tag);
+                                            if !fail_remove_match.is_empty()
+                                                && rm.email.contains(&fail_remove_match)
+                                                && remove_failures_left.load(Ordering::SeqCst) > 0
+                                            {
+                                                remove_failures_left.fetch_sub(1, Ordering::SeqCst);
+                                                println!("fake-xray: REJECT RemoveUser {} <- {}", rm.email, req.tag);
+                                                grpc_status = 13; // INTERNAL
+                                                grpc_message = format!("injected RemoveUser failure for {}", rm.email);
+                                            } else {
+                                                println!("fake-xray: RemoveUser {} <- {}", rm.email, req.tag);
+                                                let mut c = counters.lock().unwrap();
+                                                c.remove(&format!("user>>>{}>>>traffic>>>uplink", rm.email));
+                                                c.remove(&format!("user>>>{}>>>traffic>>>downlink", rm.email));
+                                            }
                                         }
                                     }
                                 }
                             }
-                            grpc_frame(&AlterInboundResponse {})
+                            if grpc_status == 0 {
+                                grpc_frame(&AlterInboundResponse {})
+                            } else {
+                                Vec::new()
+                            }
                         }
                         "/xray.app.stats.command.StatsService/GetStats" => {
                             let req = GetStatsRequest::decode(payload).unwrap_or(GetStatsRequest {
@@ -155,6 +216,26 @@ async fn main() {
                     let _ = send.send_data(Bytes::from(response_bytes), false);
                     let mut trailers = http::HeaderMap::new();
                     trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    if grpc_status != 0 {
+                        if let Ok(v) = http::HeaderValue::from_str(&grpc_status.to_string()) {
+                            trailers.insert("grpc-status", v);
+                        }
+                        // gRPC percent-encodes the status message; the test
+                        // messages are plain ASCII words and spaces.
+                        let encoded: String = grpc_message
+                            .bytes()
+                            .map(|b| {
+                                if b.is_ascii_alphanumeric() {
+                                    (b as char).to_string()
+                                } else {
+                                    format!("%{:02X}", b)
+                                }
+                            })
+                            .collect();
+                        if let Ok(v) = http::HeaderValue::from_str(&encoded) {
+                            trailers.insert("grpc-message", v);
+                        }
+                    }
                     let _ = send.send_trailers(trailers);
                 });
             }

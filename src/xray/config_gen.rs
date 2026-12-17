@@ -279,6 +279,18 @@ fn validate_xrust_node(spec: &NodeSpec) -> Result<(), String> {
         if method.is_empty() {
             return Err(format!("X-Rust: Shadowsocks node {} has no cipher", id));
         }
+        // X-Rust, like Xray-core, only implements SS2022 multi-user for the
+        // AES BLAKE3 methods. XrayR-rs always bakes the panel users into
+        // `clients` for X-Rust, so a ChaCha20 SS2022 node would fail
+        // `x-rust check` at startup with an opaque kernel error. Reject it
+        // here with an actionable message instead of writing an invalid
+        // config that can never start.
+        if method == "2022-blake3-chacha20-poly1305" {
+            return Err(format!(
+                "X-Rust does not support Shadowsocks 2022 multi-user with cipher {} ({}): use 2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm or the Xray-core kernel",
+                method, id
+            ));
+        }
         if !is_ss2022(&method) && !xrust_ss_multi_supported(&method) && spec.users.len() > 1 {
             return Err(format!(
                 "X-Rust supports only one user with Shadowsocks cipher {} ({}): use AEAD-2017 / SS2022 or the Xray-core kernel",
@@ -365,6 +377,10 @@ fn apply_xrust_users(spec: &NodeSpec, inbound: &mut Value) -> Result<(), String>
                     .first()
                     .ok_or_else(|| format!("X-Rust needs at least one user for node {}", tag))?;
                 settings.insert("password".into(), json!(user.passwd));
+                // X-Rust exposes the single-user password as a user-table entry
+                // when `email` is present, so XrayR-rs can remove/update it live
+                // through `RemoveUser`/`AddUser`.
+                settings.insert("email".into(), json!(build_user_tag(tag, user)));
                 settings.remove("clients");
             }
         }
@@ -684,5 +700,60 @@ Nodes:
         let cfg_xray = build_config(&p, &specs, 10085, "a.log", KernelKind::Xray).unwrap();
         assert_eq!(cfg_xray["routing"]["rules"].as_array().unwrap().len(), 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xrust_rejects_ss2022_chacha_multiuser_but_keeps_xray_core() {
+        let p = panel();
+        let node = NodeInfo {
+            node_type: "Shadowsocks".into(),
+            node_id: 12,
+            port: 8388,
+            cypher_method: "2022-blake3-chacha20-poly1305".into(),
+            server_key: "MASTER".into(),
+            transport_protocol: "tcp".into(),
+            ..Default::default()
+        };
+        let spec = NodeSpec {
+            tag: "Shadowsocks_0.0.0.0_8388".into(),
+            node,
+            panel_type: "V2board".into(),
+            controller: ControllerConfig::default(),
+            cert_files: None,
+            users: vec![user(1, "0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef")],
+        };
+        // X-Rust only supports AES BLAKE3 methods for SS2022 multi-user.
+        let err = build_config(&p, &[spec.clone()], 10085, "a.log", KernelKind::Xrust).unwrap_err();
+        assert!(err.contains("2022-blake3-chacha20-poly1305"), "{}", err);
+        assert!(err.contains("aes-128-gcm"), "{}", err);
+        // Xray-core still accepts the same node unchanged.
+        assert!(build_config(&p, &[spec], 10085, "a.log", KernelKind::Xray).is_ok());
+    }
+
+    #[test]
+    fn xrust_single_user_classic_shadowsocks_keeps_email_for_remove_user() {
+        let p = panel();
+        let node = NodeInfo {
+            node_type: "Shadowsocks".into(),
+            node_id: 13,
+            port: 8388,
+            cypher_method: "aes-256-cfb".into(),
+            transport_protocol: "tcp".into(),
+            ..Default::default()
+        };
+        let spec = NodeSpec {
+            tag: "Shadowsocks_0.0.0.0_8388".into(),
+            node,
+            panel_type: "V2board".into(),
+            controller: ControllerConfig::default(),
+            cert_files: None,
+            users: vec![user(1, "u1", "single-password")],
+        };
+        let cfg = build_config(&p, &[spec], 10085, "a.log", KernelKind::Xrust).unwrap();
+        let s = &cfg["inbounds"][1]["settings"];
+        assert_eq!(s["method"], "aes-256-cfb");
+        assert_eq!(s["password"], "single-password");
+        assert!(s.get("clients").is_none());
+        assert_eq!(s["email"], "Shadowsocks_0.0.0.0_8388|u@example.com|1");
     }
 }

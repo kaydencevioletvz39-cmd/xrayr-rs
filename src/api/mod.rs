@@ -51,6 +51,60 @@ pub struct NodeStatus {
     pub disk: f64,
     #[serde(rename = "Uptime")]
     pub uptime: u64,
+    /// Absolute memory figures (bytes) for panels that report totals/used.
+    #[serde(default)]
+    pub mem_total: u64,
+    #[serde(default)]
+    pub mem_used: u64,
+    #[serde(default)]
+    pub swap_total: u64,
+    #[serde(default)]
+    pub swap_used: u64,
+    #[serde(default)]
+    pub disk_total: u64,
+    #[serde(default)]
+    pub disk_used: u64,
+    /// Health of the live user table. `None` only for callers that do not
+    /// track user sync (tests constructing a bare NodeStatus).
+    #[serde(default)]
+    pub user_sync: Option<UserSyncHealth>,
+}
+
+/// One kernel user operation that has not converged yet. It deliberately
+/// carries only the panel uid and error classification: never an email,
+/// UUID, password/PSK or raw kernel error text.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingUserHealth {
+    pub uid: i64,
+    /// `add`, `update` or `remove`.
+    pub action: String,
+    pub attempts: u32,
+    /// The kernel explicitly rejected the operation (as opposed to a
+    /// transport failure whose outcome is unknown). Still retried.
+    pub permanent: bool,
+    /// Low-cardinality classification such as `unavailable`, `internal`,
+    /// `invalid_argument`, `already_exists`, `invalid_user`.
+    pub error_kind: String,
+    pub since: i64,
+    pub next_retry_at: i64,
+}
+
+/// Snapshot of the desired/applied/pending user-sync state, suitable both for
+/// local status output and for pushing to a panel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSyncHealth {
+    pub ok: bool,
+    pub desired: usize,
+    pub applied: usize,
+    pub pending: usize,
+    pub pending_adds: usize,
+    pub pending_updates: usize,
+    pub pending_removes: usize,
+    pub permanent_failures: usize,
+    pub retrying: usize,
+    pub oldest_failure_at: i64,
+    pub updated_at: i64,
+    pub pending_users: Vec<PendingUserHealth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -191,6 +245,19 @@ pub trait Api: Send + Sync {
     async fn get_node_info(&self) -> ApiResult<NodeInfo>;
     async fn get_user_list(&self) -> ApiResult<Vec<UserInfo>>;
     async fn report_node_status(&self, status: &NodeStatus) -> ApiResult<()>;
+    /// Report the result of a user-sync pass together with the node status.
+    /// Most panel protocols have no sync/error field: their default
+    /// implementation behaves exactly like `report_node_status`, so the
+    /// baseline is unchanged and only the local state file / logs carry it.
+    /// Panels with a typed channel (Xboard v2 `report.metrics.node_sync`)
+    /// override this to make it visible.
+    async fn report_node_status_with_sync(
+        &self,
+        status: &NodeStatus,
+        _sync: &UserSyncHealth,
+    ) -> ApiResult<()> {
+        self.report_node_status(status).await
+    }
     async fn report_node_online_users(&self, online: &[OnlineUser]) -> ApiResult<()>;
     async fn report_user_traffic(&self, traffic: &[UserTraffic]) -> ApiResult<()>;
     fn describe(&self) -> ClientInfo;
@@ -391,7 +458,8 @@ where
 pub fn build_api(panel_type: &str, cfg: crate::config::ApiConfig) -> Result<std::sync::Arc<dyn Api>, String> {
     let api: std::sync::Arc<dyn Api> = match panel_type {
         "SSpanel" => std::sync::Arc::new(sspanel::ApiClient::new(cfg)),
-        "NewV2board" | "V2board" | "Xboard" => std::sync::Arc::new(v2board::ApiClient::new(cfg)),
+        "NewV2board" | "V2board" => std::sync::Arc::new(v2board::ApiClient::new(cfg)),
+        "Xboard" => std::sync::Arc::new(v2board::ApiClient::new_xboard(cfg)),
         "PMpanel" => std::sync::Arc::new(pmpanel::ApiClient::new(cfg)),
         "Proxypanel" => std::sync::Arc::new(proxypanel::ApiClient::new(cfg)),
         "V2RaySocks" => std::sync::Arc::new(v2raysocks::ApiClient::new(cfg)),

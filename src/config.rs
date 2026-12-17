@@ -267,6 +267,8 @@ pub struct RawApiConfig {
     pub rulelistpath: Option<String>,
     #[serde(default, deserialize_with = "de_opt_bool")]
     pub disablecustomconfig: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub reportsynchealth: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -414,6 +416,9 @@ pub struct ApiConfig {
     pub device_limit: i64,
     pub rule_list_path: String,
     pub disable_custom_config: bool,
+    /// Xboard only: push user-sync health via `POST /api/v2/server/report`.
+    /// Off by default so no new HTTP traffic is generated unless enabled.
+    pub report_sync_health: bool,
 }
 
 impl ApiConfig {
@@ -430,6 +435,7 @@ impl ApiConfig {
             device_limit: raw.devicelimit.unwrap_or(0),
             rule_list_path: raw.rulelistpath.clone().unwrap_or_default(),
             disable_custom_config: raw.disablecustomconfig.unwrap_or(false),
+            report_sync_health: raw.reportsynchealth.unwrap_or(false),
         }
     }
 }
@@ -979,4 +985,24 @@ nodes:
         assert!(n.controller_config.global_device_limit.enable);
         assert_eq!(n.controller_config.global_device_limit.redis_addr, "127.0.0.1:6379");
     }
-}
+
+    #[test]
+    fn report_sync_health_is_opt_in_and_case_insensitive() {
+        let base = r#"
+Nodes:
+  - PanelType: "Xboard"
+    ApiConfig:
+      ApiHost: "http://127.0.0.1:667"
+      ApiKey: "k"
+      NodeID: 7
+      NodeType: V2ray
+"#;
+        let off = PanelConfig::from_yaml_str(base, Path::new("config/config.yml")).unwrap();
+        assert!(!off.nodes[0].api_config.report_sync_health, "must default to off");
+        let on_yaml = format!("{}      ReportSyncHealth: true\n", base);
+        let on = PanelConfig::from_yaml_str(&on_yaml, Path::new("config/config.yml")).unwrap();
+        assert!(on.nodes[0].api_config.report_sync_health);
+        let off_yaml = format!("{}      ReportSyncHealth: false\n", base);
+        let off2 = PanelConfig::from_yaml_str(&off_yaml, Path::new("config/config.yml")).unwrap();
+        assert!(!off2.nodes[0].api_config.report_sync_health);
+    }}
