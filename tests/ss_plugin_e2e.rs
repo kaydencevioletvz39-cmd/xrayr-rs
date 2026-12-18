@@ -1,3 +1,4 @@
+#![cfg(feature = "test-utils")]
 //! Real end-to-end coverage for Shadowsocks-Plugin forwarding through official Xray-core.
 //!
 //! These tests launch the generated `config.json` with a real official Xray-core binary, add a
@@ -9,7 +10,7 @@
 //! `XRAY_TEST_BIN` at the official v1.8.20 asset (`Xray-windows-64.zip` on Windows):
 //!
 //! ```text
-//! XRAY_TEST_BIN=<tmp>\v1.8.20\extracted\xray.exe cargo test --test ss_plugin_e2e -- --ignored --nocapture --test-threads=1
+//! XRAY_TEST_BIN=<tmp>\v1.8.20\extracted\xray.exe cargo test --features test-utils --test ss_plugin_e2e -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! These tests are ignored in ordinary runs because they need an external binary. When explicitly

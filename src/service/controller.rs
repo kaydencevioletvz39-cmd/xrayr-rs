@@ -107,6 +107,8 @@ pub struct Controller {
     pub started_at: Instant,
     pub auto_limit: Mutex<AutoLimitState>,
     pub last_cert_check: Mutex<Instant>,
+    /// Reporting-only memo for S1 Deferred node intent. It is never read as effective node state.
+    deferred_node: Mutex<Option<NodeInfo>>,
 }
 
 pub fn node_tag(node: &NodeInfo, config: &ControllerConfig) -> String {
@@ -430,6 +432,7 @@ impl Controller {
             started_at: Instant::now(),
             auto_limit: Mutex::new(AutoLimitState::default()),
             last_cert_check: Mutex::new(Instant::now()),
+            deferred_node: Mutex::new(None),
         })
     }
 
@@ -794,26 +797,40 @@ impl Controller {
                 (self.current_users(), false)
             }
         };
-        // Only a fully validated Ok list (the API layer rejects bad envelopes/items) may replace the
-        // authoritative panel-desired set. 304 and errors keep the previous desired/applied/pending state.
-        if users_changed {
-            *self.users.write().unwrap() = new_users.clone();
+        // 3. S1: a changed node desire is report-only. It must not overwrite effective node/tag/users
+        // or the panel-desired user set, directly restart xray, or be silently lost. Report once per
+        // distinct deferred desire; normal P0-1/P0-2 work continues only when the node is unchanged.
+        if node_changed && old_node != new_node {
+            let newly_reported = {
+                let mut memo = self.deferred_node.lock().unwrap();
+                if memo.as_ref() == Some(&new_node) {
+                    false
+                } else {
+                    *memo = Some(new_node.clone());
+                    true
+                }
+            };
+            if newly_reported {
+                let _report = app.reload.defer_node_change(
+                    self.client_info.node_id,
+                    old_node.port,
+                    new_node.port,
+                    &new_node.node_type,
+                );
+            }
+            return;
+        }
+        if node_changed {
+            // Panel again reports the already-effective node: clear the reporting memo so a later
+            // distinct desire is observable again. No effective state was changed while deferred.
+            *self.deferred_node.lock().unwrap() = None;
         }
 
-        // 3. Node changed -> rebuild whole xray config & restart (also re-adds all users).
-        if node_changed && old_node != new_node {
-            tracing::info!(
-                "node {} info changed (port {} -> {}), reloading xray config",
-                self.client_info.node_id,
-                old_node.port,
-                new_node.port
-            );
-            if let Err(e) = app.reload_with_node_change(self, new_node.clone(), self.current_users()).await {
-                tracing::error!("reload xray with changed node failed: {}", e);
-                return;
-            }
-            self.sync_rules(app).await;
-            return;
+        // Only a fully validated Ok list (the API layer rejects bad envelopes/items) may replace the
+        // authoritative panel-desired set. 304 and errors keep the previous desired/applied/pending state.
+        // A deferred node-change cycle returned above, so its users are not written either.
+        if users_changed {
+            *self.users.write().unwrap() = new_users.clone();
         }
 
         // 4. Rules (every cycle)

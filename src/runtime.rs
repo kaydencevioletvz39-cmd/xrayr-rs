@@ -8,10 +8,11 @@ use crate::common::accesslog::{run_tailer, AccessEvent};
 use crate::common::limiter::Limiter;
 use crate::common::rule::RuleManager;
 use crate::config::PanelConfig;
-use crate::service::controller::{node_needs_cert, node_tag, Controller};
+use crate::reload::{ReloadExecutor, ShutdownReport};
+use crate::service::controller::{node_needs_cert, Controller};
 use crate::service::traffic::TrafficManager;
 use crate::xray::config_gen::{build_config, NodeSpec};
-use crate::xray::{XrayClient, XrayInstance};
+use crate::xray::XrayClient;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,7 +34,9 @@ pub struct App {
     pub xray_bin: PathBuf,
     pub cert_manager: Arc<CertManager>,
     pub controllers: Vec<Arc<Controller>>,
-    pub xray: tokio::sync::Mutex<Option<XrayInstance>>,
+    /// S1 sole owner/executor of the managed xray lifecycle. It exposes intent/report/status
+    /// methods only; callers cannot obtain or directly stop/restart the owned process.
+    pub reload: Arc<ReloadExecutor>,
     pub xray_client: XrayClient,
     pub api_port: u16,
     pub access_log: String,
@@ -81,12 +84,12 @@ impl App {
 
         let cert_manager = Arc::new(CertManager::new(&config_dir));
         let xray_client = XrayClient::new(api_port, Duration::from_secs(10))?;
-        let mut instance = XrayInstance::new(xray_bin.clone(), config_dir.clone(), api_port, access_log.clone())?;
 
         // Resolve certificates and build the initial config.
         let specs = build_node_specs(&config, &controllers, &cert_manager).await?;
         let xray_config = build_config(&config, &specs, api_port, &access_log)?;
-        instance.start(&xray_config).await?;
+        // The only initial launch; on success ownership is already inside the reload executor.
+        let reload = ReloadExecutor::initial_start(xray_bin.clone(), config_dir.clone(), api_port, access_log.clone(), &xray_config).await?;
 
         let limiter = Arc::new(Limiter::new(Duration::from_secs(
             config.nodes.iter().map(|n| n.controller_config.update_periodic).max().unwrap_or(60).max(30) * 2,
@@ -102,7 +105,7 @@ impl App {
             xray_bin,
             cert_manager,
             controllers,
-            xray: tokio::sync::Mutex::new(Some(instance)),
+            reload,
             xray_client,
             api_port,
             access_log,
@@ -235,69 +238,15 @@ impl App {
         }
     }
 
-    /// Rebuild the xray config after a node changed, restart xray, re-register all users, limiters
-    /// and rules. The caller must hold `op_lock`.
-    pub async fn reload_with_node_change(
-        &self,
-        changed: &Arc<Controller>,
-        new_node: crate::api::NodeInfo,
-        new_users: Vec<crate::api::UserInfo>,
-    ) -> Result<(), String> {
-        let new_tag = node_tag(&new_node, &changed.config);
-        *changed.node_info.write().unwrap() = new_node;
-        *changed.tag.write().unwrap() = new_tag;
-        *changed.users.write().unwrap() = new_users;
-
-        let specs = build_node_specs(&self.config, &self.controllers, &self.cert_manager).await?;
-        let xray_config = build_config(&self.config, &specs, self.api_port, &self.access_log)?;
-        {
-            let mut guard = self.xray.lock().await;
-            let instance = guard.as_mut().ok_or_else(|| "xray instance is not running".to_string())?;
-            instance.start(&xray_config).await?;
-        }
-        // The new kernel process has no users. Clear confirmed state for every controller before re-adding, so a
-        // failed or ambiguous registration after this point stays pending instead of inheriting stale applied state.
-        for ctrl in &self.controllers {
-            ctrl.mark_kernel_reset();
-        }
-        // Counters were reset by the restart; rebuild per-node state.
-        for ctrl in &self.controllers {
-            let tag = ctrl.current_tag();
-            let node = ctrl.node();
-            let users = ctrl.current_users();
-            let report = ctrl.reconcile_users(&self.xray_client).await;
-            if report.converged {
-                tracing::info!(node_id = ctrl.client_info.node_id, "user sync after restart: {}", report.summary());
-            } else {
-                tracing::warn!(
-                    node_id = ctrl.client_info.node_id,
-                    desired = report.desired,
-                    applied = report.applied,
-                    pending = report.pending,
-                    "user sync NOT converged after restart; pending operations will be retried: {}",
-                    report.summary()
-                );
-            }
-            if let Err(e) = self
-                .limiter
-                .add_inbound_limiter(&tag, node.speed_limit, &users, &ctrl.config.global_device_limit)
-            {
-                tracing::error!("add inbound limiter after restart failed: {}", e);
-            }
-            if !ctrl.config.disable_get_rule {
-                match ctrl.api.get_node_rule().await {
-                    Ok(list) if !list.is_empty() => self.rules.update_rule(&tag, list),
-                    Ok(_) => {}
-                    Err(e) if e.is_not_modified() => {}
-                    Err(e) => tracing::warn!("Get rule list failed: {}", e),
-                }
-            }
-        }
-        Ok(())
+    /// Compatibility intent adapter for callers/tests. It does not own or directly stop xray:
+    /// after stopping background work it submits the sole shutdown intent to `self.reload`.
+    pub async fn shutdown(&self) -> ShutdownReport {
+        self.request_shutdown().await
     }
 
-    /// Stop background tasks and the xray process.
-    pub async fn shutdown(&self) {
+    /// Normal shutdown intent: stop background tasks, then ask the sole lifecycle executor to make
+    /// its one stop attempt and report the real exit confirmation (or lack of it).
+    pub async fn request_shutdown(&self) -> ShutdownReport {
         let _ = self.shutdown_tx.send(true);
         // Give tasks a moment to observe the shutdown signal, then abort the rest.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -305,10 +254,24 @@ impl App {
         for h in handles {
             h.abort();
         }
-        if let Some(mut instance) = self.xray.lock().await.take() {
-            instance.stop().await;
+        let report = self.reload.request_shutdown().await;
+        if report.confirmed_exit {
+            tracing::info!(
+                event = "xrayr_stopped",
+                pid = ?report.pid,
+                confirmed_exit = true,
+                "XrayR stopped after confirmed managed xray exit"
+            );
+        } else {
+            tracing::warn!(
+                event = "xrayr_stop_unconfirmed",
+                pid = ?report.pid,
+                confirmed_exit = false,
+                detail = %report.detail,
+                "XrayR shutdown finished without confirmed managed xray exit"
+            );
         }
-        tracing::info!("XrayR stopped");
+        report
     }
 }
 

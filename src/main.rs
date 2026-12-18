@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
@@ -153,6 +153,25 @@ fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// Normal console shutdown signal. On Windows, Ctrl-Break is also a scriptable normal shutdown
+/// (for example from a service wrapper / process-group probe); both paths return to the same sole
+/// executor intent below. This is not a daemon or a second shutdown path.
+async fn wait_for_shutdown_signal() -> &'static str {
+    #[cfg(windows)]
+    {
+        let mut ctrl_break = tokio::signal::windows::ctrl_break().expect("register Ctrl-Break handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "ctrl_c",
+            _ = ctrl_break.recv() => "ctrl_break",
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "ctrl_c"
+    }
+}
+
 async fn run_app(cli_config: Option<String>, xray_opt: Option<String>, log_handle: &LogHandle) -> Result<(), String> {
     let config_path = PathBuf::from(cli_config.unwrap_or_else(|| "config.yml".into()));
     let config_dir = config_path
@@ -169,38 +188,44 @@ async fn run_app(cli_config: Option<String>, xray_opt: Option<String>, log_handl
 
     let config = PanelConfig::load(&config_path).map_err(|e| e.to_string())?;
     apply_log_level(log_handle, &config);
-    let mut app = App::start(config, xray_bin.clone()).await?;
+    let app = App::start(config, xray_bin.clone()).await?;
+    tracing::warn!(
+        event = "automatic_reload_unavailable",
+        stage = "S1_ownership_freeze",
+        "S1 safety state: automatic file/node reload is unavailable; observed changes are reported as Deferred and the effective config, users and running xray stay unchanged. Restart xrayr to apply edits."
+    );
 
     let mut last_mtime = file_mtime(&config_path);
-    let mut last_reload = Instant::now() - Duration::from_secs(10);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let shutdown_signal = wait_for_shutdown_signal();
+    tokio::pin!(shutdown_signal);
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("Received interrupt signal, shutting down");
-                break;
+            source = &mut shutdown_signal => {
+                tracing::info!(event = "shutdown_intent", source = source, "normal shutdown intent submitted to the sole reload executor");
+                let report = app.request_shutdown().await;
+                if !report.confirmed_exit {
+                    return Err(format!(
+                        "managed xray exit was not confirmed during shutdown: {:?}",
+                        report.pid
+                    ));
+                }
+                return Ok(());
             }
             _ = ticker.tick() => {
                 let mtime = file_mtime(&config_path);
                 if mtime != last_mtime {
                     last_mtime = mtime;
-                    // Discard changes that arrive within 3 seconds of the previous reload.
-                    if last_reload.elapsed() >= Duration::from_secs(3) {
-                        last_reload = Instant::now();
-                        tracing::info!("Config file changed: {}, reloading", config_path.display());
-                        app.shutdown().await;
-                        let new_config = PanelConfig::load(&config_path).map_err(|e| e.to_string())?;
-                        apply_log_level(log_handle, &new_config);
-                        app = App::start(new_config, xray_bin.clone()).await?;
-                    }
+                    // S1 intentionally keeps only mtime as a report trigger. Do not read/parse the
+                    // new file (valid or invalid YAML alike), do not stop/start xray, and do not
+                    // rebuild App. S2 content identity/debounce/cooldown are not implemented here.
+                    let _report = app.reload.defer_file_change(&config_path, mtime);
                 }
             }
         }
     }
-    app.shutdown().await;
-    Ok(())
 }
 
 #[tokio::main]

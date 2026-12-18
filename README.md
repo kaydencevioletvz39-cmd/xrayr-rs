@@ -47,7 +47,7 @@ xray-core 改为**外置 `xray` 进程 + 本地 gRPC 控制**的架构：Rust �
 | 在线设备 | 访问日志驱动的滑动窗口统计 + 本地 / 全局（Redis）设备数限制 |
 | 限速 | 节点 / 用户速率取小；令牌桶；自动限速状态机（WarnTimes / LimitSpeed / LimitDuration） |
 | 审计规则 | 面板规则 + 本地 `rulelist`；访问日志目标匹配；`ReportIllegal` 上报 |
-| 配置热重载 | 1 秒 mtime 轮询 + 3 秒去抖，关闭旧实例并重启 |
+| 配置热重载 | **安全中间态 S1：自动重载暂不可用**。文件/节点变化仅记为 `Deferred` 并告警，不解析、不重启，旧 xray/生效配置/TrafficManager generation 不变；修改后请重启进程。见 §8 |
 | 命令行 | `xrayr [-c config] [--xray bin]`、`xrayr version`、`xrayr x25519 [-i key]`、`xrayr traffic-status -c config.yml [--offline]`（只读状态导出）、`xrayr traffic-disposition -c config.yml ...`（离线单批人工处置） |
 | 运维脚本 | Linux 一键安装 / 更新 / 卸载 / 启停 / 状态 / 日志 / 开机自启 / 版本 / 脚本自升级（systemd，回退 SysV init） |
 
@@ -138,7 +138,8 @@ XrayR状态: 已运行
 | 命令入口 | `/usr/local/bin/xrayr`（输入 `xrayr` 打开管理菜单） |
 
 安装完成后请编辑 `/etc/XrayR/config.yml`，至少填写 `Nodes[].ApiConfig` 的 `ApiHost` / `ApiKey` /
-`NodeID` / `NodeType`。保存后 XrayR 会自动热重载（约 3 秒），也可执行重启。
+`NodeID` / `NodeType`。**当前仅批准并实现 S1 安全中间态，自动热重载暂不可用**：保存后不会重建或重启
+xray，请在确认配置修改完成后手动重启服务/进程使其生效。后续切片尚未批准，不应把本版本当作 P0-3/P0-4 已完成。
 
 安装完成后，直接在终端输入 `xrayr` 回车即可打开管理菜单（安装脚本会在 `/usr/local/bin/xrayr` 写入命令入口）：
 
@@ -360,7 +361,8 @@ Nodes:
                     │ service/controller  每节点周期任务：                                  │
                     │   node_monitor（节点/用户同步）  user_monitor（状态/流量/在线/非法）     │
                     │   cert_monitor（ACME 续期）                                         │
-                    │ runtime/App  编排、配置生成、热重载、重启 xray                           │
+                    │ runtime/App  编排、配置生成、初始启动；reload 唯一持有 xray 生命周期      │
+                    │              S1：自动文件/节点重载暂关，仅报告 Deferred                 │
                     │ cert/  ACME(HTTP-01/DNS-01) + DER/CSR                                │
                     └───────┬───────────────────────────────▲────────────────────────────┘
                             │ 写 config.json，spawn          │ gRPC 127.0.0.1:<api_port>
@@ -384,6 +386,14 @@ Nodes:
 - **配置生成**：启动时把 `Log`、`api`（`HandlerService`/`StatsService`/`LoggerService`）、`stats`、`policy`、
   `dns`、`inbounds`、`outbounds`、`routing` 合并生成 `config.json`，再 `xray run -c config.json` 启动。
   入站 tag 与 Go 版 `buildNodeTag()` 一致：`{NodeType}_{ListenIP}_{Port}`。
+- **S1 重载安全中间态（仅此片已批准）**：初次 `App::start` 只启动一次 xray，随后唯一的所有权/关停执行者
+  `src/reload.rs` 持有真实进程句柄；其他模块只能提交意图。配置文件 mtime 变化（合法或非法 YAML、仅 touch 均同）
+  以及面板节点期望变化只产生结构化 `reload_deferred` 告警（原因 `automatic_reload_unavailable_in_S1`，重复的
+  同一节点期望去重），不读取/解析新 YAML、不重建 App、不停止/启动/回退 xray，不覆盖生效 node/tag/users/desired，
+  也不轮换 TrafficManager generation 或重置账本；旧 PID、监听、真实转发、计量/上报继续。初始启动失败仍使启动
+  返回错误；Ctrl-C/正常关停也只向同一执行者提交意图，仅对当前实际存活实例尝试停止一次并等待真实退出结果，
+  重复关停不会二次发信号；未确认时明确报告 `StopUnconfirmed`，不声称已退出。S2 内容摘要/防抖/冷却、候选就绪、
+  P0-2 停旧前封存闸门、回退、自动应用新配置**均未实现/未启用**，不是零停机热重载。
 - **动态用户管理**：通过 `AlterInbound` + `AddUserOperation` / `RemoveUserOperation` 完成增删用户；用户 email
   统一为 `{inboundTag}|{email}|{uid}`，流量计数器名为 `user>>>{email}>>>traffic>>>uplink|downlink`。
 - **访问日志**：强制生成访问日志，`common/accesslog.rs` 从文件末尾开始 tail（200ms 轮询，处理截断/轮转），
@@ -399,7 +409,7 @@ Nodes:
 | 项 | Go 版 | Rust 版 |
 | --- | --- | --- |
 | xray-core | 内嵌（含定制 mydispatcher） | 外置 `xray` 进程 + 本地 gRPC |
-| 节点配置变更 | 进程内热增删入站 | 重建 `config.json` 并重启 xray，重注册所有用户（该次重启会断开现有连接一次） |
+| 节点配置变更 | 进程内热增删入站 | S1 安全中间态：自动重载暂不可用，节点期望变化仅 `Deferred`，不重启/不改生效状态；修改后需手动重启进程 |
 | 数据面按用户限速 / 设备超限拒绝 / 规则阻断 | dispatcher 内直接生效 | 控制面完整判定与记账，**数据面不丢包不阻断**（需 `tc`/`nftables` 或面板侧配合） |
 | 证书 TLS-ALPN-01 (`CertMode: tls`) | lego 支持 | 未实现，返回明确错误，请改用 `http`/`dns`/`file` |
 | DNS-01 Provider | lego 全量 provider | `cloudflare`、`alidns`/`aliyun`、`exec`/`manual`（`DNS_HOOK`） |
@@ -447,10 +457,18 @@ cargo test --test grpc_roundtrip
 
 # 全链路冒烟测试：模拟 SSpanel 面板 + fake-xray（实现 gRPC API 并写访问日志）+ 真实 App
 cargo test --features test-utils --test runtime_smoke -- --nocapture
+
+# S1 唯一所有权静态守卫 + 真实官方 Xray v1.8.20 动态验收（不忽略；路径可用 XRAYR_TEST_XRAY 覆盖）
+XRAYR_TEST_XRAY=<official-v1.8.20>\xray.exe cargo test --test reload_s1 -- --nocapture --test-threads=1
 ```
 
+S1 真实测试需可写的临时目录；若测试运行器不能写系统临时目录，可设置 `XRAYR_S1_TEST_ROOT` 指向可写空目录。
+`ss_plugin_e2e` 的测试专用原始进程门面仅在 `--features test-utils` 构建，不进入正式二进制。
+
 `fake-xray`（`src/bin/fake_xray.rs`）只在 `test-utils` feature 下编译，不会进入正式二进制。
-当前结果：**62 个单元测试 + 2 个 gRPC 集成测试 + 1 个全链路冒烟测试全部通过**。
+S1 实测：`cargo test --all-features --no-fail-fast` 全部非忽略测试通过（91 个单元测试通过、2 个既有忽略；
+另含真实官方 Xray 的 S1 `reload_s1` 2 项、静态守卫 2 项、runtime smoke 3 项、P0-1 user sync 11 项及既有
+P0-2 套件）；`ss_plugin_e2e` 3 项真实官方端到端在显式加 `--ignored` 时另行实测通过。未运行的既有忽略项仍为忽略。
 全链路测试覆盖：节点/用户拉取 → 生成 `config.json` → 启动 xray → gRPC `AddUser` → 流量统计读取/上报/清零 →
 访问日志解析 → 在线 IP 上报 → 审计规则命中上报。
 
@@ -472,10 +490,11 @@ xrayr-rs/
 │   ├── config.yml.example
 │   └── custom_inbound.json / custom_outbound.json / dns.json / route.json / rulelist
 ├── src/
-│   ├── main.rs                 # CLI、日志、热重载循环
+│   ├── main.rs                 # CLI、日志、初始启动、S1只读文件观察（仅 Deferred）
 │   ├── lib.rs
 │   ├── config.rs               # 配置模型、大小写不敏感解析、默认值
-│   ├── runtime.rs              # App：编排、xray 生命周期、访问事件分发、节点变化重载
+│   ├── runtime.rs              # App：编排、初始启动、访问事件分发；不直接持有/停止 xray
+│   ├── reload.rs               # S1唯一重载所有权/正常关停执行者；自动重载暂关
 │   ├── api/                    # 面板 API 客户端（7 个实现 + mod.rs）
 │   ├── xray/                   # config_gen / inbound / outbound / user / proto / grpc / 进程管理
 │   ├── service/controller.rs   # 节点/用户/证书监控与上报
@@ -499,9 +518,10 @@ A：stock xray-core 不支持 Go 版定制 dispatcher 的按用户限速和连�
 记账并上报，但不会丢包或断连；如需真正生效，请在服务器上用 `tc`/`nftables` 按来源 IP 处理，或依赖面板侧
 踢下线。
 
-**Q：节点信息变化时会断线吗？**
-A：会短暂断开一次。节点变化时 Rust 版会重建 `config.json` 并重启 xray，随后重新注册所有节点用户；
-这是外置核心架构与 Go 版进程内热切换的主要差异。
+**Q：节点信息变化时会断线吗？当前会自动热重载吗？**
+A：**当前 S1 安全中间态不会自动重载，也不会因节点期望变化而断开/重启。** 节点变化只记录 `Deferred`，
+旧 xray/PID/监听/生效节点与用户/流量 generation 均保持不变；配置或面板节点修改需手动重启进程才生效。
+后续摘要防抖、候选切换与回退切片尚未批准/启用，本版本不宣称支持自动热重载或零停机。
 
 **Q：`install.sh` 可以在 Docker 里用吗？**
 A：不可以。脚本面向宿主机（systemd / SysV init）。容器部署请参考 `Dockerfile` 或自行编写编排。

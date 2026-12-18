@@ -1,4 +1,9 @@
-//! Xray-core process supervision and gRPC client holder.
+//! Xray-core process holder and the narrow capability-gated lifecycle primitives.
+//!
+//! Production launch/stop methods are crate-private and require `reload::LifecycleToken`, whose
+//! constructor is private to the reload executor. Other production modules cannot restart or stop
+//! the managed process. The only public lifecycle facade is compiled for `test-utils` and is used
+//! by the existing real-Xray protocol tests.
 
 pub mod config_gen;
 pub mod grpc;
@@ -6,6 +11,8 @@ pub mod inbound;
 pub mod outbound;
 pub mod proto;
 pub mod user;
+
+use crate::reload::{LifecycleToken, ShutdownReport};
 
 pub use config_gen::{build_config, dokodemo_tag, NodeSpec};
 pub use grpc::XrayClient;
@@ -23,10 +30,17 @@ pub struct XrayInstance {
     access_log: String,
     client: XrayClient,
     child: Option<Child>,
+    stop_attempts: u32,
 }
 
 impl XrayInstance {
-    pub fn new(bin: PathBuf, work_dir: PathBuf, api_port: u16, access_log: String) -> Result<Self, String> {
+    pub(crate) fn new_with_token(
+        _token: &LifecycleToken,
+        bin: PathBuf,
+        work_dir: PathBuf,
+        api_port: u16,
+        access_log: String,
+    ) -> Result<Self, String> {
         let config_path = work_dir.join("config.json");
         let client = XrayClient::new(api_port, Duration::from_secs(10))?;
         Ok(Self {
@@ -37,7 +51,12 @@ impl XrayInstance {
             access_log,
             client,
             child: None,
+            stop_attempts: 0,
         })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(Child::id)
     }
 
     pub fn api_port(&self) -> u16 {
@@ -56,9 +75,12 @@ impl XrayInstance {
         self.client.clone()
     }
 
-    /// Write `config.json` and (re)start the xray process, waiting until its gRPC API answers.
-    pub async fn start(&mut self, config: &serde_json::Value) -> Result<(), String> {
-        self.stop().await;
+    /// The one initial launch. This never stops/replaces an existing child: if this holder already
+    /// owns one, it refuses. Subsequent lifecycle authority belongs to the reload executor.
+    pub(crate) async fn launch_initial(&mut self, token: &LifecycleToken, config: &serde_json::Value) -> Result<(), String> {
+        if self.child.is_some() {
+            return Err("xray holder already owns a child; initial launch may run only once".into());
+        }
         if let Some(parent) = self.config_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create dir {} failed: {}", parent.display(), e))?;
         }
@@ -76,7 +98,8 @@ impl XrayInstance {
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
+            // Deliberately no kill_on_drop: the owner below is explicit and every stop reports
+            // whether exit was actually confirmed. There is no implicit second stop on drop.
             .spawn()
             .map_err(|e| {
                 format!(
@@ -87,7 +110,7 @@ impl XrayInstance {
             })?;
         self.child = Some(child);
 
-        // Wait for the gRPC API to become ready.
+        // Wait for the gRPC API to become reachable on the one initial launch.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(child) = self.child.as_mut() {
@@ -105,6 +128,17 @@ impl XrayInstance {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
+                // No implicit kill-on-drop: explicitly make the one cleanup attempt and report its
+                // result truthfully. The original initial-start error is still returned.
+                let cleanup = self.stop_once(token, Duration::from_secs(5)).await;
+                if !cleanup.confirmed_exit {
+                    tracing::warn!(
+                        event = "xray_initial_cleanup_unconfirmed",
+                        pid = ?cleanup.pid,
+                        detail = %cleanup.detail,
+                        "initial launch timed out and cleanup exit could not be confirmed"
+                    );
+                }
                 return Err(format!(
                     "timed out waiting for xray API on 127.0.0.1:{} (config: {})",
                     self.api_port,
@@ -115,11 +149,87 @@ impl XrayInstance {
         }
     }
 
-    pub async fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    /// Single capability-gated stop attempt. Returns `confirmed_exit=false` on timeout/wait error
+    /// and keeps the child handle; there is no Drop implementation that retries or hides the result.
+    pub(crate) async fn stop_once(&mut self, _token: &LifecycleToken, timeout: Duration) -> ShutdownReport {
+        self.stop_attempts = self.stop_attempts.saturating_add(1);
+        let attempts = self.stop_attempts;
+        let Some(mut child) = self.child.take() else {
+            return ShutdownReport {
+                pid: None,
+                confirmed_exit: true,
+                exit_code: None,
+                exit_success: None,
+                signal_sent: false,
+                stop_attempts: attempts,
+                already_requested: false,
+                detail: "no owned child to stop".into(),
+            };
+        };
+        let pid = child.id();
+        if let Ok(Some(status)) = child.try_wait() {
+            return ShutdownReport {
+                pid,
+                confirmed_exit: true,
+                exit_code: status.code(),
+                exit_success: Some(status.success()),
+                signal_sent: false,
+                stop_attempts: attempts,
+                already_requested: false,
+                detail: "child had already exited; exit confirmed without a new signal".into(),
+            };
         }
+        let mut signal_detail = String::new();
+        let signal_sent = match child.start_kill() {
+            Ok(()) => true,
+            Err(e) => {
+                signal_detail = format!("start_kill error: {e}; ");
+                false
+            }
+        };
+        match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => ShutdownReport {
+                pid,
+                confirmed_exit: true,
+                exit_code: status.code(),
+                exit_success: Some(status.success()),
+                signal_sent,
+                stop_attempts: attempts,
+                already_requested: false,
+                detail: format!("{signal_detail}exit confirmed by wait"),
+            },
+            Ok(Err(e)) => {
+                self.child = Some(child);
+                ShutdownReport {
+                    pid,
+                    confirmed_exit: false,
+                    exit_code: None,
+                    exit_success: None,
+                    signal_sent,
+                    stop_attempts: attempts,
+                    already_requested: false,
+                    detail: format!("{signal_detail}wait error: {e}"),
+                }
+            }
+            Err(_) => {
+                self.child = Some(child);
+                ShutdownReport {
+                    pid,
+                    confirmed_exit: false,
+                    exit_code: None,
+                    exit_success: None,
+                    signal_sent,
+                    stop_attempts: attempts,
+                    already_requested: false,
+                    detail: format!("{signal_detail}exit not confirmed within {timeout:?}"),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_attempts_for_test(&self) -> u32 {
+        self.stop_attempts
     }
 
     pub fn is_running(&mut self) -> bool {
