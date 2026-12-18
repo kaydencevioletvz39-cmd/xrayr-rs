@@ -35,6 +35,9 @@ pub fn build_config(
 ) -> Result<Value, String> {
     let mut inbounds: Vec<Value> = Vec::new();
     let mut outbounds: Vec<Value> = Vec::new();
+    // Forced routes for internally generated inbounds. They are emitted before any user rule so
+    // a user catch-all cannot hijack the Shadowsocks-Plugin forwarding path.
+    let mut forced_rules: Vec<Value> = Vec::new();
 
     // Local API inbound (dokodemo-door routed to the api outbound tag "api").
     inbounds.push(json!({
@@ -59,8 +62,24 @@ pub fn build_config(
             dokodemo.port = spec.node.port + 1;
             dokodemo.node_type = "dokodemo-door".into();
             let dtag = dokodemo_tag(&spec.tag);
-            inbounds.push(build_inbound(&spec.controller, &dokodemo, &dtag, spec.cert_files.clone())?);
+            let mut dokodemo_inbound = build_inbound(&spec.controller, &dokodemo, &dtag, spec.cert_files.clone())?;
+            // Official Xray-core's inbound mux server intercepts any connection whose destination
+            // is the "v1.mux.cool" sentinel *before* routing runs (common/mux/server.go Dispatch).
+            // The forwarding inbound is not a mux listener, so replace the builder's sentinel with
+            // a normal address; the freedom outbound's `settings.redirect` below rewrites the
+            // target to 127.0.0.1:<inner SS port> anyway.
+            if let Some(settings) = dokodemo_inbound.get_mut("settings").and_then(Value::as_object_mut) {
+                settings.insert("address".into(), json!("127.0.0.1"));
+            }
+            inbounds.push(dokodemo_inbound);
             outbounds.push(build_outbound(&spec.controller, &dokodemo, &dtag));
+            // The outer dokodemo-door inbound must go to its own freedom outbound, which is the
+            // only one carrying `settings.redirect` to the internal Shadowsocks inbound.
+            forced_rules.push(json!({
+                "type": "field",
+                "inboundTag": [dtag],
+                "outboundTag": dtag,
+            }));
         } else {
             inbounds.push(build_inbound(&spec.controller, &spec.node, &spec.tag, spec.cert_files.clone())?);
             outbounds.push(build_outbound(&spec.controller, &spec.node, &spec.tag));
@@ -87,7 +106,7 @@ pub fn build_config(
         outbounds.extend(arr.iter().cloned());
     }
 
-    // Routing: api rule first, then user rules from route.json.
+    // Routing: api rule first, then forced SS-Plugin redirect rules, then user rules from route.json.
     let mut routing = if !panel.route_config_path.is_empty() {
         let path = panel.resolve_path(&panel.route_config_path);
         let v = read_json_file(&path)?;
@@ -100,6 +119,7 @@ pub fn build_config(
         "inboundTag": ["api"],
         "outboundTag": "api",
     })];
+    rules.extend(forced_rules);
     if let Some(existing) = routing.remove("rules") {
         if let Some(arr) = existing.as_array() {
             rules.extend(arr.iter().cloned());
@@ -237,5 +257,116 @@ Nodes:
         assert_eq!(inbounds[2]["tag"], "dokodemo-door_Shadowsocks-Plugin_0.0.0.0_10000+1");
         let outbounds = cfg["outbounds"].as_array().unwrap();
         assert_eq!(outbounds[1]["settings"]["redirect"], "127.0.0.1:10000");
+    }
+
+    #[test]
+    fn ss_plugin_forced_rules_precede_user_rules_and_preserve_normal_nodes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "xrayr-config-gen-route-order-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("route.json"),
+            r#"{
+                "domainStrategy": "AsIs",
+                "rules": [
+                    { "type": "field", "network": "tcp,udp", "outboundTag": "user-direct" },
+                    { "type": "field", "inboundTag": ["keep-me"], "outboundTag": "user-direct" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let raw = crate::config::RawPanelConfig {
+            routeconfigpath: Some("route.json".into()),
+            ..Default::default()
+        };
+        let p = PanelConfig::from_raw(raw, dir.clone(), dir.join("config.yml"));
+
+        let mut normal = NodeInfo {
+            node_type: "V2ray".into(),
+            port: 443,
+            transport_protocol: "tcp".into(),
+            ..Default::default()
+        };
+        normal.enable_tls = false;
+        let plugin_node = |port: u32| NodeInfo {
+            node_type: "Shadowsocks-Plugin".into(),
+            port,
+            transport_protocol: "tcp".into(),
+            cypher_method: "aes-128-gcm".into(),
+            ..Default::default()
+        };
+        let specs = vec![
+            NodeSpec {
+                tag: "V2ray_0.0.0.0_443".into(),
+                node: normal,
+                controller: ControllerConfig::default(),
+                cert_files: None,
+            },
+            NodeSpec {
+                tag: "Shadowsocks-Plugin_0.0.0.0_10000".into(),
+                node: plugin_node(10000),
+                controller: ControllerConfig::default(),
+                cert_files: None,
+            },
+            NodeSpec {
+                tag: "Shadowsocks-Plugin_0.0.0.0_20000".into(),
+                node: plugin_node(20000),
+                controller: ControllerConfig::default(),
+                cert_files: None,
+            },
+        ];
+
+        let cfg = build_config(&p, &specs, 10085, "access.log").unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let tag_a = dokodemo_tag("Shadowsocks-Plugin_0.0.0.0_10000");
+        let tag_b = dokodemo_tag("Shadowsocks-Plugin_0.0.0.0_20000");
+        assert_eq!(tag_a, "dokodemo-door_Shadowsocks-Plugin_0.0.0.0_10000+1");
+        assert_eq!(tag_b, "dokodemo-door_Shadowsocks-Plugin_0.0.0.0_20000+1");
+
+        // api rule, then one forced redirect rule per SS-Plugin node in spec order, then the
+        // untouched user rules (including the catch-all) from route.json.
+        assert_eq!(rules.len(), 5, "rules: {rules:?}");
+        assert_eq!(rules[0]["inboundTag"], json!(["api"]));
+        assert_eq!(rules[0]["outboundTag"], json!("api"));
+        assert_eq!(rules[1], json!({"type": "field", "inboundTag": [tag_a.clone()], "outboundTag": tag_a.clone()}));
+        assert_eq!(rules[2], json!({"type": "field", "inboundTag": [tag_b.clone()], "outboundTag": tag_b.clone()}));
+        assert_eq!(rules[3], json!({"type": "field", "network": "tcp,udp", "outboundTag": "user-direct"}));
+        assert_eq!(rules[4], json!({"type": "field", "inboundTag": ["keep-me"], "outboundTag": "user-direct"}));
+
+        // Regular nodes keep their original output: no forced rule is emitted for them.
+        assert!(!rules.iter().any(|r| r["inboundTag"] == json!(["V2ray_0.0.0.0_443"])));
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let redirect_of = |tag: &str| {
+            outbounds
+                .iter()
+                .find(|o| o["tag"] == json!(tag))
+                .and_then(|o| o["settings"]["redirect"].as_str().map(str::to_string))
+        };
+        assert_eq!(redirect_of(&tag_a).as_deref(), Some("127.0.0.1:10000"));
+        assert_eq!(redirect_of(&tag_b).as_deref(), Some("127.0.0.1:20000"));
+        assert_eq!(redirect_of("V2ray_0.0.0.0_443"), None);
+        // The generated outer forwarding inbound must not keep the v1.mux.cool sentinel, which
+        // official Xray-core intercepts before routing; normal inbounds are untouched.
+        let inbounds = cfg["inbounds"].as_array().unwrap();
+        let inbound_by_tag = |tag: &str| inbounds.iter().find(|i| i["tag"] == json!(tag)).unwrap();
+        assert_eq!(inbound_by_tag(&tag_a)["protocol"], json!("dokodemo-door"));
+        assert_eq!(inbound_by_tag(&tag_a)["settings"]["address"], json!("127.0.0.1"));
+        assert_eq!(inbound_by_tag(&tag_b)["settings"]["address"], json!("127.0.0.1"));
+        assert_eq!(inbound_by_tag(&tag_a)["port"], json!(10001));
+        assert_eq!(inbound_by_tag(&tag_b)["port"], json!(20001));
+        assert_eq!(
+            inbound_by_tag("V2ray_0.0.0.0_443")["settings"],
+            json!({}),
+            "regular vmess inbound settings must be unchanged"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
