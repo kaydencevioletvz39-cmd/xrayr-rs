@@ -78,37 +78,7 @@ impl XrayInstance {
     /// The one initial launch. This never stops/replaces an existing child: if this holder already
     /// owns one, it refuses. Subsequent lifecycle authority belongs to the reload executor.
     pub(crate) async fn launch_initial(&mut self, token: &LifecycleToken, config: &serde_json::Value) -> Result<(), String> {
-        if self.child.is_some() {
-            return Err("xray holder already owns a child; initial launch may run only once".into());
-        }
-        if let Some(parent) = self.config_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create dir {} failed: {}", parent.display(), e))?;
-        }
-        let text = serde_json::to_string_pretty(config).map_err(|e| format!("serialize xray config failed: {}", e))?;
-        std::fs::write(&self.config_path, text)
-            .map_err(|e| format!("write {} failed: {}", self.config_path.display(), e))?;
-
-        tracing::info!("Starting xray: {} run -c {}", self.bin.display(), self.config_path.display());
-        let child = Command::new(&self.bin)
-            .arg("run")
-            .arg("-c")
-            .arg(&self.config_path)
-            .env("XRAY_LOCATION_ASSET", &self.work_dir)
-            .env("XRAY_LOCATION_CONFIG", &self.work_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            // Deliberately no kill_on_drop: the owner below is explicit and every stop reports
-            // whether exit was actually confirmed. There is no implicit second stop on drop.
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "failed to spawn xray binary '{}': {} (set --xray <path> or XRAY_BIN)",
-                    self.bin.display(),
-                    e
-                )
-            })?;
-        self.child = Some(child);
+        self.spawn_managed(token, config)?;
 
         // Wait for the gRPC API to become reachable on the one initial launch.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -146,6 +116,65 @@ impl XrayInstance {
                 ));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Write this holder's own config and spawn once. It never stops an existing child. Shared by
+    /// the one production initial launch and the cfg(test/test-utils) S4 candidate primitive only.
+    fn spawn_managed(&mut self, _token: &LifecycleToken, config: &serde_json::Value) -> Result<u32, String> {
+        if self.child.is_some() {
+            return Err("xray holder already owns a child; initial launch may run only once".into());
+        }
+        if let Some(parent) = self.config_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create dir {} failed: {}", parent.display(), e))?;
+        }
+        let text = serde_json::to_string_pretty(config).map_err(|e| format!("serialize xray config failed: {}", e))?;
+        std::fs::write(&self.config_path, text)
+            .map_err(|e| format!("write {} failed: {}", self.config_path.display(), e))?;
+
+        tracing::info!("Starting xray: {} run -c {}", self.bin.display(), self.config_path.display());
+        let child = Command::new(&self.bin)
+            .arg("run")
+            .arg("-c")
+            .arg(&self.config_path)
+            .env("XRAY_LOCATION_ASSET", &self.work_dir)
+            .env("XRAY_LOCATION_CONFIG", &self.work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            // Deliberately no kill_on_drop: the owner below is explicit and every stop reports
+            // whether exit was actually confirmed. There is no implicit second stop on drop.
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "failed to spawn xray binary '{}': {} (set --xray <path> or XRAY_BIN)",
+                    self.bin.display(),
+                    e
+                )
+            })?;
+        let pid = child.id().ok_or_else(|| "spawned xray has no process id".to_string())?;
+        self.child = Some(child);
+        Ok(pid)
+    }
+
+    /// S4 only: spawn a fresh token-owned candidate without the legacy API wait. Readiness,
+    /// activation, P0-1 and cleanup are performed explicitly by the S4 transaction primitives.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn s4_spawn_with_token(&mut self, token: &LifecycleToken, config: &serde_json::Value) -> Result<u32, String> {
+        self.spawn_managed(token, config)
+    }
+
+    /// S4 read-only exit observation: never signals/kills or reaps into a new action.
+    /// `Ok(None)` means still running; `Ok(Some(code))` means already exited; Err is unknown.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn s4_poll_exit(&mut self) -> Result<Option<Option<i32>>, ()> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(Some(None));
+        };
+        match child.try_wait() {
+            Ok(None) => Ok(None),
+            Ok(Some(status)) => Ok(Some(status.code())),
+            Err(_) => Err(()),
         }
     }
 
