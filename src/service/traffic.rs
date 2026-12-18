@@ -25,7 +25,7 @@ use crate::xray::XrayClient;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -134,6 +134,10 @@ pub struct TrafficSnapshot {
     pub watermarks: Vec<WatermarkView>,
     pub frozen: Vec<FrozenCounterView>,
     pub paused_targets: Vec<String>,
+    /// Runtime collection gate: active | sealing | sealed | frozen_degraded.
+    pub collection_state: String,
+    pub degraded_reason_kind: Option<String>,
+    pub sealed_generations: Vec<SealedGeneration>,
 }
 
 /// In-memory-only readable labels for one opaque target hash. Never persisted to the ledger and
@@ -155,6 +159,82 @@ pub struct StatusCounts {
     pub resend_approved: u64,
     pub credited_verified: u64,
     pub loss_written_off: u64,
+}
+
+/// Final trusted observation boundary for one counter at generation seal time. Missing-never-
+/// established is never fabricated as numeric zero and carries no watermark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealBoundary {
+    pub target: String,
+    pub generation: String,
+    pub counter_hash: String,
+    /// `value` or `missing_never_established`.
+    pub kind: String,
+    pub observed: Option<i64>,
+    pub watermark: Option<i64>,
+    pub reporting_disabled: bool,
+    /// Owning user id and direction (`uplink`/`downlink`) allow replay to bind final records to
+    /// observed users/amounts without ever persisting raw user tags or counter names.
+    #[serde(default)]
+    pub uid: Option<i64>,
+    #[serde(default)]
+    pub direction: Option<String>,
+}
+
+/// Durable sealed-generation fact reconstructed from one atomic v2 `seal` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedGeneration {
+    pub generation: String,
+    #[serde(default)]
+    pub seal_seq: u64,
+    pub created_record_ids: Vec<String>,
+    pub boundaries: Vec<SealBoundary>,
+    pub targets_disabled: Vec<String>,
+    /// Set only on the returned receipt: this call was an idempotent already-sealed read.
+    #[serde(skip)]
+    pub already_sealed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealUser {
+    pub uid: i64,
+    /// Transient full counter user tag (e.g. build_user_tag output); hashed in boundaries.
+    pub user_tag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealTargetPlan {
+    pub target: String,
+    pub tag: String,
+    pub users: Vec<SealUser>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SealPlan {
+    pub targets: Vec<SealTargetPlan>,
+}
+
+/// Outcome of `TrafficManager::seal_generation`. `NotSealedDefinite` guarantees nothing was written;
+/// `IndeterminatePersistence` is never success and puts collection into frozen_degraded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealOutcome {
+    Sealed(SealedGeneration),
+    NotSealedDefinite { reason: &'static str },
+    IndeterminatePersistence { reason: &'static str },
+}
+
+/// Testable async stat reader boundary. Production seal always uses `XrayClient::read_stat`
+/// (StatsService reset=false); tests may supply a deterministic loopback/in-memory implementation.
+#[async_trait::async_trait]
+pub trait SealStatReader: Send + Sync {
+    async fn read_stat(&self, counter: &str) -> StatRead;
+}
+
+#[async_trait::async_trait]
+impl SealStatReader for XrayClient {
+    async fn read_stat(&self, counter: &str) -> StatRead {
+        XrayClient::read_stat(self, counter).await
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +329,10 @@ pub struct TrafficStatus {
     pub frozen: Vec<StatusFrozen>,
     /// Append-only human disposition audit history, in ledger order. Additive to the v1 schema.
     pub dispositions: Vec<DispositionAudit>,
+    pub collection_state: String,
+    pub degraded_reason_kind: Option<String>,
+    pub current_generation_sealed: bool,
+    pub sealed_generations: Vec<SealedGeneration>,
 }
 
 /// Deterministic stdout receipt for `xrayr traffic-disposition`.
@@ -341,6 +425,8 @@ pub struct SampleOutcome {
     pub warnings: Vec<String>,
     pub ledger_error: Option<String>,
     pub committed_seq: Option<u64>,
+    /// Set when collection is refused by the generation gate (sealed/sealing/frozen_degraded).
+    pub skipped: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -427,11 +513,20 @@ enum LedgerEvent {
         resulting_attempts: u32,
         target_still_paused: bool,
     },
+    /// v2-only final generation seal: optional final obligations + advanced watermarks + final
+    /// trusted observation boundaries + sealed fact, committed in exactly one frame.
+    Seal {
+        generation: String,
+        records: Vec<StoredRecord>,
+        watermarks: Vec<WatermarkFrame>,
+        boundaries: Vec<SealBoundary>,
+        targets_disabled: Vec<String>,
+    },
 }
 
 fn event_frame_version(event: &LedgerEvent) -> u32 {
     match event {
-        LedgerEvent::Disposition { .. } => DISPOSITION_EVENT_VERSION,
+        LedgerEvent::Disposition { .. } | LedgerEvent::Seal { .. } => DISPOSITION_EVENT_VERSION,
         _ => LEDGER_VERSION,
     }
 }
@@ -548,6 +643,7 @@ struct ReplayState {
     paused_targets: HashSet<String>,
     dispositions: Vec<DispositionAudit>,
     disposition_ops: HashMap<String, usize>,
+    sealed: BTreeMap<String, SealedGeneration>,
 }
 
 impl ReplayState {
@@ -574,6 +670,9 @@ impl ReplayState {
             } => {
                 if generation.is_empty() {
                     return Err("commit event has empty generation".into());
+                }
+                if self.sealed.contains_key(generation) {
+                    return Err(format!("commit for already sealed generation {}", generation));
                 }
                 for record in records {
                     if record.id.is_empty()
@@ -834,6 +933,202 @@ impl ReplayState {
                 self.dispositions.push(audit);
                 Ok(())
             }
+            LedgerEvent::Seal {
+                generation,
+                records,
+                watermarks,
+                boundaries,
+                targets_disabled,
+            } => {
+                if generation.is_empty() || boundaries.is_empty() || self.sealed.contains_key(generation) {
+                    return Err("invalid or duplicate seal event".into());
+                }
+                let mut boundary_map: BTreeMap<(String, String), &SealBoundary> = BTreeMap::new();
+                let mut target_disabled_policy: BTreeMap<String, bool> = BTreeMap::new();
+                let mut expected_obligations: BTreeMap<(String, i64), (i64, i64)> = BTreeMap::new();
+                let mut seen_user_directions: HashSet<(String, i64, String)> = HashSet::new();
+                for b in boundaries {
+                    if b.target.is_empty()
+                        || b.generation != *generation
+                        || b.counter_hash.len() != 64
+                        || !b.counter_hash.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                    {
+                        return Err("invalid seal boundary identity".into());
+                    }
+                    let (Some(uid), Some(direction)) = (b.uid, b.direction.as_deref()) else {
+                        return Err("seal boundary missing uid/direction".into());
+                    };
+                    if !matches!(direction, "uplink" | "downlink") || !seen_user_directions.insert((b.target.clone(), uid, direction.to_string())) {
+                        return Err("invalid or duplicate seal boundary user/direction".into());
+                    }
+                    let key = (b.target.clone(), b.counter_hash.clone());
+                    if boundary_map.insert(key.clone(), b).is_some() {
+                        return Err("duplicate seal boundary".into());
+                    }
+                    if let Some(prev) = target_disabled_policy.insert(b.target.clone(), b.reporting_disabled) {
+                        if prev != b.reporting_disabled {
+                            return Err("inconsistent target reporting policy in seal".into());
+                        }
+                    }
+                    let wk = WatermarkKey { target: b.target.clone(), generation: generation.clone(), counter: b.counter_hash.clone() };
+                    if self.frozen.contains_key(&wk) {
+                        return Err("seal includes frozen counter".into());
+                    }
+                    match b.kind.as_str() {
+                        "value" => {
+                            let (Some(observed), Some(watermark)) = (b.observed, b.watermark) else {
+                                return Err("seal value boundary missing observations".into());
+                            };
+                            if observed < 0 || watermark != observed {
+                                return Err("seal value boundary mismatch".into());
+                            }
+                            if let Some(prev) = self.watermarks.get(&wk) {
+                                if watermark < *prev {
+                                    return Err("seal watermark regression".into());
+                                }
+                            }
+                        }
+                        "missing_never_established" => {
+                            if b.observed.is_some() || b.watermark.is_some() || self.watermarks.contains_key(&wk) {
+                                return Err("seal missing boundary must never fabricate a value/watermark".into());
+                            }
+                        }
+                        _ => return Err("unknown seal boundary kind".into()),
+                    }
+                    if b.kind == "value" && !b.reporting_disabled {
+                        let prior = self.watermarks.get(&wk).copied().unwrap_or(0);
+                        let delta = b.observed.unwrap_or(0).checked_sub(prior).ok_or("seal delta overflow")?;
+                        if delta < 0 {
+                            return Err("seal negative delta".into());
+                        }
+                        let entry = expected_obligations.entry((b.target.clone(), uid)).or_insert((0, 0));
+                        if direction == "uplink" {
+                            entry.0 = entry.0.checked_add(delta).ok_or("seal uplink delta overflow")?;
+                        } else {
+                            entry.1 = entry.1.checked_add(delta).ok_or("seal downlink delta overflow")?;
+                        }
+                    }
+                }
+                let mut expected_disabled: Vec<String> = target_disabled_policy
+                    .iter()
+                    .filter(|(_, disabled)| **disabled)
+                    .map(|(t, _)| t.clone())
+                    .collect();
+                expected_disabled.sort();
+                if *targets_disabled != expected_disabled {
+                    return Err("seal targets_disabled does not match boundaries".into());
+                }
+                for mark in watermarks {
+                    if mark.generation != *generation || mark.target.is_empty() || mark.value < 0 {
+                        return Err("invalid seal watermark".into());
+                    }
+                    let wk = WatermarkKey { target: mark.target.clone(), generation: mark.generation.clone(), counter: mark.counter.clone() };
+                    let Some(b) = boundary_map.get(&(mark.target.clone(), mark.counter.clone())) else {
+                        return Err("seal watermark without boundary".into());
+                    };
+                    if b.kind != "value" || b.watermark != Some(mark.value) {
+                        return Err("seal watermark does not match boundary".into());
+                    }
+                    if let Some(prev) = self.watermarks.get(&wk) {
+                        if mark.value < *prev {
+                            return Err("seal watermark regression".into());
+                        }
+                    }
+                    if b.reporting_disabled && mark.value < 0 {
+                        return Err("invalid disabled seal watermark".into());
+                    }
+                }
+                for b in boundary_map.values().filter(|b| b.kind == "value") {
+                    let wk = WatermarkKey { target: b.target.clone(), generation: generation.clone(), counter: b.counter_hash.clone() };
+                    if self.watermarks.get(&wk).copied() != b.watermark && !watermarks.iter().any(|w| w.target == b.target && w.counter == b.counter_hash && w.value == b.watermark.unwrap_or(-1)) {
+                        return Err("seal value boundary missing final watermark advance".into());
+                    }
+                }
+                let mut created_ids = Vec::new();
+                let mut accounted: BTreeMap<(String, i64), (i64, i64)> = BTreeMap::new();
+                for record in records {
+                    if record.id.is_empty()
+                        || record.target.is_empty()
+                        || record.generation != *generation
+                        || record.upload < 0
+                        || record.download < 0
+                        || record.upload == 0 && record.download == 0
+                        || self.records.contains_key(&record.id)
+                        || created_ids.iter().any(|id: &String| id == &record.id)
+                    {
+                        return Err(format!("invalid seal obligation record {}", record.id));
+                    }
+                    if target_disabled_policy.get(&record.target) != Some(&false) {
+                        return Err("seal record for disabled/unknown target".into());
+                    }
+                    let Some(expected) = expected_obligations.get(&(record.target.clone(), record.uid)) else {
+                        return Err("seal record for user with no trusted boundary".into());
+                    };
+                    if *expected != (record.upload, record.download) || accounted.insert((record.target.clone(), record.uid), (record.upload, record.download)).is_some() {
+                        return Err("seal record amount does not match boundary delta or duplicates uid".into());
+                    }
+                    created_ids.push(record.id.clone());
+                    self.records.insert(
+                        record.id.clone(),
+                        ObligationRecord {
+                            id: record.id.clone(),
+                            target: record.target.clone(),
+                            generation: record.generation.clone(),
+                            uid: record.uid,
+                            upload: record.upload,
+                            download: record.download,
+                            state: RecordState::Pending,
+                            attempts: 0,
+                            batch_id: None,
+                        },
+                    );
+                }
+                for ((target, uid), (up, down)) in &expected_obligations {
+                    if (*up > 0 || *down > 0) && !accounted.contains_key(&(target.clone(), *uid)) {
+                        return Err("seal missing obligation for trusted boundary delta".into());
+                    }
+                }
+                for mark in watermarks {
+                    self.watermarks.insert(
+                        WatermarkKey { target: mark.target.clone(), generation: mark.generation.clone(), counter: mark.counter.clone() },
+                        mark.value,
+                    );
+                }
+                let mut sorted = boundaries.clone();
+                sorted.sort_by(|a, b| (&a.target, &a.counter_hash).cmp(&(&b.target, &b.counter_hash)));
+                created_ids.sort();
+                self.sealed.insert(
+                    generation.clone(),
+                    SealedGeneration {
+                        generation: generation.clone(),
+                        seal_seq: 0,
+                        created_record_ids: created_ids,
+                        boundaries: sorted,
+                        targets_disabled: targets_disabled.clone(),
+                        already_sealed: false,
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectionGate {
+    Active,
+    Sealing,
+    Sealed,
+    FrozenDegraded,
+}
+
+impl CollectionGate {
+    fn as_str(self) -> &'static str {
+        match self {
+            CollectionGate::Active => "active",
+            CollectionGate::Sealing => "sealing",
+            CollectionGate::Sealed => "sealed",
+            CollectionGate::FrozenDegraded => "frozen_degraded",
         }
     }
 }
@@ -854,6 +1149,13 @@ struct Inner {
     /// Readable labels for target hashes in this process (memory-only, never in the ledger).
     target_labels: BTreeMap<String, TrafficTargetLabel>,
     auto_send_halted: Option<String>,
+    collection_gate: CollectionGate,
+    degraded_reason_kind: Option<&'static str>,
+    /// Last per-target upload-reporting policy observed by this manager's `sample`/collect.
+    target_policy: BTreeMap<String, bool>,
+    /// Memory-only users taken over by normal sampling for this manager: target -> uid -> transient
+    /// user_tag. Used only to validate seal plan coverage and compute counter hashes; never persisted.
+    target_users: BTreeMap<String, BTreeMap<i64, String>>,
     #[cfg(any(test, feature = "test-utils"))]
     fail_next_append: Option<(TestEventTag, TestFailure)>,
 }
@@ -866,6 +1168,7 @@ pub enum TestEventTag {
     Acked,
     Ambiguous,
     Disposition,
+    Seal,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -883,6 +1186,7 @@ fn test_event_tag(event: &LedgerEvent) -> TestEventTag {
         LedgerEvent::Acked { .. } => TestEventTag::Acked,
         LedgerEvent::Ambiguous { .. } => TestEventTag::Ambiguous,
         LedgerEvent::Disposition { .. } => TestEventTag::Disposition,
+        LedgerEvent::Seal { .. } => TestEventTag::Seal,
     }
 }
 
@@ -979,6 +1283,11 @@ impl Inner {
             self.failed_closed = Some(fatal.clone());
             self.last_error_kind = Some("ledger_apply_failed");
             return Err(fatal);
+        }
+        if let LedgerEvent::Seal { generation, .. } = &event {
+            if let Some(fact) = self.state.sealed.get_mut(generation) {
+                fact.seal_seq = seq;
+            }
         }
         #[cfg(any(test, feature = "test-utils"))]
         test_disposition_kill_point("after_commit");
@@ -1093,8 +1402,8 @@ fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
                 frame.v, frame.seq, LEDGER_VERSION, DISPOSITION_EVENT_VERSION
             ));
         }
-        if matches!(frame.event, LedgerEvent::Disposition { .. }) && frame.v != DISPOSITION_EVENT_VERSION {
-            return Err(format!("traffic ledger disposition event requires v2 at seq {}", frame.seq));
+        if matches!(frame.event, LedgerEvent::Disposition { .. } | LedgerEvent::Seal { .. }) && frame.v != DISPOSITION_EVENT_VERSION {
+            return Err(format!("traffic ledger disposition/seal event requires v2 at seq {}", frame.seq));
         }
         if frame.seq != expected_seq {
             return Err(format!(
@@ -1109,6 +1418,11 @@ fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
         state
             .apply(&frame.event)
             .map_err(|e| format!("traffic ledger invalid event at seq {}: {}", frame.seq, e))?;
+        if let LedgerEvent::Seal { generation, .. } = &frame.event {
+            if let Some(fact) = state.sealed.get_mut(generation) {
+                fact.seal_seq = frame.seq;
+            }
+        }
         expected_seq += 1;
     }
 
@@ -1216,6 +1530,8 @@ fn status_from_state(
     uncommitted_tail_bytes: u64,
     state: &ReplayState,
     labels: &BTreeMap<String, TrafficTargetLabel>,
+    runtime_collection_state: Option<&str>,
+    runtime_degraded_reason_kind: Option<&str>,
 ) -> TrafficStatus {
     let mut targets: BTreeMap<String, TargetStatus> = BTreeMap::new();
     for target in labels.keys() {
@@ -1307,6 +1623,12 @@ fn status_from_state(
         entry.quarantined = true;
     }
 
+    let mut sealed_generations: Vec<SealedGeneration> = state.sealed.values().cloned().collect();
+    sealed_generations.sort_by(|a, b| a.generation.cmp(&b.generation));
+    let current_generation_sealed = generation_current.as_ref().map(|g| state.sealed.contains_key(g)).unwrap_or(false);
+    let collection_state = runtime_collection_state
+        .map(str::to_string)
+        .unwrap_or_else(|| if current_generation_sealed { "sealed".to_string() } else { "offline_read_only".to_string() });
     TrafficStatus {
         schema: TRAFFIC_STATUS_SCHEMA.to_string(),
         source: source.to_string(),
@@ -1328,6 +1650,10 @@ fn status_from_state(
         watermarks,
         frozen,
         dispositions: state.dispositions.clone(),
+        collection_state,
+        degraded_reason_kind: runtime_degraded_reason_kind.map(str::to_string),
+        current_generation_sealed,
+        sealed_generations,
     }
 }
 
@@ -1479,6 +1805,8 @@ pub fn traffic_status_json(config_path: &Path, offline: bool) -> Result<String, 
                 tail,
                 &state,
                 &labels,
+                None,
+                None,
             );
             render_status(&status)
         }
@@ -1525,6 +1853,34 @@ fn test_disposition_kill_point(point: &str) {
     }
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn injected_seal_failure() -> Option<TestFailure> {
+    match std::env::var("XRAYR_TRAFFIC_TEST_FAIL_SEAL").ok().as_deref() {
+        Some("partial_write") => Some(TestFailure::PartialWrite),
+        Some("sync_failure") => Some(TestFailure::SyncFailure),
+        _ => None,
+    }
+}
+
+/// Cancellation-safe gate guard: any early return/panic/cancelled future restores the previous gate
+/// (Active, or FrozenDegraded when retrying) because disarm is only called after a durable result.
+struct SealGateGuard<'a> {
+    mgr: &'a TrafficManager,
+    previous: CollectionGate,
+    armed: bool,
+}
+
+impl Drop for SealGateGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut inner = self.mgr.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.collection_gate == CollectionGate::Sealing {
+                inner.collection_gate = self.previous;
+            }
+        }
     }
 }
 
@@ -1814,6 +2170,10 @@ pub fn traffic_disposition_json(config_path: &Path, req: &DispositionRequest) ->
         reporting_disabled: None,
         target_labels: BTreeMap::new(),
         auto_send_halted: None,
+        collection_gate: CollectionGate::Active,
+        degraded_reason_kind: None,
+        target_policy: BTreeMap::new(),
+        target_users: BTreeMap::new(),
         #[cfg(any(test, feature = "test-utils"))]
         fail_next_append: None,
     };
@@ -1967,6 +2327,7 @@ impl TrafficManager {
                 (None, ReplayState::default(), 1, Some(err), Vec::new())
             }
         };
+        let initial_gate = if state.sealed.contains_key(&generation) { CollectionGate::Sealed } else { CollectionGate::Active };
         let mut inner = Inner {
             file,
             state,
@@ -1978,6 +2339,10 @@ impl TrafficManager {
             reporting_disabled: None,
             target_labels: BTreeMap::new(),
             auto_send_halted: None,
+            collection_gate: initial_gate,
+            degraded_reason_kind: None,
+            target_policy: BTreeMap::new(),
+            target_users: BTreeMap::new(),
             #[cfg(any(test, feature = "test-utils"))]
             fail_next_append: None,
         };
@@ -2039,6 +2404,8 @@ impl TrafficManager {
             0,
             &inner.state,
             &inner.target_labels,
+            Some(inner.collection_gate.as_str()),
+            inner.degraded_reason_kind,
         )
     }
 
@@ -2124,6 +2491,8 @@ impl TrafficManager {
         frozen.sort_by(|a, b| (&a.target, &a.generation, &a.counter).cmp(&(&b.target, &b.generation, &b.counter)));
         let mut paused_targets: Vec<String> = inner.state.paused_targets.iter().cloned().collect();
         paused_targets.sort();
+        let mut sealed_generations: Vec<SealedGeneration> = inner.state.sealed.values().cloned().collect();
+        sealed_generations.sort_by(|a, b| a.generation.cmp(&b.generation));
         TrafficSnapshot {
             generation: self.generation.clone(),
             ledger_path: self.path.clone(),
@@ -2134,6 +2503,9 @@ impl TrafficManager {
             watermarks,
             frozen,
             paused_targets,
+            collection_state: inner.collection_gate.as_str().to_string(),
+            degraded_reason_kind: inner.degraded_reason_kind.map(str::to_string),
+            sealed_generations,
         }
     }
 
@@ -2152,6 +2524,25 @@ impl TrafficManager {
         let mut out = SampleOutcome::default();
         let generation = self.generation.clone();
         let mut inner = self.inner.lock().unwrap();
+        if inner.collection_gate != CollectionGate::Active {
+            out.skipped = Some(
+                match inner.collection_gate {
+                    CollectionGate::Sealing => "sealing",
+                    CollectionGate::Sealed => "generation_sealed",
+                    CollectionGate::FrozenDegraded => "collection_frozen_degraded",
+                    CollectionGate::Active => unreachable!(),
+                }
+                .to_string(),
+            );
+            return out;
+        }
+        inner.target_policy.insert(target.to_string(), disabled);
+        {
+            let taken = inner.target_users.entry(target.to_string()).or_default();
+            for user in users {
+                taken.insert(user.uid, user.user_tag.clone());
+            }
+        }
         inner.reporting_disabled = Some(disabled);
         if let Some(err) = inner.failed_closed.clone() {
             out.ledger_error = Some(err);
@@ -2501,6 +2892,32 @@ impl TrafficManager {
         disabled: bool,
     ) -> CycleReport {
         let _cycle = self.cycle_lock.lock().await;
+        let gate = self.inner.lock().unwrap().collection_gate;
+        if gate != CollectionGate::Active {
+            let code = match gate {
+                CollectionGate::Sealing => "sealing",
+                CollectionGate::Sealed => "generation_sealed",
+                CollectionGate::FrozenDegraded => "collection_frozen_degraded",
+                CollectionGate::Active => unreachable!(),
+            };
+            let sample = SampleOutcome {
+                skipped: Some(code.to_string()),
+                ..Default::default()
+            };
+            if gate == CollectionGate::Sealed {
+                // Sealed: never read_stat or create new obligations, but old obligations may still be
+                // delivered/acked/isolated by the normal single-attempt dispatcher.
+                let dispatch = self.dispatch_pending(api, target, panel_type, users, disabled).await;
+                return CycleReport { sample, dispatch };
+            }
+            return CycleReport {
+                sample,
+                dispatch: DispatchOutcome {
+                    skipped: Some(code.to_string()),
+                    ..Default::default()
+                },
+            };
+        }
         let mut sampled = Vec::with_capacity(users.len());
         for user in users {
             let user_tag = build_user_tag(tag, user);
@@ -2520,6 +2937,266 @@ impl TrafficManager {
         CycleReport { sample, dispatch }
     }
 
+    /// Seal the manager's current managed generation via an exclusive final trusted read.
+    ///
+    /// Serialized by the existing cycle lock. While awaiting the reader the generation is
+    /// `sealing`: ordinary sampling refuses without committing, but old-obligation dispatch may
+    /// still append terminal events through the single inner writer. Cancellation/read failure
+    /// restores the previous gate (normally Active); a failed durable append is never success and
+    /// leaves the generation FrozenDegraded, retryable only by seal.
+    pub async fn seal_generation<R: SealStatReader + ?Sized>(
+        &self,
+        reader: &R,
+        expected_generation: &str,
+        plan: &SealPlan,
+    ) -> SealOutcome {
+        if expected_generation != self.generation {
+            return SealOutcome::NotSealedDefinite { reason: "generation_mismatch" };
+        }
+        let _cycle = self.cycle_lock.lock().await;
+        // Validate caller/plan/state and atomically enter Sealing under one short inner lock.
+        let (previous_gate, normalized) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(fact) = inner.state.sealed.get(&self.generation) {
+                let mut receipt = fact.clone();
+                receipt.already_sealed = true;
+                return SealOutcome::Sealed(receipt);
+            }
+            if inner.failed_closed.is_some() {
+                return SealOutcome::NotSealedDefinite { reason: "ledger_fail_closed" };
+            }
+            if inner.collection_gate == CollectionGate::Sealing {
+                return SealOutcome::NotSealedDefinite { reason: "seal_in_progress" };
+            }
+            let mut tracked: BTreeSet<String> = inner.target_policy.keys().cloned().collect();
+            // Only the manager's current generation is being sealed. Old generations in the same
+            // ledger remain independent and are neither required nor allowed as extra plan targets.
+            tracked.extend(inner.state.records.values().filter(|r| r.generation == self.generation).map(|r| r.target.clone()));
+            tracked.extend(inner.state.watermarks.keys().filter(|k| k.generation == self.generation).map(|k| k.target.clone()));
+            tracked.extend(inner.state.frozen.keys().filter(|k| k.generation == self.generation).map(|k| k.target.clone()));
+            if plan.targets.is_empty() {
+                return SealOutcome::NotSealedDefinite { reason: "plan_empty" };
+            }
+            let mut targets: Vec<SealTargetPlan> = plan.targets.clone();
+            targets.sort_by(|a, b| a.target.cmp(&b.target));
+            let mut seen_targets: BTreeSet<String> = BTreeSet::new();
+            for t in &mut targets {
+                if t.target.trim().is_empty() || t.tag.trim().is_empty() || t.users.is_empty() {
+                    return SealOutcome::NotSealedDefinite { reason: "plan_invalid" };
+                }
+                if !tracked.contains(&t.target) {
+                    return SealOutcome::NotSealedDefinite { reason: "plan_unknown_target" };
+                }
+                if !seen_targets.insert(t.target.clone()) {
+                    return SealOutcome::NotSealedDefinite { reason: "plan_duplicate_target" };
+                }
+                if !inner.target_policy.contains_key(&t.target) {
+                    return SealOutcome::NotSealedDefinite { reason: "policy_unknown" };
+                }
+                t.users.sort_by_key(|u| u.uid);
+                let mut seen_uids = BTreeSet::new();
+                let mut seen_tags = BTreeSet::new();
+                for u in &t.users {
+                    if u.user_tag.trim().is_empty() || u.user_tag.contains('\0') || !seen_uids.insert(u.uid) || !seen_tags.insert(u.user_tag.clone()) {
+                        return SealOutcome::NotSealedDefinite { reason: "plan_invalid_user" };
+                    }
+                }
+                // Coverage: every user taken over by normal sampling for this target must be in the
+                // plan with identical uid/user_tag. After restart the memory mapping is empty; if
+                // durable history exists we refuse rather than silently omit old users.
+                let Some(known_users) = inner.target_users.get(&t.target) else {
+                    return SealOutcome::NotSealedDefinite { reason: "plan_coverage_unknown" };
+                };
+                if known_users.len() != t.users.len()
+                    || t.users.iter().any(|u| known_users.get(&u.uid).map(String::as_str) != Some(u.user_tag.as_str()))
+                {
+                    return SealOutcome::NotSealedDefinite { reason: "plan_user_coverage_mismatch" };
+                }
+                // Even with a memory mapping, durable current-generation counters/records from any
+                // earlier user must be covered by plan users (defends subset re-sampling after restart).
+                let mut plan_hashes: HashSet<String> = HashSet::new();
+                for u in &t.users {
+                    plan_hashes.insert(counter_hash(&format!("user>>>{}>>>traffic>>>uplink", u.user_tag)));
+                    plan_hashes.insert(counter_hash(&format!("user>>>{}>>>traffic>>>downlink", u.user_tag)));
+                }
+                let plan_uids: HashSet<i64> = t.users.iter().map(|u| u.uid).collect();
+                let disk_counter_missing = inner.state.watermarks.keys().chain(inner.state.frozen.keys()).any(|k| {
+                    k.generation == self.generation && k.target == t.target && !plan_hashes.contains(&k.counter)
+                });
+                let disk_record_user_missing = inner.state.records.values().any(|r| {
+                    r.generation == self.generation && r.target == t.target && !plan_uids.contains(&r.uid)
+                });
+                if disk_counter_missing || disk_record_user_missing {
+                    return SealOutcome::NotSealedDefinite { reason: "plan_user_coverage_mismatch" };
+                }
+            }
+            if tracked.iter().any(|t| !seen_targets.contains(t)) {
+                return SealOutcome::NotSealedDefinite { reason: "plan_missing_target" };
+            }
+            let prev = inner.collection_gate;
+            inner.collection_gate = CollectionGate::Sealing;
+            (prev, targets)
+        };
+        let mut guard = SealGateGuard { mgr: self, previous: previous_gate, armed: true };
+
+        // Await the complete trusted final read with NO std inner lock held. Any cancellation drops
+        // the guard immediately, restoring the previous gate.
+        let mut readings: Vec<Vec<(StatRead, StatRead)>> = Vec::with_capacity(normalized.len());
+        for t in &normalized {
+            let mut per_user = Vec::with_capacity(t.users.len());
+            for u in &t.users {
+                let up_name = format!("user>>>{}>>>traffic>>>uplink", u.user_tag);
+                let down_name = format!("user>>>{}>>>traffic>>>downlink", u.user_tag);
+                let up = reader.read_stat(&up_name).await;
+                let down = reader.read_stat(&down_name).await;
+                per_user.push((up, down));
+            }
+            readings.push(per_user);
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.collection_gate != CollectionGate::Sealing {
+            guard.armed = false;
+            return SealOutcome::NotSealedDefinite { reason: "seal_interrupted" };
+        }
+        let generation = self.generation.clone();
+        let mut watermark_updates: BTreeMap<WatermarkKey, i64> = BTreeMap::new();
+        let mut boundaries: Vec<SealBoundary> = Vec::new();
+        let mut planned_records: Vec<StoredRecord> = Vec::new();
+        let mut targets_disabled: Vec<String> = Vec::new();
+        let seq = inner.next_seq;
+        let mut incomplete: Option<&'static str> = None;
+        'targets: for (ti, t) in normalized.iter().enumerate() {
+            let disabled = *inner.target_policy.get(&t.target).unwrap_or(&true);
+            if disabled {
+                targets_disabled.push(t.target.clone());
+            }
+            for (ui, u) in t.users.iter().enumerate() {
+                let (up, down) = &readings[ti][ui];
+                let mut deltas = [0i64; 2];
+                for (dir, (suffix, reading)) in [("uplink", up), ("downlink", down)].into_iter().enumerate() {
+                    let full_name = format!("user>>>{}>>>traffic>>>{}", u.user_tag, suffix);
+                    let key = WatermarkKey { target: t.target.clone(), generation: generation.clone(), counter: counter_hash(&full_name) };
+                    if inner.state.frozen.contains_key(&key) {
+                        incomplete = Some("existing_frozen");
+                        break 'targets;
+                    }
+                    let existing = inner.state.watermarks.get(&key).copied();
+                    let (kind, observed, watermark, delta) = match reading {
+                        StatRead::Value(v) if *v < 0 => {
+                            incomplete = Some("counter_negative");
+                            break 'targets;
+                        }
+                        StatRead::Value(v) => {
+                            let base = existing.unwrap_or(0);
+                            if *v < base {
+                                incomplete = Some("counter_regression");
+                                break 'targets;
+                            }
+                            if existing.is_none() || *v > base {
+                                watermark_updates.insert(key.clone(), *v);
+                            }
+                            ("value", Some(*v), Some(*v), *v - base)
+                        }
+                        StatRead::Missing => {
+                            if existing.is_some() {
+                                incomplete = Some("counter_missing_after_watermark");
+                                break 'targets;
+                            }
+                            ("missing_never_established", None, None, 0)
+                        }
+                        StatRead::TransportAmbiguous(_) => {
+                            incomplete = Some("stat_read_transport_ambiguous");
+                            break 'targets;
+                        }
+                        StatRead::OtherError(_) => {
+                            incomplete = Some("stat_read_other_error");
+                            break 'targets;
+                        }
+                    };
+                    deltas[dir] = delta;
+                    boundaries.push(SealBoundary {
+                        target: t.target.clone(),
+                        generation: generation.clone(),
+                        counter_hash: key.counter,
+                        kind: kind.to_string(),
+                        observed,
+                        watermark,
+                        reporting_disabled: disabled,
+                        uid: Some(u.uid),
+                        direction: Some(suffix.to_string()),
+                    });
+                }
+                if !disabled && (deltas[0] > 0 || deltas[1] > 0) {
+                    planned_records.push(StoredRecord {
+                        id: format!("r{:012}-{:03}", seq, planned_records.len()),
+                        target: t.target.clone(),
+                        generation: generation.clone(),
+                        uid: u.uid,
+                        upload: deltas[0],
+                        download: deltas[1],
+                    });
+                }
+            }
+        }
+        if let Some(reason) = incomplete {
+            // Definite pre-write failure: actual state/bytes untouched. Guard restores prior gate
+            // (Active normally, or FrozenDegraded when retrying a degraded seal).
+            tracing::warn!(traffic_generation = %generation, reason = reason, "generation seal final read incomplete; nothing written, collection gate restored");
+            return SealOutcome::NotSealedDefinite { reason };
+        }
+        boundaries.sort_by(|a, b| (&a.target, &a.counter_hash).cmp(&(&b.target, &b.counter_hash)));
+        targets_disabled.sort();
+        let watermark_frames: Vec<WatermarkFrame> = watermark_updates
+            .iter()
+            .map(|(k, v)| WatermarkFrame { target: k.target.clone(), generation: k.generation.clone(), counter: k.counter.clone(), value: *v })
+            .collect();
+        let created_record_ids: Vec<String> = planned_records.iter().map(|r| r.id.clone()).collect();
+        let event = LedgerEvent::Seal {
+            generation: generation.clone(),
+            records: planned_records,
+            watermarks: watermark_frames,
+            boundaries,
+            targets_disabled,
+        };
+        // Pure prewrite validation on a clone. A failure here is definite and writes nothing.
+        if inner.state.clone().apply(&event).is_err() {
+            return SealOutcome::NotSealedDefinite { reason: "seal_invariant_failed" };
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(mode) = injected_seal_failure() {
+            inner.fail_next_append = Some((TestEventTag::Seal, mode));
+        }
+        let outcome = match inner.append_event(event) {
+            Ok(committed_seq) => {
+                inner.collection_gate = CollectionGate::Sealed;
+                inner.degraded_reason_kind = None;
+                inner.last_error_kind = None;
+                guard.armed = false;
+                let mut fact = inner.state.sealed.get(&generation).cloned().expect("seal fact applied");
+                fact.seal_seq = committed_seq;
+                fact.already_sealed = false;
+                debug_assert_eq!(fact.created_record_ids, created_record_ids);
+                tracing::info!(traffic_generation = %generation, seal_seq = committed_seq, created = fact.created_record_ids.len(), "traffic generation sealed durably");
+                SealOutcome::Sealed(fact)
+            }
+            Err(err) => {
+                let reason = if inner.failed_closed.is_some() { "ledger_rollback_failed" } else { "seal_persistence_indeterminate" };
+                inner.collection_gate = CollectionGate::FrozenDegraded;
+                inner.degraded_reason_kind = Some(reason);
+                guard.armed = false;
+                tracing::error!(traffic_generation = %generation, reason = reason, "generation seal persistence indeterminate; collection frozen degraded, never success: {}", err);
+                SealOutcome::IndeterminatePersistence { reason }
+            }
+        };
+        // Publish the new durable gate/result to the derived live status file before returning.
+        // The std inner lock is released first (refresh_status takes it briefly to snapshot); a
+        // derived-view I/O failure is warning-only and never changes a committed/indeterminate result.
+        drop(inner);
+        self.refresh_status();
+        outcome
+    }
+
     #[cfg(test)]
     fn inject_failure(&self, tag: TestEventTag, mode: TestFailure) {
         self.inner.lock().unwrap().fail_next_append = Some((tag, mode));
@@ -2537,6 +3214,21 @@ impl TrafficManager {
         }
         inner.fail_next_append = Some((tag, mode));
         true
+    }
+
+    /// Test-only: read committed raw ledger bytes through the lock-owning handle (Windows cannot
+    /// open a second raw reader while the exclusive lock is held). Never writes/truncates/seeks end.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn test_read_ledger_bytes(&self) -> std::io::Result<Vec<u8>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(file) = inner.file.as_mut() else {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ledger not open"));
+        };
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 }
 
@@ -2683,6 +3375,7 @@ mod tests {
                     LedgerEvent::Acked { .. } => "acked",
                     LedgerEvent::Ambiguous { .. } => "ambiguous",
                     LedgerEvent::Disposition { .. } => "disposition",
+                    LedgerEvent::Seal { .. } => "seal",
                 }
             })
             .collect()
