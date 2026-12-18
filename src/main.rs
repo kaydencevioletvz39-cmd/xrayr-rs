@@ -8,7 +8,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 use xrayr::config::PanelConfig;
 use xrayr::runtime::App;
-use xrayr::service::traffic::traffic_status_json;
+use xrayr::service::traffic::{traffic_disposition_json, traffic_status_json, DispositionRequest};
 
 pub const VERSION: &str = "0.9.7";
 pub const CODENAME: &str = "XrayR";
@@ -42,6 +42,36 @@ enum Commands {
         /// Require the durable ledger to be offline/idle; fail non-zero if an active writer holds it
         #[arg(long)]
         offline: bool,
+    },
+    /// Apply one explicit, audited human disposition to a durable ambiguous traffic batch (offline only)
+    TrafficDisposition {
+        /// verify-credited | approve-resend | write-off-loss
+        #[arg(long)]
+        action: String,
+        /// For approve-resend: confirmed-not-credited | accept-duplicate-risk
+        #[arg(long)]
+        basis: Option<String>,
+        /// Opaque target hash from traffic-status/records
+        #[arg(long)]
+        target: String,
+        /// Managed Xray generation from records
+        #[arg(long)]
+        generation: String,
+        /// Derived durable batch id from records[].batch_id
+        #[arg(long)]
+        batch_id: String,
+        /// Unique operation id; identical replay is idempotent, different payload is rejected
+        #[arg(long)]
+        operation_id: String,
+        /// Operator identity recorded in the audit frame
+        #[arg(long)]
+        operator: String,
+        /// Human reason recorded in the audit frame
+        #[arg(long)]
+        reason: String,
+        /// Evidence text (required for verify-credited and confirmed-not-credited); stored as bounded summary + sha256 only
+        #[arg(long)]
+        evidence: Option<String>,
     },
 }
 
@@ -190,6 +220,44 @@ async fn main() {
             // stderr with non-zero exit. This branch never starts App/TrafficManager or writes files.
             let config_path = PathBuf::from(cli.config.unwrap_or_else(|| "config.yml".into()));
             match traffic_status_json(&config_path, offline) {
+                Ok(text) => {
+                    use std::io::Write as _;
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = stdout.write_all(text.as_bytes());
+                    let _ = stdout.flush();
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Commands::TrafficDisposition {
+            action,
+            basis,
+            target,
+            generation,
+            batch_id,
+            operation_id,
+            operator,
+            reason,
+            evidence,
+        }) => {
+            // Offline, exclusive-ledger-lock, single-frame audited disposition. stdout only carries
+            // the deterministic JSON receipt on success; all errors go to stderr and exit non-zero.
+            let config_path = PathBuf::from(cli.config.unwrap_or_else(|| "config.yml".into()));
+            let req = DispositionRequest {
+                action,
+                basis,
+                target,
+                generation,
+                batch_id,
+                operation_id,
+                operator,
+                reason,
+                evidence,
+            };
+            match traffic_disposition_json(&config_path, &req) {
                 Ok(text) => {
                     use std::io::Write as _;
                     let mut stdout = std::io::stdout().lock();

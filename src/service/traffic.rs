@@ -39,7 +39,17 @@ pub const TRAFFIC_LEDGER_FILE: &str = "traffic-ledger.jsonl";
 pub const TRAFFIC_STATUS_FILE: &str = "traffic-status.json";
 /// Stable schema identifier for `traffic-status.json` and `xrayr traffic-status` stdout.
 pub const TRAFFIC_STATUS_SCHEMA: &str = "xrayr-traffic-status-v1";
+pub const TRAFFIC_DISPOSITION_SCHEMA: &str = "xrayr-traffic-disposition-v1";
 const LEDGER_VERSION: u32 = 1;
+/// Disposition audit frames are explicitly version 2. Existing event frames keep their v1 spelling
+/// and checksums so old ledgers/raw fixtures remain byte-for-byte compatible; new readers accept
+/// both versions, while old v1-only readers fail closed on a v2 frame without rewriting anything.
+const DISPOSITION_EVENT_VERSION: u32 = 2;
+const MAX_OPERATION_ID_CHARS: usize = 128;
+const MAX_OPERATOR_CHARS: usize = 128;
+const MAX_REASON_CHARS: usize = 512;
+const MAX_EVIDENCE_CHARS: usize = 1024;
+const MAX_EVIDENCE_SUMMARY_CHARS: usize = 256;
 
 /// Lifecycle of one durable local obligation. `InFlight` on disk after a crash is treated as
 /// `Ambiguous` on recovery (see `load_and_open`); it is never auto-sent again.
@@ -49,6 +59,13 @@ pub enum RecordState {
     InFlight,
     Acked,
     Ambiguous,
+    /// Human approved one more explicit attempt of the original ambiguous batch. Not pending and
+    /// never sent automatically more than once per approval.
+    ResendApproved,
+    /// Human verified with evidence that the ambiguous batch was actually credited upstream.
+    CreditedVerified,
+    /// Human wrote off the ambiguous batch as a loss. This never fabricates `acked`/credited.
+    LossWrittenOff,
 }
 
 impl RecordState {
@@ -58,6 +75,9 @@ impl RecordState {
             RecordState::InFlight => "in_flight",
             RecordState::Acked => "acked",
             RecordState::Ambiguous => "ambiguous",
+            RecordState::ResendApproved => "resend_approved",
+            RecordState::CreditedVerified => "credited_verified",
+            RecordState::LossWrittenOff => "loss_written_off",
         }
     }
 }
@@ -74,6 +94,9 @@ pub struct ObligationRecord {
     pub download: i64,
     pub state: RecordState,
     pub attempts: u32,
+    /// Stable identity of the first durable send batch (derived from target/generation/canonical
+    /// original record ids). `None` until the first persisted `attempt_started`.
+    pub batch_id: Option<String>,
 }
 
 /// Read-only segment of a target's in-memory byte counts; one entry per durable watermark.
@@ -129,6 +152,9 @@ pub struct StatusCounts {
     pub in_flight: u64,
     pub ambiguous: u64,
     pub acked: u64,
+    pub resend_approved: u64,
+    pub credited_verified: u64,
+    pub loss_written_off: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +181,7 @@ pub struct StatusRecord {
     pub download: i64,
     pub state: String,
     pub attempts: u32,
+    pub batch_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +198,31 @@ pub struct StatusFrozen {
     pub generation: String,
     pub counter_hash: String,
     pub reason_code: String,
+}
+
+/// Durable human disposition audit record (also persisted in v2 `disposition` frames). Only the
+/// bounded evidence summary/digest is stored; operator/reason/evidence are non-secret human input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispositionAudit {
+    pub operation_id: String,
+    /// `verify-credited`, `approve-resend` or `write-off-loss`.
+    pub action: String,
+    /// For `approve-resend`: `confirmed-not-credited` or `accept-duplicate-risk`; otherwise null.
+    pub basis: Option<String>,
+    pub target: String,
+    pub generation: String,
+    pub batch_id: String,
+    pub record_ids: Vec<String>,
+    pub operator: String,
+    pub reason: String,
+    pub evidence_sha256: Option<String>,
+    pub evidence_summary: Option<String>,
+    pub prior_state: String,
+    pub prior_attempts: u32,
+    pub new_state: String,
+    pub resulting_attempts: u32,
+    /// Whether this target still had unresolved ambiguous work after the disposition was applied.
+    pub target_still_paused: bool,
 }
 
 /// Deterministic, secret-free read-only export schema (`xrayr-traffic-status-v1`).
@@ -195,7 +247,56 @@ pub struct TrafficStatus {
     pub records: Vec<StatusRecord>,
     pub watermarks: Vec<StatusWatermark>,
     pub frozen: Vec<StatusFrozen>,
+    /// Append-only human disposition audit history, in ledger order. Additive to the v1 schema.
+    pub dispositions: Vec<DispositionAudit>,
 }
+
+/// Deterministic stdout receipt for `xrayr traffic-disposition`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispositionReceipt {
+    pub schema: String,
+    pub already_applied: bool,
+    pub operation_id: String,
+    pub action: String,
+    pub basis: Option<String>,
+    pub target: String,
+    pub generation: String,
+    pub batch_id: String,
+    pub record_ids: Vec<String>,
+    pub prior_state: String,
+    pub prior_attempts: u32,
+    pub new_state: String,
+    pub resulting_attempts: u32,
+    pub target_still_paused: bool,
+}
+
+/// Input for one offline human disposition. This is a request value, not a persisted type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispositionRequest {
+    pub action: String,
+    pub basis: Option<String>,
+    pub target: String,
+    pub generation: String,
+    pub batch_id: String,
+    pub operation_id: String,
+    pub operator: String,
+    pub reason: String,
+    pub evidence: Option<String>,
+}
+
+/// Safe stable disposition CLI error; never embeds raw ledger/HTTP errors or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrafficDispositionError {
+    pub kind: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for TrafficDispositionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.message, self.kind)
+    }
+}
+impl std::error::Error for TrafficDispositionError {}
 
 /// Safe, stable CLI error. `message` never embeds raw ledger/config/HTTP error text or secrets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +408,51 @@ enum LedgerEvent {
         record_ids: Vec<String>,
         reason: String,
     },
+    /// v2-only human disposition: audit + record terminal/approved state in one atomic frame.
+    Disposition {
+        operation_id: String,
+        action: String,
+        basis: Option<String>,
+        target: String,
+        generation: String,
+        batch_id: String,
+        record_ids: Vec<String>,
+        operator: String,
+        reason: String,
+        evidence_sha256: Option<String>,
+        evidence_summary: Option<String>,
+        prior_state: String,
+        prior_attempts: u32,
+        new_state: String,
+        resulting_attempts: u32,
+        target_still_paused: bool,
+    },
+}
+
+fn event_frame_version(event: &LedgerEvent) -> u32 {
+    match event {
+        LedgerEvent::Disposition { .. } => DISPOSITION_EVENT_VERSION,
+        _ => LEDGER_VERSION,
+    }
+}
+
+/// Stable batch identity derived only from the original durable send identity. Record ids are
+/// canonicalized by sorting; the same records resent later keep the same batch id.
+pub fn derive_batch_id(target: &str, generation: &str, record_ids: &[String]) -> String {
+    let mut ids: Vec<&str> = record_ids.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut hasher = Sha256::new();
+    hasher.update(b"xrayr-traffic-batch-v1\0");
+    hasher.update(target.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(generation.as_bytes());
+    hasher.update(b"\0");
+    for id in ids {
+        hasher.update(id.as_bytes());
+        hasher.update(b"\0");
+    }
+    hex::encode(hasher.finalize())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,15 +540,30 @@ fn now_unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ReplayState {
     records: BTreeMap<String, ObligationRecord>,
     watermarks: HashMap<WatermarkKey, i64>,
     frozen: HashMap<WatermarkKey, String>,
     paused_targets: HashSet<String>,
+    dispositions: Vec<DispositionAudit>,
+    disposition_ops: HashMap<String, usize>,
 }
 
 impl ReplayState {
+    fn recompute_paused(&mut self) {
+        self.paused_targets.clear();
+        for record in self.records.values() {
+            // Raw InFlight is unresolved too: offline disposition/replay must keep the target paused
+            // when another batch on the same target has a raw attempt with no terminal event yet.
+            // Live dispatch never calls this after AttemptStarted, so its own in-flight resend does
+            // not self-pause; healthy restart first persists that raw InFlight as explicit Ambiguous.
+            if matches!(record.state, RecordState::Ambiguous | RecordState::InFlight) {
+                self.paused_targets.insert(record.target.clone());
+            }
+        }
+    }
+
     fn apply(&mut self, event: &LedgerEvent) -> Result<(), String> {
         match event {
             LedgerEvent::Commit {
@@ -441,6 +602,7 @@ impl ReplayState {
                             download: record.download,
                             state: RecordState::Pending,
                             attempts: 0,
+                            batch_id: None,
                         },
                     );
                 }
@@ -489,13 +651,46 @@ impl ReplayState {
                 if *attempt_no == 0 || record_ids.is_empty() {
                     return Err("invalid attempt_started event".into());
                 }
+                let unique: HashSet<&String> = record_ids.iter().collect();
+                if unique.len() != record_ids.len() {
+                    return Err("attempt_started has duplicate record ids".into());
+                }
+                let first = self.records.get(&record_ids[0]).ok_or_else(|| format!("attempt for unknown record {}", record_ids[0]))?;
+                let target = first.target.clone();
+                let generation = first.generation.clone();
+                let batch_id = derive_batch_id(&target, &generation, record_ids);
                 for id in record_ids {
-                    let record = self.records.get_mut(id).ok_or_else(|| format!("attempt for unknown record {}", id))?;
-                    if record.state != RecordState::Pending {
-                        return Err(format!("attempt for record {} in state {}", id, record.state.as_str()));
+                    let record = self.records.get(id).ok_or_else(|| format!("attempt for unknown record {}", id))?;
+                    if record.target != target || record.generation != generation {
+                        return Err("attempt batch mixes targets/generations".into());
                     }
+                    match record.state {
+                        RecordState::Pending => {
+                            if *attempt_no != 1 || record.attempts != 0 {
+                                return Err(format!("pending record {} must start at attempt 1", id));
+                            }
+                            if let Some(existing) = &record.batch_id {
+                                if existing != &batch_id {
+                                    return Err("pending record batch_id mismatch".into());
+                                }
+                            }
+                        }
+                        RecordState::ResendApproved => {
+                            if record.attempts.checked_add(1) != Some(*attempt_no) {
+                                return Err(format!("resend record {} must use next attempt number", id));
+                            }
+                            if record.batch_id.as_deref() != Some(batch_id.as_str()) {
+                                return Err("resend record batch_id does not match canonical original batch".into());
+                            }
+                        }
+                        other => return Err(format!("attempt for record {} in state {}", id, other.as_str())),
+                    }
+                }
+                for id in record_ids {
+                    let record = self.records.get_mut(id).expect("validated record exists");
                     record.state = RecordState::InFlight;
                     record.attempts = *attempt_no;
+                    record.batch_id = Some(batch_id.clone());
                 }
                 Ok(())
             }
@@ -510,6 +705,7 @@ impl ReplayState {
                     }
                     record.state = RecordState::Acked;
                 }
+                self.recompute_paused();
                 Ok(())
             }
             LedgerEvent::Ambiguous { record_ids, .. } => {
@@ -522,8 +718,120 @@ impl ReplayState {
                         return Err(format!("ambiguous for record {} in state {}", id, record.state.as_str()));
                     }
                     record.state = RecordState::Ambiguous;
-                    self.paused_targets.insert(record.target.clone());
                 }
+                self.recompute_paused();
+                Ok(())
+            }
+            LedgerEvent::Disposition {
+                operation_id,
+                action,
+                basis,
+                target,
+                generation,
+                batch_id,
+                record_ids,
+                operator,
+                reason,
+                evidence_sha256,
+                evidence_summary,
+                prior_state,
+                prior_attempts,
+                new_state,
+                resulting_attempts,
+                target_still_paused,
+            } => {
+                let audit = DispositionAudit {
+                    operation_id: operation_id.clone(),
+                    action: action.clone(),
+                    basis: basis.clone(),
+                    target: target.clone(),
+                    generation: generation.clone(),
+                    batch_id: batch_id.clone(),
+                    record_ids: record_ids.clone(),
+                    operator: operator.clone(),
+                    reason: reason.clone(),
+                    evidence_sha256: evidence_sha256.clone(),
+                    evidence_summary: evidence_summary.clone(),
+                    prior_state: prior_state.clone(),
+                    prior_attempts: *prior_attempts,
+                    new_state: new_state.clone(),
+                    resulting_attempts: *resulting_attempts,
+                    target_still_paused: *target_still_paused,
+                };
+                // operation_id is the idempotency key: an identical replay is a durable no-op, any
+                // different payload with the same id is rejected without touching state.
+                if let Some(&idx) = self.disposition_ops.get(operation_id) {
+                    return if self.dispositions[idx] == audit {
+                        Ok(())
+                    } else {
+                        Err("operation_id_conflict: operation id already used with different payload".into())
+                    };
+                }
+                let expected_new = match (action.as_str(), basis.as_deref()) {
+                    ("verify-credited", None) => RecordState::CreditedVerified,
+                    ("approve-resend", Some("confirmed-not-credited" | "accept-duplicate-risk")) => RecordState::ResendApproved,
+                    ("write-off-loss", None) => RecordState::LossWrittenOff,
+                    _ => return Err("invalid disposition action/basis".into()),
+                };
+                if new_state != expected_new.as_str() || prior_state != "ambiguous" || record_ids.is_empty() {
+                    return Err("invalid disposition state fields".into());
+                }
+                let mut ids = record_ids.clone();
+                ids.sort();
+                ids.dedup();
+                if ids.len() != record_ids.len() || record_ids.windows(2).any(|w| w[0] >= w[1]) {
+                    return Err("disposition record_ids must be complete, unique and sorted".into());
+                }
+                if derive_batch_id(target, generation, record_ids) != *batch_id {
+                    return Err("disposition batch_id does not match canonical record ids".into());
+                }
+                // Whole-batch only: every record in the original durable batch must be present, no
+                // subset, no extra ids and no mixing of another batch/target/generation.
+                let bound: Vec<String> = self
+                    .records
+                    .values()
+                    .filter(|r| r.batch_id.as_deref() == Some(batch_id.as_str()))
+                    .map(|r| r.id.clone())
+                    .collect();
+                if bound != *record_ids {
+                    return Err("disposition must cover the complete original batch exactly".into());
+                }
+                let mut attempts_seen: Option<u32> = None;
+                for id in record_ids {
+                    let record = self.records.get(id).ok_or_else(|| format!("disposition for unknown record {}", id))?;
+                    if record.target != *target || record.generation != *generation {
+                        return Err("disposition target/generation does not match batch".into());
+                    }
+                    if record.state != RecordState::Ambiguous {
+                        return Err(format!("batch_not_ambiguous: record {} is {}", id, record.state.as_str()));
+                    }
+                    if let Some(a) = attempts_seen {
+                        if record.attempts != a {
+                            return Err("batch records have inconsistent attempts".into());
+                        }
+                    } else {
+                        attempts_seen = Some(record.attempts);
+                    }
+                }
+                let actual_prior = attempts_seen.unwrap_or(0);
+                if *prior_attempts != actual_prior || *resulting_attempts != actual_prior {
+                    return Err("disposition attempts fields do not match durable records".into());
+                }
+                let remaining_same_target = self
+                    .records
+                    .values()
+                    .any(|r| r.target == *target && matches!(r.state, RecordState::Ambiguous | RecordState::InFlight) && !record_ids.contains(&r.id));
+                if remaining_same_target != *target_still_paused {
+                    return Err("disposition target_still_paused does not match resulting state".into());
+                }
+                for id in record_ids {
+                    let record = self.records.get_mut(id).expect("validated disposition record exists");
+                    record.state = expected_new;
+                }
+                self.recompute_paused();
+                let idx = self.dispositions.len();
+                self.disposition_ops.insert(operation_id.clone(), idx);
+                self.dispositions.push(audit);
                 Ok(())
             }
         }
@@ -557,6 +865,7 @@ pub enum TestEventTag {
     AttemptStarted,
     Acked,
     Ambiguous,
+    Disposition,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -573,6 +882,7 @@ fn test_event_tag(event: &LedgerEvent) -> TestEventTag {
         LedgerEvent::AttemptStarted { .. } => TestEventTag::AttemptStarted,
         LedgerEvent::Acked { .. } => TestEventTag::Acked,
         LedgerEvent::Ambiguous { .. } => TestEventTag::Ambiguous,
+        LedgerEvent::Disposition { .. } => TestEventTag::Disposition,
     }
 }
 
@@ -597,10 +907,11 @@ impl Inner {
         }
         let seq = self.next_seq;
         let event_json = serde_json::to_string(&event).map_err(|e| format!("serialize ledger event failed: {}", e))?;
-        let checksum = frame_checksum(LEDGER_VERSION, seq, &event)?;
+        let version = event_frame_version(&event);
+        let checksum = frame_checksum(version, seq, &event)?;
         let line = format!(
             "{{\"v\":{},\"seq\":{},\"checksum\":\"{}\",\"event\":{}}}\n",
-            LEDGER_VERSION, seq, checksum, event_json
+            version, seq, checksum, event_json
         );
         let bytes = line.as_bytes();
         #[cfg(any(test, feature = "test-utils"))]
@@ -626,7 +937,14 @@ impl Inner {
                 file.write_all(&bytes[..cut])?;
                 return Err(std::io::Error::new(std::io::ErrorKind::Other, "injected partial ledger write"));
             }
+            #[cfg(any(test, feature = "test-utils"))]
+            if std::env::var("XRAYR_TRAFFIC_TEST_KILL_POINT").ok().as_deref() == Some("after_partial_write_before_sync") {
+                file.write_all(&bytes[..bytes.len() / 2])?;
+                test_disposition_kill_point("after_partial_write_before_sync");
+            }
             file.write_all(bytes)?;
+            #[cfg(any(test, feature = "test-utils"))]
+            test_disposition_kill_point("after_write_before_sync");
             #[cfg(any(test, feature = "test-utils"))]
             if injected == Some(TestFailure::SyncFailure) {
                 return Err(std::io::Error::new(std::io::ErrorKind::Other, "injected fsync failure"));
@@ -662,6 +980,8 @@ impl Inner {
             self.last_error_kind = Some("ledger_apply_failed");
             return Err(fatal);
         }
+        #[cfg(any(test, feature = "test-utils"))]
+        test_disposition_kill_point("after_commit");
         Ok(seq)
     }
 
@@ -690,7 +1010,7 @@ impl Inner {
 /// owner; any complete frame with bad JSON/version/checksum/sequence or an invalid state transition
 /// is corruption and leaves the file byte-for-byte untouched (the failed manager also drops its
 /// handle/lock).
-fn open_ledger_file(path: &Path) -> Result<(File, ReplayState, u64), String> {
+fn open_ledger_file(path: &Path) -> Result<(File, ParsedLedger), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create traffic ledger directory failed: {}", e))?;
@@ -727,7 +1047,7 @@ fn open_ledger_file(path: &Path) -> Result<(File, ReplayState, u64), String> {
     } else {
         let _ = file.sync_all();
     }
-    Ok((file, parsed.state, parsed.next_seq))
+    Ok((file, parsed))
 }
 
 struct ParsedLedger {
@@ -735,6 +1055,8 @@ struct ParsedLedger {
     next_seq: u64,
     committed_len: usize,
     torn_len: usize,
+    /// Record ids whose latest durable event is `attempt_started` with no terminal event yet.
+    inflight_ids: Vec<String>,
 }
 
 /// Shared pure validation/replay of ledger bytes. It never performs I/O. A trailing fragment after
@@ -765,11 +1087,14 @@ fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
             .map_err(|_| format!("traffic ledger corruption at line {}: invalid utf-8", idx + 1))?;
         let frame: Frame = serde_json::from_str(line)
             .map_err(|e| format!("traffic ledger corruption at line {}: invalid frame: {}", idx + 1, e))?;
-        if frame.v != LEDGER_VERSION {
+        if frame.v != LEDGER_VERSION && frame.v != DISPOSITION_EVENT_VERSION {
             return Err(format!(
-                "traffic ledger unsupported version {} at seq {} (expected {})",
-                frame.v, frame.seq, LEDGER_VERSION
+                "traffic ledger unsupported version {} at seq {} (supported {}/{})",
+                frame.v, frame.seq, LEDGER_VERSION, DISPOSITION_EVENT_VERSION
             ));
+        }
+        if matches!(frame.event, LedgerEvent::Disposition { .. }) && frame.v != DISPOSITION_EVENT_VERSION {
+            return Err(format!("traffic ledger disposition event requires v2 at seq {}", frame.seq));
         }
         if frame.seq != expected_seq {
             return Err(format!(
@@ -787,25 +1112,21 @@ fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
         expected_seq += 1;
     }
 
-    // Any records left in flight by a crash/restart are ambiguous forever in this slice. This is a
-    // pure in-memory view conversion: neither the writer nor the read-only status opener persists it.
-    let inflight: Vec<String> = state
+    // Return the raw replayed state. Callers decide whether to persist the health recovery
+    // (normal writer), or only map an in-memory read-only view (status CLI / disposition validation).
+    let mut inflight_ids: Vec<String> = state
         .records
         .values()
         .filter(|r| r.state == RecordState::InFlight)
         .map(|r| r.id.clone())
         .collect();
-    for id in inflight {
-        if let Some(record) = state.records.get_mut(&id) {
-            record.state = RecordState::Ambiguous;
-            state.paused_targets.insert(record.target.clone());
-        }
-    }
+    inflight_ids.sort();
     Ok(ParsedLedger {
         state,
         next_seq: expected_seq,
         committed_len,
         torn_len,
+        inflight_ids,
     })
 }
 
@@ -921,6 +1242,18 @@ fn status_from_state(
                 entry.counts.acked += 1;
                 totals.acked += 1;
             }
+            RecordState::ResendApproved => {
+                entry.counts.resend_approved += 1;
+                totals.resend_approved += 1;
+            }
+            RecordState::CreditedVerified => {
+                entry.counts.credited_verified += 1;
+                totals.credited_verified += 1;
+            }
+            RecordState::LossWrittenOff => {
+                entry.counts.loss_written_off += 1;
+                totals.loss_written_off += 1;
+            }
         }
         records.push(StatusRecord {
             id: record.id.clone(),
@@ -931,6 +1264,7 @@ fn status_from_state(
             download: record.download,
             state: record.state.as_str().to_string(),
             attempts: record.attempts,
+            batch_id: record.batch_id.clone(),
         });
     }
     records.sort_by(|a, b| a.id.cmp(&b.id));
@@ -993,6 +1327,7 @@ fn status_from_state(
         records,
         watermarks,
         frozen,
+        dispositions: state.dispositions.clone(),
     }
 }
 
@@ -1057,10 +1392,20 @@ fn open_ledger_read_only(path: &Path) -> Result<Option<ReadOnlyLedger>, TrafficS
     }
     // Lock is released here by dropping `file`; no writer or sync operation was ever issued.
     match parse_ledger_bytes(&existing) {
-        Ok(parsed) => Ok(Some(ReadOnlyLedger {
-            state: parsed.state,
-            uncommitted_tail_bytes: parsed.torn_len as u64,
-        })),
+        Ok(mut parsed) => {
+            // Read-only status view only: raw in-flight (no explicit terminal event) is displayed as
+            // effective ambiguous+paused, without appending anything.
+            for id in &parsed.inflight_ids {
+                if let Some(record) = parsed.state.records.get_mut(id) {
+                    record.state = RecordState::Ambiguous;
+                }
+            }
+            parsed.state.recompute_paused();
+            Ok(Some(ReadOnlyLedger {
+                state: parsed.state,
+                uncommitted_tail_bytes: parsed.torn_len as u64,
+            }))
+        }
         Err(raw) => {
             let kind = ledger_error_kind_from_raw(&raw);
             Err(TrafficStatusError {
@@ -1154,6 +1499,349 @@ pub fn traffic_status_json(config_path: &Path, offline: bool) -> Result<String, 
         }
         Err(err) => Err(err),
     }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn injected_disposition_failure() -> Option<TestFailure> {
+    // Test-build-only deterministic fault injection for offline disposition CLI subprocess tests.
+    // Never compiled into normal production binaries (no cargo feature test-utils).
+    match std::env::var("XRAYR_TRAFFIC_TEST_FAIL_DISPOSITION").ok().as_deref() {
+        Some("partial_write") => Some(TestFailure::PartialWrite),
+        Some("sync_failure") => Some(TestFailure::SyncFailure),
+        _ => None,
+    }
+}
+
+/// Test-build-only deterministic kill points for real offline-disposition subprocess tests. When
+/// `XRAYR_TRAFFIC_TEST_KILL_POINT` matches, write the marker and block indefinitely so the parent can
+/// TerminateProcess the child at that exact point. Not compiled into normal production binaries.
+#[cfg(any(test, feature = "test-utils"))]
+fn test_disposition_kill_point(point: &str) {
+    if std::env::var("XRAYR_TRAFFIC_TEST_KILL_POINT").ok().as_deref() != Some(point) {
+        return;
+    }
+    if let Some(marker) = std::env::var_os("XRAYR_TRAFFIC_TEST_KILL_MARKER") {
+        let _ = std::fs::write(marker, format!("{}\n", point));
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
+
+fn disp_err(kind: &'static str, message: impl Into<String>) -> TrafficDispositionError {
+    TrafficDispositionError {
+        kind,
+        message: message.into(),
+    }
+}
+
+fn normalize_human_text(
+    field: &'static str,
+    value: &str,
+    max_chars: usize,
+    required: bool,
+) -> Result<Option<String>, TrafficDispositionError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return if required {
+            Err(disp_err("invalid_parameter", format!("{} must be non-empty", field)))
+        } else {
+            Ok(None)
+        };
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(disp_err("invalid_parameter", format!("{} exceeds {} characters", field, max_chars)));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(disp_err("invalid_parameter", format!("{} must not contain control characters", field)));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn normalize_id_token(field: &'static str, value: &str) -> Result<String, TrafficDispositionError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 256 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(disp_err("invalid_parameter", format!("{} is not a valid identifier", field)));
+    }
+    Ok(trimmed.to_string())
+}
+
+struct NormalizedDisposition {
+    operation_id: String,
+    action: String,
+    basis: Option<String>,
+    target: String,
+    generation: String,
+    batch_id: String,
+    operator: String,
+    reason: String,
+    evidence_sha256: Option<String>,
+    evidence_summary: Option<String>,
+    new_state: &'static str,
+}
+
+fn normalize_disposition(req: &DispositionRequest) -> Result<NormalizedDisposition, TrafficDispositionError> {
+    let action = req.action.trim().to_string();
+    let basis = match req.basis.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => Some(b.to_string()),
+        None => None,
+    };
+    let new_state: &'static str = match (action.as_str(), basis.as_deref()) {
+        ("verify-credited", None) => "credited_verified",
+        ("approve-resend", Some("confirmed-not-credited" | "accept-duplicate-risk")) => "resend_approved",
+        ("write-off-loss", None) => "loss_written_off",
+        ("approve-resend", _) => {
+            return Err(disp_err(
+                "invalid_basis",
+                "approve-resend requires --basis confirmed-not-credited or accept-duplicate-risk",
+            ))
+        }
+        ("verify-credited" | "write-off-loss", Some(_)) => {
+            return Err(disp_err("invalid_basis", "this action does not accept --basis"))
+        }
+        _ => {
+            return Err(disp_err(
+                "invalid_action",
+                "action must be one of verify-credited, approve-resend, write-off-loss",
+            ))
+        }
+    };
+    let operation_id = normalize_id_token("operation-id", &req.operation_id)?;
+    if operation_id.chars().count() > MAX_OPERATION_ID_CHARS {
+        return Err(disp_err("invalid_parameter", format!("operation-id exceeds {} characters", MAX_OPERATION_ID_CHARS)));
+    }
+    let target = normalize_id_token("target", &req.target)?;
+    let generation = normalize_id_token("generation", &req.generation)?;
+    let batch_id = normalize_id_token("batch-id", &req.batch_id)?;
+    let operator = normalize_human_text("operator", &req.operator, MAX_OPERATOR_CHARS, true)?.expect("required");
+    let reason = normalize_human_text("reason", &req.reason, MAX_REASON_CHARS, true)?.expect("required");
+    let evidence = normalize_human_text("evidence", req.evidence.as_deref().unwrap_or(""), MAX_EVIDENCE_CHARS, false)?;
+    let evidence_sha256 = evidence.as_ref().map(|e| hex::encode(Sha256::digest(e.as_bytes())));
+    let evidence_summary = evidence.as_ref().map(|e| e.chars().take(MAX_EVIDENCE_SUMMARY_CHARS).collect::<String>());
+    let evidence_required = action == "verify-credited" || (action == "approve-resend" && basis.as_deref() == Some("confirmed-not-credited"));
+    if evidence_required && evidence.is_none() {
+        return Err(disp_err("evidence_required", "this action/basis requires non-empty --evidence"));
+    }
+    Ok(NormalizedDisposition {
+        operation_id,
+        action,
+        basis,
+        target,
+        generation,
+        batch_id,
+        operator,
+        reason,
+        evidence_sha256,
+        evidence_summary,
+        new_state,
+    })
+}
+
+fn normalized_matches_audit(norm: &NormalizedDisposition, audit: &DispositionAudit) -> bool {
+    norm.operation_id == audit.operation_id
+        && norm.action == audit.action
+        && norm.basis == audit.basis
+        && norm.target == audit.target
+        && norm.generation == audit.generation
+        && norm.batch_id == audit.batch_id
+        && norm.operator == audit.operator
+        && norm.reason == audit.reason
+        && norm.evidence_sha256 == audit.evidence_sha256
+        && norm.evidence_summary == audit.evidence_summary
+        && norm.new_state == audit.new_state
+}
+
+fn receipt_from_audit(audit: &DispositionAudit, already_applied: bool) -> DispositionReceipt {
+    DispositionReceipt {
+        schema: TRAFFIC_DISPOSITION_SCHEMA.to_string(),
+        already_applied,
+        operation_id: audit.operation_id.clone(),
+        action: audit.action.clone(),
+        basis: audit.basis.clone(),
+        target: audit.target.clone(),
+        generation: audit.generation.clone(),
+        batch_id: audit.batch_id.clone(),
+        record_ids: audit.record_ids.clone(),
+        prior_state: audit.prior_state.clone(),
+        prior_attempts: audit.prior_attempts,
+        new_state: audit.new_state.clone(),
+        resulting_attempts: audit.resulting_attempts,
+        target_still_paused: audit.target_still_paused,
+    }
+}
+
+fn render_receipt(receipt: &DispositionReceipt) -> Result<String, TrafficDispositionError> {
+    let mut text = serde_json::to_string_pretty(receipt)
+        .map_err(|_| disp_err("serialization_failed", "disposition receipt could not be serialized"))?;
+    text.push('\n');
+    Ok(text)
+}
+
+/// Offline, exclusive-lock, single-frame human disposition. It opens an existing ledger read+write
+/// without create/truncate, acquires the same exclusive OS lock, validates the raw ledger, and
+/// appends one v2 `disposition` audit frame (or returns the original receipt for an identical
+/// operation-id replay). It performs no network/background work; on any validation or append error
+/// the ledger is rolled back to its original length where possible and no success is returned.
+pub fn traffic_disposition_json(config_path: &Path, req: &DispositionRequest) -> Result<String, TrafficDispositionError> {
+    let norm = normalize_disposition(req)?;
+    let raw_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let config_dir = std::fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+    let path = config_dir.join(TRAFFIC_LEDGER_FILE);
+    let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(disp_err("ledger_not_found", "traffic ledger does not exist; disposition never creates one"))
+        }
+        Err(_) => return Err(disp_err("ledger_io_error", "traffic ledger could not be opened for offline disposition")),
+    };
+    if file.try_lock().is_err() {
+        return Err(disp_err(
+            "ledger_occupied",
+            "traffic ledger is occupied by an active writer; offline disposition is refused without waiting",
+        ));
+    }
+    let mut existing = Vec::new();
+    if file.seek(SeekFrom::Start(0)).and_then(|_| file.read_to_end(&mut existing)).is_err() {
+        return Err(disp_err("ledger_io_error", "traffic ledger could not be read for offline disposition"));
+    }
+    let parsed = match parse_ledger_bytes(&existing) {
+        Ok(parsed) => parsed,
+        Err(raw) => {
+            let kind = ledger_error_kind_from_raw(&raw);
+            return Err(disp_err(kind, "traffic ledger failed validation; no changes were made"));
+        }
+    };
+
+    if parsed.torn_len > 0 {
+        return Err(disp_err(
+            "ledger_torn_tail",
+            "traffic ledger has an uncommitted torn tail; run normal TrafficManager recovery before disposition",
+        ));
+    }
+
+    // Identical operation-id replay is a durable no-op; a different payload is a hard conflict.
+    if let Some(&idx) = parsed.state.disposition_ops.get(&norm.operation_id) {
+        let audit = parsed.state.dispositions[idx].clone();
+        if !normalized_matches_audit(&norm, &audit) {
+            return Err(disp_err("operation_id_conflict", "operation-id was already used with a different payload"));
+        }
+        return render_receipt(&receipt_from_audit(&audit, true));
+    }
+
+    let bound: Vec<String> = parsed
+        .state
+        .records
+        .values()
+        .filter(|r| r.batch_id.as_deref() == Some(norm.batch_id.as_str()))
+        .map(|r| r.id.clone())
+        .collect();
+    if bound.is_empty() {
+        return Err(disp_err("batch_not_found", "no durable send batch matches the supplied batch-id"));
+    }
+    if bound.iter().any(|id| parsed.inflight_ids.contains(id)) {
+        return Err(disp_err(
+            "recovery_required",
+            "batch only has a raw in-flight attempt without an explicit ambiguous terminal event; run a normal TrafficManager recovery first so it is durably recorded as ambiguous",
+        ));
+    }
+    if bound.iter().any(|id| {
+        parsed.state.records.get(id).map(|r| r.target != norm.target || r.generation != norm.generation).unwrap_or(true)
+    }) {
+        return Err(disp_err("batch_identity_mismatch", "target/generation do not match the durable batch identity"));
+    }
+    if derive_batch_id(&norm.target, &norm.generation, &bound) != norm.batch_id {
+        return Err(disp_err("batch_identity_mismatch", "batch-id does not derive from the complete original record set"));
+    }
+    let mut prior_attempts: Option<u32> = None;
+    for id in &bound {
+        let record = parsed.state.records.get(id).expect("bound record exists");
+        if record.state != RecordState::Ambiguous {
+            return Err(disp_err(
+                "batch_not_ambiguous",
+                format!("batch is currently {} and cannot be disposed", record.state.as_str()),
+            ));
+        }
+        if let Some(a) = prior_attempts {
+            if record.attempts != a {
+                return Err(disp_err("ledger_error", "batch records have inconsistent durable attempts"));
+            }
+        } else {
+            prior_attempts = Some(record.attempts);
+        }
+    }
+    let prior_attempts = prior_attempts.unwrap_or(0);
+    let target_still_paused = parsed
+        .state
+        .records
+        .values()
+        .any(|r| r.target == norm.target && matches!(r.state, RecordState::Ambiguous | RecordState::InFlight) && !bound.contains(&r.id));
+    let event = LedgerEvent::Disposition {
+        operation_id: norm.operation_id.clone(),
+        action: norm.action.clone(),
+        basis: norm.basis.clone(),
+        target: norm.target.clone(),
+        generation: norm.generation.clone(),
+        batch_id: norm.batch_id.clone(),
+        record_ids: bound.clone(),
+        operator: norm.operator.clone(),
+        reason: norm.reason.clone(),
+        evidence_sha256: norm.evidence_sha256.clone(),
+        evidence_summary: norm.evidence_summary.clone(),
+        prior_state: "ambiguous".to_string(),
+        prior_attempts,
+        new_state: norm.new_state.to_string(),
+        resulting_attempts: prior_attempts,
+        target_still_paused,
+    };
+    // Validate completely on a clone BEFORE writing anything; append_event then re-applies the same
+    // deterministic event after the single durable write+sync.
+    let mut simulated = parsed.state.clone();
+    if simulated.apply(&event).is_err() {
+        return Err(disp_err("disposition_rejected", "disposition failed durable ledger invariants; no changes were made"));
+    }
+    let mut inner = Inner {
+        file: Some(file),
+        state: parsed.state,
+        next_seq: parsed.next_seq,
+        frozen_dirty: false,
+        failed_closed: None,
+        last_error: None,
+        last_error_kind: None,
+        reporting_disabled: None,
+        target_labels: BTreeMap::new(),
+        auto_send_halted: None,
+        #[cfg(any(test, feature = "test-utils"))]
+        fail_next_append: None,
+    };
+    #[cfg(any(test, feature = "test-utils"))]
+    {
+        if let Some(mode) = injected_disposition_failure() {
+            inner.fail_next_append = Some((TestEventTag::Disposition, mode));
+        }
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    test_disposition_kill_point("before_commit");
+    if inner.append_event(event).is_err() {
+        return Err(disp_err(
+            "ledger_commit_failed",
+            "disposition was not durably committed; no success was acknowledged and the ledger frame was rolled back where possible",
+        ));
+    }
+    let audit = inner
+        .state
+        .dispositions
+        .iter()
+        .rev()
+        .find(|a| a.operation_id == norm.operation_id)
+        .cloned()
+        .ok_or_else(|| disp_err("ledger_error", "committed disposition audit could not be reconstructed"))?;
+    // `inner` (including the exclusive file lock) is dropped here before returning stdout.
+    drop(inner);
+    render_receipt(&receipt_from_audit(&audit, false))
 }
 
 pub struct TrafficManager {
@@ -1272,14 +1960,14 @@ impl TrafficManager {
     /// Normal runtime always uses [`TrafficManager::open`].
     pub fn open_with_generation(config_dir: &Path, generation: String) -> Self {
         let path = config_dir.join(TRAFFIC_LEDGER_FILE);
-        let (file, state, next_seq, startup_error) = match open_ledger_file(&path) {
-            Ok((file, state, next_seq)) => (Some(file), state, next_seq, None),
+        let (file, state, next_seq, startup_error, inflight_ids) = match open_ledger_file(&path) {
+            Ok((file, parsed)) => (Some(file), parsed.state, parsed.next_seq, None, parsed.inflight_ids),
             Err(err) => {
                 tracing::error!(path = %path.display(), "traffic ledger unavailable; reporting fails closed: {}", err);
-                (None, ReplayState::default(), 1, Some(err))
+                (None, ReplayState::default(), 1, Some(err), Vec::new())
             }
         };
-        let inner = Inner {
+        let mut inner = Inner {
             file,
             state,
             next_seq,
@@ -1293,6 +1981,20 @@ impl TrafficManager {
             #[cfg(any(test, feature = "test-utils"))]
             fail_next_append: None,
         };
+        // Healthy writer recovery: a durable attempt_started with no terminal event is persisted as
+        // one explicit ambiguous frame while holding the exclusive lock. That makes such a batch
+        // visible to manual disposition later without ever auto-resending it.
+        if inner.failed_closed.is_none() && !inflight_ids.is_empty() {
+            let event = LedgerEvent::Ambiguous {
+                record_ids: inflight_ids,
+                reason: "recovered_in_flight_after_restart".to_string(),
+            };
+            if let Err(err) = inner.append_event(event) {
+                tracing::error!(path = %path.display(), "traffic ledger in-flight recovery could not be persisted; reporting fails closed: {}", err);
+                inner.failed_closed = Some(err.clone());
+                inner.last_error = Some(err);
+            }
+        }
         let manager = Self {
             path,
             generation,
@@ -1634,17 +2336,50 @@ impl TrafficManager {
                 out.skipped = Some("target_paused".to_string());
                 return out;
             }
-            // The whole durable backlog for this target goes out as one batch. Multiple pending
-            // records for the same uid (e.g. a recovered backlog) are merged into that uid's single
-            // upload/download pair; every record id stays mapped to the same batch and shares its
-            // acked/ambiguous terminal event. No record is ever dropped or sent twice.
-            let ids: Vec<String> = inner
-                .state
-                .records
-                .values()
-                .filter(|r| r.target == target && r.state == RecordState::Pending)
-                .map(|r| r.id.clone())
-                .collect();
+            // Approved resends go first, one ORIGINAL batch at a time (never merged with another
+            // batch, so the derived batch_id and original record identities stay intact). Their next
+            // attempt number is prior attempts + 1. Only after all approved batches are drained do
+            // normal Pending obligations form a fresh attempt-1 batch.
+            let mut approved: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for record in inner.state.records.values() {
+                if record.target == target && record.state == RecordState::ResendApproved {
+                    let Some(batch_id) = &record.batch_id else {
+                        let err = "resend_approved record without durable batch_id".to_string();
+                        inner.last_error_kind = Some("ledger_apply_failed");
+                        out.skipped = Some("ledger_error".to_string());
+                        out.error = Some(err);
+                        return out;
+                    };
+                    approved.entry(batch_id.clone()).or_default().push(record.id.clone());
+                }
+            }
+            let (ids, attempt_no): (Vec<String>, u32) = if let Some((_batch, ids)) = approved.into_iter().next() {
+                let Some(first) = ids.first().and_then(|id| inner.state.records.get(id)) else {
+                    out.skipped = Some("no_pending".to_string());
+                    return out;
+                };
+                let Some(next_attempt) = first.attempts.checked_add(1) else {
+                    let err = "resend attempt counter overflow".to_string();
+                    inner.last_error_kind = Some("aggregate_overflow");
+                    out.skipped = Some("amount_overflow".to_string());
+                    out.error = Some(err);
+                    return out;
+                };
+                (ids, next_attempt)
+            } else {
+                // The whole durable Pending backlog for this target goes out as one fresh batch.
+                // Multiple pending records for the same uid are merged into that uid's single
+                // upload/download pair for this report; every record id maps to the same batch and
+                // shares its acked/ambiguous terminal event.
+                let ids: Vec<String> = inner
+                    .state
+                    .records
+                    .values()
+                    .filter(|r| r.target == target && r.state == RecordState::Pending)
+                    .map(|r| r.id.clone())
+                    .collect();
+                (ids, 1)
+            };
             if ids.is_empty() {
                 out.skipped = Some("no_pending".to_string());
                 return out;
@@ -1676,7 +2411,7 @@ impl TrafficManager {
                 })
                 .collect();
             let attempt = LedgerEvent::AttemptStarted {
-                attempt_no: 1,
+                attempt_no,
                 record_ids: ids.clone(),
             };
             if let Err(err) = inner.append_event(attempt) {
@@ -1947,6 +2682,7 @@ mod tests {
                     LedgerEvent::AttemptStarted { .. } => "attempt_started",
                     LedgerEvent::Acked { .. } => "acked",
                     LedgerEvent::Ambiguous { .. } => "ambiguous",
+                    LedgerEvent::Disposition { .. } => "disposition",
                 }
             })
             .collect()
@@ -3594,5 +4330,108 @@ mod tests {
             drop(mgr);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn disposition_release_requires_no_other_ambiguous_or_raw_inflight_on_same_target() {
+        let target = "a".repeat(64);
+        let other_target = "b".repeat(64);
+        let ids = vec!["r000000000001-000".to_string(), "r000000000002-000".to_string()];
+        let mut state = ReplayState::default();
+        state
+            .apply(&LedgerEvent::Commit {
+                generation: "gen".into(),
+                records: ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| StoredRecord {
+                        id: id.clone(),
+                        target: target.clone(),
+                        generation: "gen".into(),
+                        uid: 100 + i as i64,
+                        upload: 10 + i as i64,
+                        download: 20 + i as i64,
+                    })
+                    .collect(),
+                watermarks: vec![],
+                frozen: vec![],
+            })
+            .unwrap();
+        // Two independent durable explicit-ambiguous batches on the same target.
+        for id in &ids {
+            state.apply(&LedgerEvent::AttemptStarted { attempt_no: 1, record_ids: vec![id.clone()] }).unwrap();
+            state.apply(&LedgerEvent::Ambiguous { record_ids: vec![id.clone()], reason: "test".into() }).unwrap();
+        }
+        assert_eq!(state.paused_targets, HashSet::from([target.clone()]));
+        let disposition = |id: &str, op: &str, action: &str, new_state: &str, still: bool| LedgerEvent::Disposition {
+            operation_id: op.into(),
+            action: action.into(),
+            basis: if action == "approve-resend" { Some("accept-duplicate-risk".into()) } else { None },
+            target: target.clone(),
+            generation: "gen".into(),
+            batch_id: derive_batch_id(&target, "gen", &[id.to_string()]),
+            record_ids: vec![id.to_string()],
+            operator: "ops".into(),
+            reason: "test reason".into(),
+            evidence_sha256: Some("0".repeat(64)),
+            evidence_summary: Some("evidence".into()),
+            prior_state: "ambiguous".into(),
+            prior_attempts: 1,
+            new_state: new_state.into(),
+            resulting_attempts: 1,
+            target_still_paused: still,
+        };
+        // Resolving only the first of two same-target ambiguous batches must keep the target paused.
+        let wrong = disposition(&ids[0], "op-wrong", "verify-credited", "credited_verified", false);
+        assert!(state.clone().apply(&wrong).unwrap_err().contains("target_still_paused"));
+        let first = disposition(&ids[0], "op-1", "approve-resend", "resend_approved", true);
+        state.apply(&first).unwrap();
+        assert_eq!(state.records[&ids[0]].state, RecordState::ResendApproved);
+        assert_eq!(state.records[&ids[1]].state, RecordState::Ambiguous);
+        assert!(state.paused_targets.contains(&target), "approved resend must not release while another explicit ambiguous batch exists");
+        assert_eq!(state.records[&ids[0]].attempts, 1);
+        // Last unresolved explicit ambiguous batch resolves -> target released, other target never touched.
+        state
+            .apply(&LedgerEvent::Commit {
+                generation: "gen".into(),
+                records: vec![StoredRecord { id: "r000000000003-000".into(), target: other_target.clone(), generation: "gen".into(), uid: 103, upload: 1, download: 2 }],
+                watermarks: vec![],
+                frozen: vec![],
+            })
+            .unwrap();
+        state.apply(&LedgerEvent::AttemptStarted { attempt_no: 1, record_ids: vec!["r000000000003-000".into()] }).unwrap();
+        state.apply(&LedgerEvent::Ambiguous { record_ids: vec!["r000000000003-000".into()], reason: "test".into() }).unwrap();
+        let last = disposition(&ids[1], "op-2", "write-off-loss", "loss_written_off", false);
+        state.apply(&last).unwrap();
+        assert!(!state.paused_targets.contains(&target), "last explicit ambiguous batch resolved");
+        assert!(state.paused_targets.contains(&other_target), "unrelated target quarantine must stay independent");
+        assert_eq!(state.dispositions.len(), 2);
+
+        // Raw in-flight B (no explicit terminal yet) on the same target is unresolved for release
+        // purposes even while explicit-ambiguous A is being disposed. Audit flag must be true.
+        let mut raw = ReplayState::default();
+        raw.apply(&LedgerEvent::Commit {
+            generation: "gen".into(),
+            records: vec![
+                StoredRecord { id: "r000000000001-000".into(), target: target.clone(), generation: "gen".into(), uid: 1, upload: 5, download: 6 },
+                StoredRecord { id: "r000000000002-000".into(), target: target.clone(), generation: "gen".into(), uid: 2, upload: 7, download: 8 },
+            ],
+            watermarks: vec![],
+            frozen: vec![],
+        })
+        .unwrap();
+        raw.apply(&LedgerEvent::AttemptStarted { attempt_no: 1, record_ids: vec!["r000000000001-000".into()] }).unwrap();
+        raw.apply(&LedgerEvent::Ambiguous { record_ids: vec!["r000000000001-000".into()], reason: "test".into() }).unwrap();
+        // B has only AttemptStarted (raw in-flight), not an explicit ambiguous terminal.
+        raw.apply(&LedgerEvent::AttemptStarted { attempt_no: 1, record_ids: vec!["r000000000002-000".into()] }).unwrap();
+        let mut wrong_raw = raw.clone();
+        let fake_release = disposition(&ids[0], "op-raw-a", "verify-credited", "credited_verified", false);
+        assert!(wrong_raw.apply(&fake_release).unwrap_err().contains("target_still_paused"));
+        let a_true = disposition(&ids[0], "op-raw-a", "verify-credited", "credited_verified", true);
+        raw.apply(&a_true).unwrap();
+        assert_eq!(raw.records[&ids[0]].state, RecordState::CreditedVerified);
+        assert_eq!(raw.records[&ids[1]].state, RecordState::InFlight);
+        assert!(raw.paused_targets.contains(&target), "other raw in-flight batch keeps target paused");
+        assert!(raw.dispositions[0].target_still_paused);
     }
 }

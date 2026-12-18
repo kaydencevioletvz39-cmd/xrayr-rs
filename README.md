@@ -48,7 +48,7 @@ xray-core 改为**外置 `xray` 进程 + 本地 gRPC 控制**的架构：Rust �
 | 限速 | 节点 / 用户速率取小；令牌桶；自动限速状态机（WarnTimes / LimitSpeed / LimitDuration） |
 | 审计规则 | 面板规则 + 本地 `rulelist`；访问日志目标匹配；`ReportIllegal` 上报 |
 | 配置热重载 | 1 秒 mtime 轮询 + 3 秒去抖，关闭旧实例并重启 |
-| 命令行 | `xrayr [-c config] [--xray bin]`、`xrayr version`、`xrayr x25519 [-i key]`、`xrayr traffic-status -c config.yml [--offline]`（只读状态导出） |
+| 命令行 | `xrayr [-c config] [--xray bin]`、`xrayr version`、`xrayr x25519 [-i key]`、`xrayr traffic-status -c config.yml [--offline]`（只读状态导出）、`xrayr traffic-disposition -c config.yml ...`（离线单批人工处置） |
 | 运维脚本 | Linux 一键安装 / 更新 / 卸载 / 启停 / 状态 / 日志 / 开机自启 / 版本 / 脚本自升级（systemd，回退 SysV init） |
 
 ---
@@ -252,6 +252,27 @@ xrayr traffic-status -c /etc/XrayR/config.yml --offline  # 强制离线排他只
 - **`--offline`**：始终尝试以排他锁打开真实账本做只读验证；运行中被活写者占用时非零失败（stderr 提示 occupied），不读取 live 内存旁路、不写/不截断/不修复账本。停止时可离线读取；未提交的无换行尾片只在内存忽略并报告 `uncommitted_tail_bytes`（不截断）；崩溃遗留的 `in_flight` 仅在视图中映射为 `ambiguous`（不改盘）；坏完整帧 fail-closed 报错且不修改文件。无账本文件时返回空状态且绝不创建文件。
 - **输出与隐私**：成功时 stdout 只有确定性 pretty JSON 加一个换行，错误只走 stderr 并返回非零。导出仅含不透明 target/counter 哈希、代次、可读节点标签（面板类型/节点 ID/节点类型/运行中 inbound tag）、各状态记录计数与明细（uid、字节、attempts）、水位、冻结原因安全枚举及安全错误码；不导出原始 counter 名、邮箱、UUID、密码、token、API host/userinfo/query 或原始错误串。派生快照仅内存标签与账本状态的可读投影，不落任何新秘密；账本格式与 F-01 排他写者锁语义不变。
 - **验证边界**：本只读导出已在 Windows 用真实 CLI 子进程完成验收；Linux 运行验收因本轮环境仅有 Windows + Git Bash（无 WSL/Docker）未执行，Unix 上仅依据标准库 `File::try_lock` 语义与交叉编译片段，不宣称已通过 Linux 运行验收。
+
+**P0-2 最小人工处置（`traffic-disposition`，仅离线）**：不提供压缩删除、容量回收、自动推断、自动重试、协议适配、reload 或封存；不提供“全部解决/all”动作。只服务停止时运行，直接在同一排他 OS 锁下验证并追加真实账本；运行中账本被活写者占用时立即非零 `ledger_occupied`，不等待、不抢锁、不旁路；缺失/坏账/未知版本 fail-closed 且不改字节；无交互、常驻、网络、后台。`traffic-status` / `records[]` 导出每个已发送批次的稳定 `batch_id`（由原始 `target|generation|按序 record_ids` 的 SHA-256 派生，重发保持同 id）、`attempts`、以及新增状态计数 `resend_approved`/`credited_verified`/`loss_written_off` 和审计历史 `dispositions`（v1 schema 名称及既有字段保持不变，仅加字段）。
+
+```bash
+# 仅对明确持久 ambiguous 的完整原始发送批次操作；record_ids 由账本派生，不接受任意 record 列表/序号/范围/拆批。
+xrayr traffic-disposition -c /etc/XrayR/config.yml --action verify-credited --basis <不填> \
+  --target <records[].target> --generation <records[].generation> --batch-id <records[].batch_id> \
+  --operation-id <唯一操作号> --operator <操作者> --reason <原因> --evidence '<非空核销证据>'
+# approve-resend 必须且只能二选一：--basis confirmed-not-credited（必须非空 --evidence）或 --basis accept-duplicate-risk（明确接受重复风险；evidence 可选）
+xrayr traffic-disposition -c /etc/XrayR/config.yml --action approve-resend --basis accept-duplicate-risk \
+  --target <...> --generation <...> --batch-id <...> --operation-id <...> --operator <...> --reason '...'
+xrayr traffic-disposition -c /etc/XrayR/config.yml --action write-off-loss \
+  --target <...> --generation <...> --batch-id <...> --operation-id <...> --operator <...> --reason '...' [--evidence '...']
+```
+
+- **动作/终态**：`verify-credited` 要求非空 `--evidence` → `credited_verified`；`approve-resend` → `resend_approved`（不是 pending，不伪造 acked/入账）；`write-off-loss` → `loss_written_off`（不伪造 acked/入账）。`--operator`/`--reason` 必填；文本不得含控制字符，限长 operator 128 / reason 512 / evidence 1024 字符；审计仅保存 evidence 的 SHA-256 与前 256 字符安全摘要（不保存全文）；操作者文本不是秘密通道。成功 stdout 仅确定性 pretty JSON `xrayr-traffic-disposition-v1` 回执（含 `already_applied`、含完整 record_ids、新状态、attempts、`target_still_paused`），错误仅 stderr 且非零。
+- **只接受当前持久明确 Ambiguous**：Pending（无发送批次）、Acked、credited_verified/loss_written_off、resend_approved/in_flight（已批准等待/发送）以及封存/已处置均拒绝；原始账本仅有 `attempt_started` 而尚无显式 `ambiguous` 终态的记录为 raw in-flight，离线处置报 `recovery_required`，必须先正常恢复。正常健康 `TrafficManager` 获锁启动时会把这类记录**持锁追加一次显式 `ambiguous`（reason `recovered_in_flight_after_restart`）、暂停目标、绝不自动重发**，之后可按明确批次合法处置；离线只读状态仍只做内存 `ambiguous` 视图且不写盘。同一目标仍有其他未解决 Ambiguous 或 raw in-flight 时 `target_still_paused=true` 且不放行；其他目标隔离不受影响；仅最后一批解决才解除该目标暂停。`resend_approved` 自身不保持暂停，只受同目标其他未解决不明记录约束。
+- **幂等/冲突/原子提交**：每动作是一帧 v2 `disposition` 审计+记录新状态原子追加（一次 write+sync 成功才返回；失败回滚原长，原 Ambiguous/paused/字节保持）。同 `operation_id` 且全部 payload（action/basis/target/generation/batch/operator/reason/evidence 摘要等）相同 → 成功回执 `already_applied:true`，不追加；同 id 不同 payload → `operation_id_conflict`；不同 id 对已处置/已批准但未再次 Ambiguous 状态 → `batch_not_ambiguous`。再次真实发送不明后可用新显式 op-id 再批准或核销/损失。审计保存 action/basis、operator、reason、evidence 摘要、target/generation、batch_id、完整 record_ids、operation_id、原/新状态、attempts 与放行结果。不保存原始 counter/host/token/email。
+- **批准重发**：下一次正常 `TrafficManager::dispatch_pending`/`collect_and_report` 仅筛选同目标 `resend_approved` 原始批次优先发送，一次 API 单次请求（无隐式重试），金额/uid/原 record ids/batch_id 原身份不变，`attempt_no=原 attempts+1`（2、3…）。ACK → `acked`；错误/超时/断连 → 同批次 `ambiguous` 并暂停，不自动再次批准/重试。普通 Pending backlog 与批准重发分批：先清空批准重发（每原批次单独一帧，不混合不同批准批次），之后普通 Pending 才形成新的 attempt 1 批次。运行时终态写失败触发的内存 `auto_send_halted` 无 `--force`，不被离线命令清除；新 manager 正常健康重开无内存 halt。
+- **账本版本 v1/v2**：既有 commit/attempt_started/acked/ambiguous 帧仍写 v1（checksum 按实际 v），只有新 `disposition` 审计帧写 v2。新 reader 同时接受 v1/v2（并校验 disposition 必须 v2）；旧 v1-only reader 遇 v2 帧 fail-closed 不改字节。旧纯 v1 账本原字节保留为追加前缀，不做整体重写/迁移/压缩；新事件追加升级后混合可读，失败回滚原长。校验checksum/seq/版本/事件语义均失败关闭。
+- **仅测试构建的确定性故障/强杀注入**：仅 `cfg(any(test, feature = "test-utils"))` 编译，普通 release/生产 binary 不包含、不能触发。`XRAYR_TRAFFIC_TEST_FAIL_DISPOSITION=partial_write|sync_failure` 注入提交失败并验证回滚原字节；`XRAYR_TRAFFIC_TEST_KILL_POINT=before_commit|after_partial_write_before_sync|after_write_before_sync|after_commit` + `XRAYR_TRAFFIC_TEST_KILL_MARKER=<file>` 在真实 CLI 子进程精确位置写 marker 后阻塞，由父进程硬杀验证提交前/半帧/提交后恢复原子性。离线处置遇未提交 torn tail 报 `ledger_torn_tail` 不改字节，须先正常 manager 恢复丢弃 torn tail。
 
 ### 5.5 Docker
 
