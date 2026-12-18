@@ -8,6 +8,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 use xrayr::config::PanelConfig;
 use xrayr::runtime::App;
+use xrayr::service::traffic::traffic_status_json;
 
 pub const VERSION: &str = "0.9.7";
 pub const CODENAME: &str = "XrayR";
@@ -35,6 +36,12 @@ enum Commands {
         /// Input private key (base64.RawURLEncoding)
         #[arg(short = 'i', long = "input")]
         input: Option<String>,
+    },
+    /// Print a read-only, deterministic JSON snapshot of traffic accounting state (never modifies the ledger)
+    TrafficStatus {
+        /// Require the durable ledger to be offline/idle; fail non-zero if an active writer holds it
+        #[arg(long)]
+        offline: bool,
     },
 }
 
@@ -176,6 +183,23 @@ async fn main() {
             if let Err(e) = run_x25519(input.as_deref()) {
                 eprintln!("{}", e);
                 std::process::exit(1);
+            }
+        }
+        Some(Commands::TrafficStatus { offline }) => {
+            // Read-only export: stdout carries only deterministic pretty JSON + newline; errors go to
+            // stderr with non-zero exit. This branch never starts App/TrafficManager or writes files.
+            let config_path = PathBuf::from(cli.config.unwrap_or_else(|| "config.yml".into()));
+            match traffic_status_json(&config_path, offline) {
+                Ok(text) => {
+                    use std::io::Write as _;
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = stdout.write_all(text.as_bytes());
+                    let _ = stdout.flush();
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
             }
         }
         None => {

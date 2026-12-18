@@ -916,6 +916,17 @@ impl Controller {
         // one-shot report for whitelisted panel clients. There is no reset/clear path here.
         let users = self.current_users();
         let traffic_target = crate::service::traffic::target_key(&self.panel_type, &self.client_info.api_host, self.client_info.node_id);
+        // Memory-only readable labels for the derived status view; never persisted to the ledger and
+        // does not affect sending semantics.
+        app.traffic.register_target_label(
+            &traffic_target,
+            crate::service::traffic::TrafficTargetLabel {
+                panel_type: self.panel_type.clone(),
+                node_id: self.client_info.node_id,
+                node_type: self.client_info.node_type.clone(),
+                config_tag: if tag.is_empty() { None } else { Some(tag.clone()) },
+            },
+        );
         let traffic_cycle = app
             .traffic
             .collect_and_report(

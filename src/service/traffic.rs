@@ -34,6 +34,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Fixed ledger filename inside the resolved config directory. No configuration knob is added.
 pub const TRAFFIC_LEDGER_FILE: &str = "traffic-ledger.jsonl";
+/// Derived, read-only status view written atomically by the live lock-owning manager. Never read
+/// back for recovery and never written by a contender or by the read-only CLI.
+pub const TRAFFIC_STATUS_FILE: &str = "traffic-status.json";
+/// Stable schema identifier for `traffic-status.json` and `xrayr traffic-status` stdout.
+pub const TRAFFIC_STATUS_SCHEMA: &str = "xrayr-traffic-status-v1";
 const LEDGER_VERSION: u32 = 1;
 
 /// Lifecycle of one durable local obligation. `InFlight` on disk after a crash is treated as
@@ -107,6 +112,105 @@ pub struct TrafficSnapshot {
     pub frozen: Vec<FrozenCounterView>,
     pub paused_targets: Vec<String>,
 }
+
+/// In-memory-only readable labels for one opaque target hash. Never persisted to the ledger and
+/// never sourced from secrets. Offline status derives the same shape from the local config file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficTargetLabel {
+    pub panel_type: String,
+    pub node_id: i64,
+    pub node_type: String,
+    pub config_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusCounts {
+    pub pending: u64,
+    pub in_flight: u64,
+    pub ambiguous: u64,
+    pub acked: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetStatus {
+    pub target: String,
+    pub labels_known: bool,
+    pub panel_type: Option<String>,
+    pub node_id: Option<i64>,
+    pub node_type: Option<String>,
+    pub config_tag: Option<String>,
+    pub auto_send_allowed: bool,
+    pub quarantined: bool,
+    pub paused: bool,
+    pub counts: StatusCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusRecord {
+    pub id: String,
+    pub target: String,
+    pub generation: String,
+    pub uid: i64,
+    pub upload: i64,
+    pub download: i64,
+    pub state: String,
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusWatermark {
+    pub target: String,
+    pub generation: String,
+    pub counter_hash: String,
+    pub value: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusFrozen {
+    pub target: String,
+    pub generation: String,
+    pub counter_hash: String,
+    pub reason_code: String,
+}
+
+/// Deterministic, secret-free read-only export schema (`xrayr-traffic-status-v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficStatus {
+    pub schema: String,
+    pub source: String,
+    pub generation_current: Option<String>,
+    pub ledger_present: bool,
+    pub ledger_healthy: bool,
+    pub ledger_error_kind: Option<String>,
+    pub live_only_fields_available: bool,
+    pub auto_send_halted: bool,
+    pub halt_reason_kind: Option<String>,
+    pub last_error_kind: Option<String>,
+    pub reporting_disabled: bool,
+    pub reporting_disabled_known: bool,
+    pub uncommitted_tail_bytes: u64,
+    pub paused_targets: Vec<String>,
+    pub totals: StatusCounts,
+    pub targets: Vec<TargetStatus>,
+    pub records: Vec<StatusRecord>,
+    pub watermarks: Vec<StatusWatermark>,
+    pub frozen: Vec<StatusFrozen>,
+}
+
+/// Safe, stable CLI error. `message` never embeds raw ledger/config/HTTP error text or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrafficStatusError {
+    pub kind: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for TrafficStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.message, self.kind)
+    }
+}
+
+impl std::error::Error for TrafficStatusError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntervalDelta {
@@ -434,6 +538,13 @@ struct Inner {
     frozen_dirty: bool,
     failed_closed: Option<String>,
     last_error: Option<String>,
+    /// Safe, exportable classification of the most recent ledger/sampling/report error. Raw error
+    /// strings in `last_error` / `auto_send_halted` are never exported.
+    last_error_kind: Option<&'static str>,
+    /// Last cycle's `disable_upload_traffic` setting observed by `sample`, for live status only.
+    reporting_disabled: Option<bool>,
+    /// Readable labels for target hashes in this process (memory-only, never in the ledger).
+    target_labels: BTreeMap<String, TrafficTargetLabel>,
     auto_send_halted: Option<String>,
     #[cfg(any(test, feature = "test-utils"))]
     fail_next_append: Option<(TestEventTag, TestFailure)>,
@@ -532,9 +643,11 @@ impl Inner {
             };
             let msg = format!("traffic ledger append failed at seq {}: {}", seq, e);
             self.last_error = Some(msg.clone());
+            self.last_error_kind = Some("ledger_append_failed");
             if let Err(rollback_err) = rollback {
                 let fatal = format!("{}; rollback also failed: {} (fail-closed)", msg, rollback_err);
                 self.failed_closed = Some(fatal.clone());
+                self.last_error_kind = Some("ledger_rollback_failed");
                 return Err(fatal);
             }
             return Err(msg);
@@ -546,6 +659,7 @@ impl Inner {
             // guessing; a restart will replay the durable file through full validation.
             let fatal = format!("traffic ledger committed event could not be applied: {} (fail-closed)", e);
             self.failed_closed = Some(fatal.clone());
+            self.last_error_kind = Some("ledger_apply_failed");
             return Err(fatal);
         }
         Ok(seq)
@@ -600,6 +714,35 @@ fn open_ledger_file(path: &Path) -> Result<(File, ReplayState, u64), String> {
     file.seek(SeekFrom::Start(0))
         .and_then(|_| file.read_to_end(&mut existing))
         .map_err(|e| format!("read traffic ledger {} failed: {}", path.display(), e))?;
+    let parsed = parse_ledger_bytes(&existing)?;
+    if parsed.torn_len > 0 {
+        tracing::warn!(
+            path = %path.display(),
+            torn_tail_bytes = parsed.torn_len,
+            "traffic ledger: discarding uncommitted torn tail (it was never fsynced as a complete frame)"
+        );
+        file.set_len(parsed.committed_len as u64)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("traffic ledger torn-tail rollback failed: {}", e))?;
+    } else {
+        let _ = file.sync_all();
+    }
+    Ok((file, parsed.state, parsed.next_seq))
+}
+
+struct ParsedLedger {
+    state: ReplayState,
+    next_seq: u64,
+    committed_len: usize,
+    torn_len: usize,
+}
+
+/// Shared pure validation/replay of ledger bytes. It never performs I/O. A trailing fragment after
+/// the last newline is counted as uncommitted torn tail and ignored; complete frames must form a
+/// gapless checksummed sequence or validation fails. Records still `in_flight` with no terminal
+/// event are mapped to the effective `ambiguous` view + target pause in memory only (this is also
+/// what crash recovery does; it does not append a frame or alter bytes).
+fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
     let last_newline = existing.iter().rposition(|b| *b == b'\n');
     let committed_len = match last_newline {
         Some(pos) => pos + 1,
@@ -644,7 +787,8 @@ fn open_ledger_file(path: &Path) -> Result<(File, ReplayState, u64), String> {
         expected_seq += 1;
     }
 
-    // Any records left in flight by a crash/restart are ambiguous forever in this slice.
+    // Any records left in flight by a crash/restart are ambiguous forever in this slice. This is a
+    // pure in-memory view conversion: neither the writer nor the read-only status opener persists it.
     let inflight: Vec<String> = state
         .records
         .values()
@@ -657,20 +801,359 @@ fn open_ledger_file(path: &Path) -> Result<(File, ReplayState, u64), String> {
             state.paused_targets.insert(record.target.clone());
         }
     }
+    Ok(ParsedLedger {
+        state,
+        next_seq: expected_seq,
+        committed_len,
+        torn_len,
+    })
+}
 
-    if torn_len > 0 {
-        tracing::warn!(
-            path = %path.display(),
-            torn_tail_bytes = torn_len,
-            "traffic ledger: discarding uncommitted torn tail (it was never fsynced as a complete frame)"
-        );
-        file.set_len(committed_len as u64)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| format!("traffic ledger torn-tail rollback failed: {}", e))?;
+fn ledger_error_kind_from_raw(raw: &str) -> &'static str {
+    if raw.contains("locked by another writer") {
+        "ledger_occupied"
+    } else if raw.contains("rollback also failed") {
+        "ledger_rollback_failed"
+    } else if raw.contains("could not be applied") {
+        "ledger_apply_failed"
+    } else if raw.contains("checksum mismatch") {
+        "ledger_checksum_mismatch"
+    } else if raw.contains("sequence gap") {
+        "ledger_sequence_gap"
+    } else if raw.contains("unsupported version") {
+        "ledger_unsupported_version"
+    } else if raw.contains("torn-tail rollback failed") {
+        "ledger_truncate_failed"
+    } else if raw.contains("corruption") || raw.contains("invalid event") {
+        "ledger_corrupt_frame"
     } else {
-        let _ = file.sync_all();
+        "ledger_error"
     }
-    Ok((file, state, expected_seq))
+}
+
+/// Map the three internal frozen reasons to fixed, secret-free export codes.
+fn frozen_reason_code(raw: &str) -> &'static str {
+    if raw.contains("negative value") {
+        "counter_negative"
+    } else if raw.contains("below persisted watermark") {
+        "counter_regression"
+    } else if raw.contains("missing after persisted watermark") {
+        "counter_missing_after_watermark"
+    } else {
+        "counter_anomaly_unknown"
+    }
+}
+
+fn target_status_entry<'a>(
+    targets: &'a mut BTreeMap<String, TargetStatus>,
+    labels: &BTreeMap<String, TrafficTargetLabel>,
+    target: &str,
+) -> &'a mut TargetStatus {
+    targets.entry(target.to_string()).or_insert_with(|| match labels.get(target) {
+        Some(label) => TargetStatus {
+            target: target.to_string(),
+            labels_known: true,
+            panel_type: Some(label.panel_type.clone()),
+            node_id: Some(label.node_id),
+            node_type: Some(label.node_type.clone()),
+            config_tag: label.config_tag.clone(),
+            auto_send_allowed: is_auto_send_panel(&label.panel_type),
+            quarantined: false,
+            paused: false,
+            counts: StatusCounts::default(),
+        },
+        None => TargetStatus {
+            target: target.to_string(),
+            labels_known: false,
+            panel_type: None,
+            node_id: None,
+            node_type: None,
+            config_tag: None,
+            auto_send_allowed: false,
+            quarantined: false,
+            paused: false,
+            counts: StatusCounts::default(),
+        },
+    })
+}
+
+/// Build the deterministic, secret-free status value from a replayed/effective state plus
+/// manager-only facts. All arrays are explicitly sorted; no timestamps, PIDs or map-iteration order
+/// are included.
+#[allow(clippy::too_many_arguments)]
+fn status_from_state(
+    source: &str,
+    generation_current: Option<String>,
+    ledger_present: bool,
+    ledger_healthy: bool,
+    ledger_error_kind: Option<&'static str>,
+    live_only_fields_available: bool,
+    auto_send_halted: bool,
+    halt_reason_kind: Option<&'static str>,
+    last_error_kind: Option<&'static str>,
+    reporting_disabled: Option<bool>,
+    uncommitted_tail_bytes: u64,
+    state: &ReplayState,
+    labels: &BTreeMap<String, TrafficTargetLabel>,
+) -> TrafficStatus {
+    let mut targets: BTreeMap<String, TargetStatus> = BTreeMap::new();
+    for target in labels.keys() {
+        target_status_entry(&mut targets, labels, target);
+    }
+    let mut totals = StatusCounts::default();
+    let mut records: Vec<StatusRecord> = Vec::with_capacity(state.records.len());
+    for record in state.records.values() {
+        let entry = target_status_entry(&mut targets, labels, &record.target);
+        match record.state {
+            RecordState::Pending => {
+                entry.counts.pending += 1;
+                totals.pending += 1;
+            }
+            RecordState::InFlight => {
+                entry.counts.in_flight += 1;
+                totals.in_flight += 1;
+            }
+            RecordState::Ambiguous => {
+                entry.counts.ambiguous += 1;
+                totals.ambiguous += 1;
+            }
+            RecordState::Acked => {
+                entry.counts.acked += 1;
+                totals.acked += 1;
+            }
+        }
+        records.push(StatusRecord {
+            id: record.id.clone(),
+            target: record.target.clone(),
+            generation: record.generation.clone(),
+            uid: record.uid,
+            upload: record.upload,
+            download: record.download,
+            state: record.state.as_str().to_string(),
+            attempts: record.attempts,
+        });
+    }
+    records.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut watermarks: Vec<StatusWatermark> = state
+        .watermarks
+        .iter()
+        .map(|(key, value)| StatusWatermark {
+            target: key.target.clone(),
+            generation: key.generation.clone(),
+            counter_hash: key.counter.clone(),
+            value: *value,
+        })
+        .collect();
+    watermarks.sort_by(|a, b| (&a.target, &a.generation, &a.counter_hash).cmp(&(&b.target, &b.generation, &b.counter_hash)));
+    for mark in &watermarks {
+        target_status_entry(&mut targets, labels, &mark.target);
+    }
+
+    let mut frozen: Vec<StatusFrozen> = state
+        .frozen
+        .iter()
+        .map(|(key, reason)| StatusFrozen {
+            target: key.target.clone(),
+            generation: key.generation.clone(),
+            counter_hash: key.counter.clone(),
+            reason_code: frozen_reason_code(reason).to_string(),
+        })
+        .collect();
+    frozen.sort_by(|a, b| (&a.target, &a.generation, &a.counter_hash).cmp(&(&b.target, &b.generation, &b.counter_hash)));
+    for mark in &frozen {
+        target_status_entry(&mut targets, labels, &mark.target);
+    }
+
+    let mut paused_targets: Vec<String> = state.paused_targets.iter().cloned().collect();
+    paused_targets.sort();
+    for target in &paused_targets {
+        let entry = target_status_entry(&mut targets, labels, target);
+        entry.paused = true;
+        entry.quarantined = true;
+    }
+
+    TrafficStatus {
+        schema: TRAFFIC_STATUS_SCHEMA.to_string(),
+        source: source.to_string(),
+        generation_current,
+        ledger_present,
+        ledger_healthy,
+        ledger_error_kind: ledger_error_kind.map(str::to_string),
+        live_only_fields_available,
+        auto_send_halted,
+        halt_reason_kind: halt_reason_kind.map(str::to_string),
+        last_error_kind: last_error_kind.map(str::to_string),
+        reporting_disabled: reporting_disabled.unwrap_or(false),
+        reporting_disabled_known: reporting_disabled.is_some(),
+        uncommitted_tail_bytes,
+        paused_targets,
+        totals,
+        targets: targets.into_values().collect(),
+        records,
+        watermarks,
+        frozen,
+    }
+}
+
+fn render_status(status: &TrafficStatus) -> Result<String, TrafficStatusError> {
+    let mut text = serde_json::to_string_pretty(status).map_err(|_| TrafficStatusError {
+        kind: "status_serialization_failed",
+        message: "traffic status could not be serialized".to_string(),
+    })?;
+    text.push('\n');
+    Ok(text)
+}
+
+fn write_status_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_file_name(format!("{}.tmp", TRAFFIC_STATUS_FILE));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        // Never leak a half-written derived temp file. This function is only called while holding
+        // the manager's dedicated status-writer lock, so no concurrent writer owns this temp path.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+struct ReadOnlyLedger {
+    state: ReplayState,
+    uncommitted_tail_bytes: u64,
+}
+
+/// Strictly read-only offline reader. It opens an existing ledger without create/truncate, acquires
+/// the same exclusive OS lock as a writer (so a live writer wins and this returns `ledger_occupied`
+/// before reading), reads/validates through its handle, and never writes, truncates, syncs or
+/// repairs anything. A missing file is `Ok(None)` and is never created.
+fn open_ledger_read_only(path: &Path) -> Result<Option<ReadOnlyLedger>, TrafficStatusError> {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(TrafficStatusError {
+                kind: "ledger_io_error",
+                message: "traffic ledger could not be opened for read-only status".to_string(),
+            })
+        }
+    };
+    if file.try_lock().is_err() {
+        return Err(TrafficStatusError {
+            kind: "ledger_occupied",
+            message: "traffic ledger is occupied by an active writer".to_string(),
+        });
+    }
+    let mut existing = Vec::new();
+    if file.seek(SeekFrom::Start(0)).and_then(|_| file.read_to_end(&mut existing)).is_err() {
+        return Err(TrafficStatusError {
+            kind: "ledger_io_error",
+            message: "traffic ledger could not be read for read-only status".to_string(),
+        });
+    }
+    // Lock is released here by dropping `file`; no writer or sync operation was ever issued.
+    match parse_ledger_bytes(&existing) {
+        Ok(parsed) => Ok(Some(ReadOnlyLedger {
+            state: parsed.state,
+            uncommitted_tail_bytes: parsed.torn_len as u64,
+        })),
+        Err(raw) => {
+            let kind = ledger_error_kind_from_raw(&raw);
+            Err(TrafficStatusError {
+                kind,
+                message: "traffic ledger failed validation".to_string(),
+            })
+        }
+    }
+}
+
+/// Offline readable labels come from the local config only (panel type, numeric node id, node type).
+/// Config parse failure simply yields no labels; it never fails status export and never writes.
+fn config_target_labels(config_path: &Path) -> BTreeMap<String, TrafficTargetLabel> {
+    let mut labels = BTreeMap::new();
+    if let Ok(cfg) = crate::config::PanelConfig::load(config_path) {
+        for node in &cfg.nodes {
+            let id = target_key(&node.panel_type, &node.api_config.api_host, node.api_config.node_id);
+            labels.insert(
+                id,
+                TrafficTargetLabel {
+                    panel_type: node.panel_type.clone(),
+                    node_id: node.api_config.node_id,
+                    node_type: node.api_config.node_type.clone(),
+                    config_tag: None,
+                },
+            );
+        }
+    }
+    labels
+}
+
+fn live_snapshot_unavailable() -> TrafficStatusError {
+    TrafficStatusError {
+        kind: "live_snapshot_unavailable",
+        message: "traffic ledger is occupied by an active writer; live status snapshot is unavailable".to_string(),
+    }
+}
+
+/// Read-only `xrayr traffic-status` backend. Returns deterministic pretty JSON plus one trailing
+/// newline for stdout. Never writes the ledger or the status file.
+///
+/// * Default: if no writer holds the ledger, read the durable ledger offline under its exclusive
+///   lock; if an active writer holds it, return a validated live manager snapshot instead.
+/// * `offline=true`: always require the exclusive ledger lock; an active writer is a non-zero error.
+pub fn traffic_status_json(config_path: &Path, offline: bool) -> Result<String, TrafficStatusError> {
+    let raw_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let config_dir = std::fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+    let ledger_path = config_dir.join(TRAFFIC_LEDGER_FILE);
+    match open_ledger_read_only(&ledger_path) {
+        Ok(maybe) => {
+            let labels = config_target_labels(config_path);
+            let (state, tail, present) = match maybe {
+                Some(ro) => (ro.state, ro.uncommitted_tail_bytes, true),
+                None => (ReplayState::default(), 0, false),
+            };
+            let status = status_from_state(
+                "offline_read_only",
+                None,
+                present,
+                true,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+                tail,
+                &state,
+                &labels,
+            );
+            render_status(&status)
+        }
+        Err(err) if err.kind == "ledger_occupied" => {
+            if offline {
+                return Err(TrafficStatusError {
+                    kind: "ledger_occupied",
+                    message: "traffic ledger is occupied by an active writer; offline read-only status is unavailable".to_string(),
+                });
+            }
+            let status_path = config_dir.join(TRAFFIC_STATUS_FILE);
+            let text = std::fs::read_to_string(&status_path).map_err(|_| live_snapshot_unavailable())?;
+            let status: TrafficStatus = serde_json::from_str(&text).map_err(|_| live_snapshot_unavailable())?;
+            if status.schema != TRAFFIC_STATUS_SCHEMA || status.source != "live_manager_snapshot" {
+                return Err(live_snapshot_unavailable());
+            }
+            render_status(&status)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub struct TrafficManager {
@@ -678,6 +1161,9 @@ pub struct TrafficManager {
     generation: String,
     inner: Mutex<Inner>,
     cycle_lock: tokio::sync::Mutex<()>,
+    /// Serializes the whole derived-status refresh (snapshot -> render -> temp write/sync -> rename).
+    /// Never held while mutating the ledger; inner is only borrowed briefly inside `status()`.
+    status_write_lock: Mutex<()>,
 }
 
 fn short_counter(counter: &str) -> &str {
@@ -702,6 +1188,7 @@ fn evaluate_direction(
     state: &mut ReplayState,
     planned: &mut BTreeMap<WatermarkKey, i64>,
     warnings: &mut Vec<String>,
+    last_error_kind: &mut Option<&'static str>,
 ) -> Option<DirectionDelta> {
     if state.frozen.contains_key(key) {
         return None;
@@ -721,12 +1208,14 @@ fn evaluate_direction(
     };
     match reading {
         StatRead::Value(value) if *value < 0 => {
+            *last_error_kind = Some("counter_negative");
             freeze(&mut state.frozen, warnings, "counter_anomaly: negative value");
             None
         }
         StatRead::Value(value) => {
             let base = existing.unwrap_or(0);
             if *value < base {
+                *last_error_kind = Some("counter_regression");
                 freeze(&mut state.frozen, warnings, "counter_anomaly: value below persisted watermark");
                 return None;
             }
@@ -738,6 +1227,7 @@ fn evaluate_direction(
         }
         StatRead::Missing => {
             if existing.is_some() {
+                *last_error_kind = Some("counter_missing_after_watermark");
                 freeze(&mut state.frozen, warnings, "counter_anomaly: missing after persisted watermark");
                 None
             } else {
@@ -746,6 +1236,7 @@ fn evaluate_direction(
             }
         }
         StatRead::TransportAmbiguous(_) => {
+            *last_error_kind = Some("stat_read_transport_ambiguous");
             let msg = format!(
                 "traffic read transport-ambiguous target={} generation={} counter={}; watermark kept, nothing sent, will retry",
                 key.target,
@@ -757,6 +1248,7 @@ fn evaluate_direction(
             None
         }
         StatRead::OtherError(_) => {
+            *last_error_kind = Some("stat_read_other_error");
             let msg = format!(
                 "traffic read other-error target={} generation={} counter={}; watermark kept, nothing sent, will retry",
                 key.target,
@@ -794,24 +1286,101 @@ impl TrafficManager {
             frozen_dirty: false,
             failed_closed: startup_error.clone(),
             last_error: startup_error,
+            last_error_kind: None,
+            reporting_disabled: None,
+            target_labels: BTreeMap::new(),
             auto_send_halted: None,
             #[cfg(any(test, feature = "test-utils"))]
             fail_next_append: None,
         };
-        Self {
+        let manager = Self {
             path,
             generation,
             inner: Mutex::new(inner),
             cycle_lock: tokio::sync::Mutex::new(()),
-        }
+            status_write_lock: Mutex::new(()),
+        };
+        // Initial derived status view (only possible when we actually own the ledger lock).
+        manager.refresh_status();
+        manager
     }
 
     pub fn ledger_path(&self) -> PathBuf {
         self.path.clone()
     }
 
+    /// Derived read-only status view path (`config_dir/traffic-status.json`). Never a recovery input.
+    pub fn status_path(&self) -> PathBuf {
+        self.path.with_file_name(TRAFFIC_STATUS_FILE)
+    }
+
     pub fn generation(&self) -> &str {
         &self.generation
+    }
+
+    /// Deterministic, secret-free live status view for this manager. Pure read: does not write the
+    /// ledger, status file, or mutate any record/watermark/error state.
+    pub fn status(&self) -> TrafficStatus {
+        let inner = self.inner.lock().unwrap();
+        let halted = inner.auto_send_halted.is_some();
+        status_from_state(
+            "live_manager_snapshot",
+            Some(self.generation.clone()),
+            inner.file.is_some(),
+            inner.file.is_some() && inner.failed_closed.is_none(),
+            inner.failed_closed.as_deref().map(ledger_error_kind_from_raw),
+            true,
+            halted,
+            if halted { Some("terminal_state_persist_failed") } else { None },
+            inner.last_error_kind,
+            inner.reporting_disabled,
+            0,
+            &inner.state,
+            &inner.target_labels,
+        )
+    }
+
+    /// Synchronously refresh the derived status file after state changes. Only a manager that
+    /// actually owns the ledger lock (`file.is_some()`) may write it; a lock contender is fail-closed
+    /// and never touches the status file. Failures are surfaced as a warning only and never alter
+    /// ledger/send behaviour.
+    ///
+    /// Concurrency: a dedicated writer lock serializes the entire sequence
+    /// `status() -> render -> write temp -> sync -> rename`. Writers release `inner` before calling
+    /// here, so any update is visible to the next refresh that acquires this lock; the last refresh
+    /// to finish therefore always publishes a snapshot containing every update that happened before
+    /// its `status()` read (updates that happen later have their own refresh queued behind it).
+    /// `inner` is never held across status-file I/O.
+    fn refresh_status(&self) {
+        let _status_writer = self.status_write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let status = self.status();
+        if !status.ledger_present {
+            // Only the manager holding the real ledger handle may publish a derived view.
+            return;
+        }
+        let text = match render_status(&status) {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::warn!("traffic status snapshot could not be rendered (derived view only): {}", e.kind);
+                return;
+            }
+        };
+        if let Err(e) = write_status_atomic(&self.status_path(), &text) {
+            tracing::warn!(
+                error_kind = ?e.kind(),
+                "traffic status snapshot write failed (derived view only; ledger and sending are unaffected)"
+            );
+        }
+    }
+
+    /// Register memory-only readable labels for a target hash. Never persisted to the ledger and
+    /// never changes sending/quarantine semantics; refreshes the derived live status view.
+    pub fn register_target_label(&self, target: &str, label: TrafficTargetLabel) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.target_labels.insert(target.to_string(), label);
+        }
+        self.refresh_status();
     }
 
     pub fn is_paused(&self, target: &str) -> bool {
@@ -870,9 +1439,18 @@ impl TrafficManager {
     /// watermarks are committed together in exactly one checksummed frame. `disabled` (the
     /// `disable_upload_traffic` switch) keeps advancing watermarks but creates no obligations.
     pub fn sample(&self, target: &str, users: &[SampledUser], disabled: bool) -> SampleOutcome {
+        let out = self.sample_inner(target, users, disabled);
+        // Derived read-only view is refreshed synchronously after every sample attempt that changed
+        // state (or recorded a sampling error). It is not part of the ledger transaction.
+        self.refresh_status();
+        out
+    }
+
+    fn sample_inner(&self, target: &str, users: &[SampledUser], disabled: bool) -> SampleOutcome {
         let mut out = SampleOutcome::default();
         let generation = self.generation.clone();
         let mut inner = self.inner.lock().unwrap();
+        inner.reporting_disabled = Some(disabled);
         if let Some(err) = inner.failed_closed.clone() {
             out.ledger_error = Some(err);
             return out;
@@ -881,6 +1459,7 @@ impl TrafficManager {
         let mut planned_records: Vec<(i64, i64, i64)> = Vec::new();
         let mut interval_candidates: Vec<IntervalDelta> = Vec::new();
         let frozen_before = inner.state.frozen.len();
+        let mut read_error_kind: Option<&'static str> = None;
 
         for user in users {
             let up_name = format!("user>>>{}>>>traffic>>>uplink", user.user_tag);
@@ -901,6 +1480,7 @@ impl TrafficManager {
                 &mut inner.state,
                 &mut planned_watermarks,
                 &mut out.warnings,
+                &mut read_error_kind,
             );
             let down_delta = evaluate_direction(
                 &down_key,
@@ -908,6 +1488,7 @@ impl TrafficManager {
                 &mut inner.state,
                 &mut planned_watermarks,
                 &mut out.warnings,
+                &mut read_error_kind,
             );
             let record_up = up_delta.as_ref().map(|d| d.delta).unwrap_or(0);
             let record_down = down_delta.as_ref().map(|d| d.delta).unwrap_or(0);
@@ -935,6 +1516,7 @@ impl TrafficManager {
         if planned_records.is_empty() && planned_watermarks.is_empty() && !frozen_dirty {
             // Known-zero intervals whose watermarks are already durable are still reportable to the
             // auto-speed-limit consumer; no ledger frame is needed because nothing changed.
+            inner.last_error_kind = read_error_kind;
             out.interval_deltas = interval_candidates;
             return out;
         }
@@ -984,6 +1566,7 @@ impl TrafficManager {
         match inner.append_event(event) {
             Ok(committed_seq) => {
                 inner.frozen_dirty = false;
+                inner.last_error_kind = read_error_kind;
                 out.committed_seq = Some(committed_seq);
                 out.created = stored_records
                     .iter()
@@ -1004,6 +1587,21 @@ impl TrafficManager {
     /// `attempt_started` frame is written before the single network call; terminal state is appended
     /// afterwards. No retry is ever performed here.
     pub async fn dispatch_pending(
+        &self,
+        api: &Arc<dyn Api>,
+        target: &str,
+        panel_type: &str,
+        users: &[UserInfo],
+        disabled: bool,
+    ) -> DispatchOutcome {
+        let out = self.dispatch_pending_inner(api, target, panel_type, users, disabled).await;
+        // Derived read-only view refresh after terminal/skip changes. Transient in_flight state is
+        // refreshed separately immediately after attempt_started becomes durable (before the await).
+        self.refresh_status();
+        out
+    }
+
+    async fn dispatch_pending_inner(
         &self,
         api: &Arc<dyn Api>,
         target: &str,
@@ -1059,6 +1657,7 @@ impl TrafficManager {
                     (entry.0.checked_add(record.upload), entry.1.checked_add(record.download))
                 else {
                     let err = format!("aggregate pending traffic for uid {} overflows int64", record.uid);
+                    inner.last_error_kind = Some("aggregate_overflow");
                     tracing::error!(traffic_target = %target, "{}; nothing sent", err);
                     out.skipped = Some("amount_overflow".to_string());
                     out.error = Some(err);
@@ -1090,6 +1689,9 @@ impl TrafficManager {
             (ids, batch)
         };
 
+        // attempt_started is durable and records are in_flight; publish that derived view before the
+        // single network await so live status can show the transient in-flight state.
+        self.refresh_status();
         // Exactly one network call. Never retried here, and the client's report_user_traffic uses
         // Http::send_once so there is no hidden transport retry either.
         let result = api.report_user_traffic(&batch).await;
@@ -1107,6 +1709,7 @@ impl TrafficManager {
                 }
                 Err(err) => {
                     inner.mark_ambiguous_in_memory(&ids);
+                    inner.last_error_kind = Some("terminal_state_persist_failed");
                     let halted = format!("panel ACK received but terminal state could not be persisted: {}", err);
                     if inner.auto_send_halted.is_none() {
                         inner.auto_send_halted = Some(halted.clone());
@@ -1123,6 +1726,7 @@ impl TrafficManager {
                 };
                 match inner.append_event(ambiguous) {
                     Ok(_) => {
+                        inner.last_error_kind = Some("report_outcome_ambiguous");
                         tracing::warn!(
                             traffic_target = %target,
                             panel_type = panel_type,
@@ -1133,6 +1737,7 @@ impl TrafficManager {
                     }
                     Err(persist_err) => {
                         inner.mark_ambiguous_in_memory(&ids);
+                        inner.last_error_kind = Some("terminal_state_persist_failed");
                         let halted = format!("traffic report failed ({}) and ambiguous state could not be persisted ({})", err, persist_err);
                         if inner.auto_send_halted.is_none() {
                             inner.auto_send_halted = Some(halted.clone());
@@ -2646,5 +3251,348 @@ mod tests {
         assert!(status.success(), "sleeper helper should exit cleanly: {:?}", status);
         drop(successor);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn live_mtime(mgr: &TrafficManager) -> std::time::SystemTime {
+        let inner = mgr.inner.lock().unwrap();
+        inner.file.as_ref().unwrap().metadata().unwrap().modified().unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_status_file_is_deterministic_secret_free_and_export_is_strictly_read_only() {
+        let dir = test_dir("status-readonly");
+        let mgr = Arc::new(TrafficManager::open_with_generation(&dir, "gen-status".to_string()));
+        let initial = mgr.status();
+        assert_eq!(initial.schema, TRAFFIC_STATUS_SCHEMA);
+        assert_eq!(initial.source, "live_manager_snapshot");
+        assert!(initial.ledger_present && initial.ledger_healthy && initial.live_only_fields_available);
+        assert_eq!(initial.generation_current.as_deref(), Some("gen-status"));
+        assert!(!initial.reporting_disabled_known);
+        assert!(mgr.status_path().exists(), "lock owner must publish initial derived status");
+
+        mgr.register_target_label(
+            TARGET_A,
+            TrafficTargetLabel {
+                panel_type: "SSpanel".to_string(),
+                node_id: 41,
+                node_type: "V2ray".to_string(),
+                config_tag: Some("safe-inbound-tag".to_string()),
+            },
+        );
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let first = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert_eq!(first.created.len(), 1);
+        let acked = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &[ui(1, "u@example.test")], false).await;
+        assert_eq!(acked.acked_ids.len(), 1);
+        // Negative anomaly is persisted together with a valid down obligation; it is a pending record
+        // and a frozen up counter in the derived status.
+        let negative_tag = "SSpanel_127.0.0.1_443|u2@example.test|2";
+        let second = mgr.sample(TARGET_A, &[vals(2, negative_tag, -5, 10)], false);
+        assert_eq!(second.created.len(), 1);
+        assert_eq!(second.created[0].state, RecordState::Pending);
+
+        mgr.register_target_label(
+            TARGET_B,
+            TrafficTargetLabel {
+                panel_type: "PMpanel".to_string(),
+                node_id: 42,
+                node_type: "Trojan".to_string(),
+                config_tag: Some("safe-pm-tag".to_string()),
+            },
+        );
+        let bad = FakeApi::failing("RAW_SECRET_REQWEST_ERROR https://alice:RAW_SECRET_PASS@internal.example?token=RAW_SECRET_TOKEN");
+        let bad_api: Arc<dyn Api> = bad.clone();
+        let amb_tag = "PMpanel_127.0.0.1_443|u3@example.test|3";
+        assert_eq!(mgr.sample(TARGET_B, &[vals(3, amb_tag, 300, 400)], false).created.len(), 1);
+        let amb = mgr.dispatch_pending(&bad_api, TARGET_B, "PMpanel", &[ui(3, "u3@example.test")], false).await;
+        assert_eq!(amb.ambiguous_ids.len(), 1);
+
+        let before = mgr.status();
+        assert_eq!(before.totals.pending, 1);
+        assert_eq!(before.totals.in_flight, 0);
+        assert_eq!(before.totals.ambiguous, 1);
+        assert_eq!(before.totals.acked, 1);
+        assert_eq!(before.paused_targets, vec![TARGET_B.to_string()]);
+        assert_eq!(before.frozen.len(), 1);
+        assert_eq!(before.frozen[0].reason_code, "counter_negative");
+        assert_eq!(before.last_error_kind.as_deref(), Some("report_outcome_ambiguous"));
+        assert!(!before.auto_send_halted);
+        assert!(before.halt_reason_kind.is_none());
+        assert!(before.reporting_disabled_known && !before.reporting_disabled);
+        let target_a = before.targets.iter().find(|t| t.target == TARGET_A).unwrap();
+        assert!(target_a.labels_known && target_a.auto_send_allowed);
+        assert_eq!(target_a.panel_type.as_deref(), Some("SSpanel"));
+        assert_eq!(target_a.node_id, Some(41));
+        assert_eq!(target_a.config_tag.as_deref(), Some("safe-inbound-tag"));
+        assert_eq!(target_a.counts.acked, 1);
+        assert_eq!(target_a.counts.pending, 1);
+        let target_b = before.targets.iter().find(|t| t.target == TARGET_B).unwrap();
+        assert!(target_b.paused && target_b.quarantined && target_b.auto_send_allowed);
+        assert_eq!(target_b.counts.ambiguous, 1);
+
+        let ledger_before = live_bytes(&mgr);
+        let ledger_hash_before = hex::encode(Sha256::digest(&ledger_before));
+        let ledger_mtime_before = live_mtime(&mgr);
+        let status_before = std::fs::read(mgr.status_path()).unwrap();
+        let snapshot_before = mgr.snapshot();
+        let calls_before = fake.calls() + bad.calls();
+        let config_path = dir.join("config.yml"); // live default must not need to parse config
+
+        let out1 = traffic_status_json(&config_path, false).expect("live default status");
+        let out2 = traffic_status_json(&config_path, false).expect("live default status again");
+        assert_eq!(out1.as_bytes(), out2.as_bytes(), "repeated live export must be byte-identical");
+        assert!(out1.ends_with('\n'));
+        let parsed: TrafficStatus = serde_json::from_str(&out1).unwrap();
+        assert_eq!(parsed, before);
+        assert_eq!(parsed.source, "live_manager_snapshot");
+
+        // --offline while the manager holds the writer lock: fail closed at try_lock, no mutation.
+        let offline_err = traffic_status_json(&config_path, true).expect_err("offline must be refused while writer holds lock");
+        assert_eq!(offline_err.kind, "ledger_occupied");
+        assert!(offline_err.to_string().contains("occupied by an active writer"));
+
+        // Library export never touched the ledger, status file, manager state or panel API.
+        assert_eq!(live_bytes(&mgr), ledger_before, "ledger bytes changed by read-only export");
+        assert_eq!(hex::encode(Sha256::digest(live_bytes(&mgr))), ledger_hash_before);
+        assert_eq!(live_mtime(&mgr), ledger_mtime_before, "ledger mtime changed by read-only export");
+        assert_eq!(std::fs::read(mgr.status_path()).unwrap(), status_before, "export modified derived status file");
+        assert_eq!(mgr.snapshot(), snapshot_before);
+        assert_eq!(mgr.status(), before);
+        assert_eq!(fake.calls() + bad.calls(), calls_before, "status export called the panel API");
+
+        // No raw host/userinfo/query token, API key, e-mail, counter name or raw error text leaks.
+        let raw_status_file = String::from_utf8(status_before.clone()).unwrap();
+        for text in [&out1, &raw_status_file] {
+            for forbidden in [
+                "u@example.test",
+                "u2@example.test",
+                "u3@example.test",
+                "user>>>",
+                "RAW_SECRET",
+                "internal.example",
+                "alice:",
+                "token=",
+                "panel-a.invalid",
+                "panel-b.invalid",
+            ] {
+                assert!(!text.contains(forbidden), "status leaked {:?}", forbidden);
+            }
+        }
+        assert!(out1.contains("safe-inbound-tag"));
+        assert!(out1.contains("report_outcome_ambiguous"));
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_status_shows_durable_in_flight_before_network_and_global_halt_after_terminal_failure() {
+        let dir = test_dir("status-inflight-halt");
+        let mgr = Arc::new(TrafficManager::open_with_generation(&dir, "gen-halt".to_string()));
+        let fake = FakeApi::ok();
+        let weak = Arc::downgrade(&mgr);
+        let observed: Arc<Mutex<Vec<TrafficStatus>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = observed.clone();
+        fake.set_hook(Box::new(move |_traffic| {
+            let manager = weak.upgrade().unwrap();
+            let text = std::fs::read_to_string(manager.status_path()).expect("status published before network await");
+            let status: TrafficStatus = serde_json::from_str(&text).unwrap();
+            assert_eq!(status.source, "live_manager_snapshot");
+            assert_eq!(status.records.len(), 1);
+            assert_eq!(status.records[0].state, "in_flight");
+            assert_eq!(status.totals.in_flight, 1);
+            assert_eq!(status.totals.pending, 0);
+            sink.lock().unwrap().push(status);
+        }));
+        let api: Arc<dyn Api> = fake.clone();
+        let users = [ui(1, "u@example.test")];
+        mgr.sample(TARGET_A, &[vals(1, TAG, 10, 20)], false);
+        let ok = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+        assert_eq!(ok.acked_ids.len(), 1);
+        assert_eq!(observed.lock().unwrap().len(), 1, "hook should have observed the in-flight status");
+        let after_ack: TrafficStatus = serde_json::from_str(&std::fs::read_to_string(mgr.status_path()).unwrap()).unwrap();
+        assert_eq!(after_ack.totals.in_flight, 0);
+        assert_eq!(after_ack.totals.acked, 1);
+        assert_eq!(after_ack.records[0].state, "acked");
+
+        // Second target: panel ACK received but terminal acked frame cannot be persisted.
+        let tag2 = "SSpanel_127.0.0.1_443|u2@example.test|2";
+        mgr.sample(TARGET_B, &[vals(2, tag2, 30, 40)], false);
+        let fake2 = FakeApi::ok();
+        let api2: Arc<dyn Api> = fake2.clone();
+        mgr.inject_failure(TestEventTag::Acked, TestFailure::SyncFailure);
+        let halted = mgr.dispatch_pending(&api2, TARGET_B, "SSpanel", &[ui(2, "u2@example.test")], false).await;
+        assert_eq!(halted.ambiguous_ids.len(), 1);
+        assert_eq!(fake2.calls(), 1);
+        let status = mgr.status();
+        assert!(status.auto_send_halted);
+        assert_eq!(status.halt_reason_kind.as_deref(), Some("terminal_state_persist_failed"));
+        assert_eq!(status.last_error_kind.as_deref(), Some("terminal_state_persist_failed"));
+        assert_eq!(status.totals.ambiguous, 1);
+        assert_eq!(status.totals.acked, 1);
+        assert_eq!(status.paused_targets, vec![TARGET_B.to_string()]);
+        let target_b = status.targets.iter().find(|t| t.target == TARGET_B).unwrap();
+        assert!(target_b.paused && target_b.quarantined);
+        let parsed: TrafficStatus = serde_json::from_str(&std::fs::read_to_string(mgr.status_path()).unwrap()).unwrap();
+        assert_eq!(parsed, status);
+        // Raw internal halt text is never exported.
+        let raw_status = std::fs::read_to_string(mgr.status_path()).unwrap();
+        assert!(!raw_status.contains("could not be persisted"), "raw halt error leaked: {}", raw_status);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_last_error_kind_uses_only_safe_codes_and_clears_on_healthy_sample() {
+        let dir = test_dir("status-error-kinds");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-errors".to_string());
+        let tag1 = "tag|u1@example.test|1";
+        let tag2 = "tag|u2@example.test|2";
+        let tag3 = "tag|u3@example.test|3";
+        let tag4 = "tag|u4@example.test|4";
+        assert!(mgr.status().last_error_kind.is_none());
+
+        mgr.sample(TARGET_A, &[s(1, tag1, StatRead::TransportAmbiguous("RAW_TRANSPORT_SECRET".into()), StatRead::Value(0))], false);
+        assert_eq!(mgr.status().last_error_kind.as_deref(), Some("stat_read_transport_ambiguous"));
+        // Next fully healthy sample clears the transient last-error code.
+        mgr.sample(TARGET_A, &[vals(1, tag1, 0, 0)], false);
+        assert!(mgr.status().last_error_kind.is_none());
+        mgr.sample(TARGET_A, &[s(1, tag1, StatRead::Value(0), StatRead::OtherError("RAW_OTHER_SECRET".into()))], false);
+        assert_eq!(mgr.status().last_error_kind.as_deref(), Some("stat_read_other_error"));
+        let raw = serde_json::to_string_pretty(&mgr.status()).unwrap();
+        assert!(!raw.contains("RAW_TRANSPORT_SECRET") && !raw.contains("RAW_OTHER_SECRET"));
+        mgr.sample(TARGET_A, &[vals(1, tag1, 0, 0)], false);
+        assert!(mgr.status().last_error_kind.is_none());
+
+        mgr.sample(TARGET_A, &[vals(2, tag2, 50, 60)], false);
+        assert!(mgr.status().last_error_kind.is_none());
+        mgr.sample(TARGET_A, &[s(2, tag2, StatRead::Value(-9), StatRead::Value(60))], false);
+        let st = mgr.status();
+        assert_eq!(st.last_error_kind.as_deref(), Some("counter_negative"));
+        assert_eq!(st.frozen.iter().find(|f| f.target == TARGET_A).unwrap().reason_code, "counter_negative");
+
+        mgr.sample(TARGET_A, &[vals(3, tag3, 70, 80)], false);
+        assert!(mgr.status().last_error_kind.is_none());
+        mgr.sample(TARGET_A, &[vals(3, tag3, 69, 80)], false);
+        let st = mgr.status();
+        assert_eq!(st.last_error_kind.as_deref(), Some("counter_regression"));
+        assert!(st.frozen.iter().any(|f| f.reason_code == "counter_regression"));
+
+        mgr.sample(TARGET_A, &[vals(4, tag4, 90, 100)], false);
+        assert!(mgr.status().last_error_kind.is_none());
+        mgr.sample(TARGET_A, &[s(4, tag4, StatRead::Missing, StatRead::Value(100))], false);
+        let st = mgr.status();
+        assert_eq!(st.last_error_kind.as_deref(), Some("counter_missing_after_watermark"));
+        assert!(st.frozen.iter().any(|f| f.reason_code == "counter_missing_after_watermark"));
+        // All exported frozen reasons are fixed safe codes, never internal text.
+        for item in &st.frozen {
+            assert!(["counter_negative", "counter_regression", "counter_missing_after_watermark"].contains(&item.reason_code.as_str()));
+        }
+        // A healthy explicit observation of another counter clears the most-recent error code while
+        // the frozen marks themselves remain durable and visible.
+        mgr.sample(TARGET_B, &[vals(5, "tag|u5@example.test|5", 1, 2)], false);
+        let st = mgr.status();
+        assert!(st.last_error_kind.is_none());
+        assert!(st.frozen.len() >= 3);
+        let text = std::fs::read_to_string(mgr.status_path()).unwrap();
+        assert!(!text.contains("RAW_"));
+        assert!(!text.contains("counter_anomaly:"));
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_label_registration_and_samples_publish_one_complete_latest_status() {
+        use std::sync::Barrier;
+        const THREADS: usize = 16;
+        const PER_THREAD: usize = 5;
+        const TOTAL: usize = THREADS * PER_THREAD; // 80 targets
+        // Repeat fresh rounds to make loss/corruption races practically certain to surface.
+        for round in 0..3 {
+            let dir = test_dir(&format!("status-concurrent-{}", round));
+            let mgr = Arc::new(TrafficManager::open_with_generation(&dir, format!("gen-concurrent-{}", round)));
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let mut handles = Vec::with_capacity(THREADS);
+            for tid in 0..THREADS {
+                let mgr = Arc::clone(&mgr);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    for j in 0..PER_THREAD {
+                        let idx = tid * PER_THREAD + j;
+                        let target = format!("{:064x}", idx + 1);
+                        let uid = (idx + 1) as i64;
+                        mgr.register_target_label(
+                            &target,
+                            TrafficTargetLabel {
+                                panel_type: "SSpanel".to_string(),
+                                node_id: 100 + uid,
+                                node_type: "V2ray".to_string(),
+                                config_tag: Some(format!("safe-concurrent-tag-{}", idx)),
+                            },
+                        );
+                        let user_tag = format!("tag|u{}@example.test|{}", idx, uid);
+                        let out = mgr.sample(&target, &[vals(uid, &user_tag, 100 + uid, 200 + uid)], false);
+                        assert!(out.ledger_error.is_none(), "{:?}", out.ledger_error);
+                        assert_eq!(out.created.len(), 1);
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("concurrent status updater thread panicked");
+            }
+
+            // The derived file must be exactly ONE complete parseable JSON document (never two
+            // concatenated/interleaved writers), and it must equal the latest live state.
+            let raw = std::fs::read(mgr.status_path()).expect("status file exists");
+            let text = String::from_utf8(raw.clone()).expect("status file is valid UTF-8");
+            assert!(text.ends_with('\n'));
+            let parsed: TrafficStatus = serde_json::from_str(&text).unwrap_or_else(|e| panic!("corrupt/trailing status file in round {}: {}\n{}", round, e, text));
+            let latest = mgr.status();
+            assert_eq!(parsed, latest, "published derived status is stale or lost labels/state in round {}", round);
+            assert_eq!(parsed.generation_current.as_deref(), Some(format!("gen-concurrent-{}", round).as_str()));
+            assert_eq!(parsed.targets.len(), TOTAL, "not all concurrently registered labels reached the published status");
+            assert_eq!(parsed.records.len(), TOTAL);
+            assert_eq!(parsed.watermarks.len(), TOTAL * 2);
+            assert_eq!(parsed.totals.pending, TOTAL as u64);
+            assert_eq!(parsed.totals.in_flight + parsed.totals.ambiguous + parsed.totals.acked, 0);
+            assert!(parsed.paused_targets.is_empty() && parsed.frozen.is_empty());
+            assert!(parsed.ledger_present && parsed.ledger_healthy && !parsed.auto_send_halted);
+            assert!(parsed.reporting_disabled_known && !parsed.reporting_disabled);
+            // Every target is present once, with its own label and exactly one pending obligation.
+            let mut seen = std::collections::HashSet::new();
+            for target in &parsed.targets {
+                assert!(seen.insert(target.target.clone()), "duplicate target in derived status");
+                let idx = usize::from_str_radix(&target.target, 16).expect("opaque hex target") - 1;
+                let uid = (idx + 1) as i64;
+                assert!(target.labels_known && target.auto_send_allowed, "lost label for target {}", idx);
+                assert_eq!(target.panel_type.as_deref(), Some("SSpanel"));
+                assert_eq!(target.node_id, Some(100 + uid));
+                assert_eq!(target.node_type.as_deref(), Some("V2ray"));
+                assert_eq!(target.config_tag.as_deref(), Some(format!("safe-concurrent-tag-{}", idx).as_str()));
+                assert!(!target.paused && !target.quarantined);
+                assert_eq!(target.counts.pending, 1);
+                assert_eq!(target.counts.acked + target.counts.ambiguous + target.counts.in_flight, 0);
+            }
+            assert!(parsed.records.iter().all(|r| r.state == "pending" && r.attempts == 0));
+            // Temp file is owned only by the serialized writer and is renamed away; nothing leaks.
+            assert!(!dir.join(format!("{}.tmp", TRAFFIC_STATUS_FILE)).exists(), "derived status temp file leaked");
+            let leftovers: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .filter(|n| n.ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "temp files left behind: {:?}", leftovers);
+            // Serialized repeated refreshes stay complete/stable and still match the same latest state.
+            for _ in 0..3 {
+                mgr.refresh_status();
+                let again = std::fs::read(mgr.status_path()).unwrap();
+                assert_eq!(again, raw, "repeated refresh changed bytes without any state change");
+                let reparsed: TrafficStatus = serde_json::from_slice(&again).unwrap();
+                assert_eq!(reparsed, latest);
+            }
+            drop(mgr);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

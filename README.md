@@ -48,7 +48,7 @@ xray-core 改为**外置 `xray` 进程 + 本地 gRPC 控制**的架构：Rust �
 | 限速 | 节点 / 用户速率取小；令牌桶；自动限速状态机（WarnTimes / LimitSpeed / LimitDuration） |
 | 审计规则 | 面板规则 + 本地 `rulelist`；访问日志目标匹配；`ReportIllegal` 上报 |
 | 配置热重载 | 1 秒 mtime 轮询 + 3 秒去抖，关闭旧实例并重启 |
-| 命令行 | `xrayr [-c config] [--xray bin]`、`xrayr version`、`xrayr x25519 [-i key]` |
+| 命令行 | `xrayr [-c config] [--xray bin]`、`xrayr version`、`xrayr x25519 [-i key]`、`xrayr traffic-status -c config.yml [--offline]`（只读状态导出） |
 | 运维脚本 | Linux 一键安装 / 更新 / 卸载 / 启停 / 状态 / 日志 / 开机自启 / 版本 / 脚本自升级（systemd，回退 SysV init） |
 
 ---
@@ -240,7 +240,18 @@ xrayr version                    # 输出：XrayR 0.9.7 (A Xray backend that sup
 xrayr x25519                     # 生成 REALITY 密钥对
 xrayr x25519 -i <base64url私钥>
 xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray
+
+# 只读流量计量状态导出：stdout 仅输出确定性 pretty JSON（schema: xrayr-traffic-status-v1）
+xrayr traffic-status -c /etc/XrayR/config.yml            # 运行中读 live 派生快照；停止时离线只读真实账本
+xrayr traffic-status -c /etc/XrayR/config.yml --offline  # 强制离线排他只读；运行中有活写者则非零失败
 ```
+
+`traffic-status` 是**纯只读观测**命令：不核销、不重发、不删除、不清零、不修改账本或派生状态文件，也不作为恢复来源。
+
+- **默认（不带 `--offline`）**：若账本没有活写者，则用与写者相同的排他 OS 锁离线只读真实 `traffic-ledger.jsonl`；若运行中的管理器持有账本写锁，则只读取由该持锁管理器同步刷新的派生视图 `traffic-status.json`（`source: live_manager_snapshot`，包含最近一次 cycle 配置/内存停发与安全错误码）。若账本被占用且 live 快照缺失或不可读，命令非零失败并明确报告被活写者占用，不会绕过锁，也不会伪造/补写快照。
+- **`--offline`**：始终尝试以排他锁打开真实账本做只读验证；运行中被活写者占用时非零失败（stderr 提示 occupied），不读取 live 内存旁路、不写/不截断/不修复账本。停止时可离线读取；未提交的无换行尾片只在内存忽略并报告 `uncommitted_tail_bytes`（不截断）；崩溃遗留的 `in_flight` 仅在视图中映射为 `ambiguous`（不改盘）；坏完整帧 fail-closed 报错且不修改文件。无账本文件时返回空状态且绝不创建文件。
+- **输出与隐私**：成功时 stdout 只有确定性 pretty JSON 加一个换行，错误只走 stderr 并返回非零。导出仅含不透明 target/counter 哈希、代次、可读节点标签（面板类型/节点 ID/节点类型/运行中 inbound tag）、各状态记录计数与明细（uid、字节、attempts）、水位、冻结原因安全枚举及安全错误码；不导出原始 counter 名、邮箱、UUID、密码、token、API host/userinfo/query 或原始错误串。派生快照仅内存标签与账本状态的可读投影，不落任何新秘密；账本格式与 F-01 排他写者锁语义不变。
+- **验证边界**：本只读导出已在 Windows 用真实 CLI 子进程完成验收；Linux 运行验收因本轮环境仅有 Windows + Git Bash（无 WSL/Docker）未执行，Unix 上仅依据标准库 `File::try_lock` 语义与交叉编译片段，不宣称已通过 Linux 运行验收。
 
 ### 5.5 Docker
 
