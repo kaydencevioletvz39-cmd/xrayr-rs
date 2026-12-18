@@ -113,9 +113,21 @@ impl App {
             let tag = ctrl.current_tag();
             let node = ctrl.node();
             let users = ctrl.current_users();
-            match ctrl.add_all_users(&app.xray_client).await {
-                Ok(n) => tracing::info!("node {}: added {} users to inbound {}", ctrl.client_info.node_id, n, tag),
-                Err(e) => tracing::error!("node {}: add users failed: {}", ctrl.client_info.node_id, e),
+            ctrl.mark_kernel_reset();
+            let report = ctrl.reconcile_users(&app.xray_client).await;
+            if report.converged {
+                tracing::info!(node_id = ctrl.client_info.node_id, "user sync: {}", report.summary());
+            } else {
+                // Partial registration is an explicit pending state, never a successful "all users added"; the
+                // periodic controller monitor retries these operations even while the panel keeps returning 304.
+                tracing::warn!(
+                    node_id = ctrl.client_info.node_id,
+                    desired = report.desired,
+                    applied = report.applied,
+                    pending = report.pending,
+                    "user sync NOT converged after startup; pending operations will be retried: {}",
+                    report.summary()
+                );
             }
             if let Err(e) = app
                 .limiter
@@ -237,13 +249,28 @@ impl App {
             let instance = guard.as_mut().ok_or_else(|| "xray instance is not running".to_string())?;
             instance.start(&xray_config).await?;
         }
+        // The new kernel process has no users. Clear confirmed state for every controller before re-adding, so a
+        // failed or ambiguous registration after this point stays pending instead of inheriting stale applied state.
+        for ctrl in &self.controllers {
+            ctrl.mark_kernel_reset();
+        }
         // Counters were reset by the restart; rebuild per-node state.
         for ctrl in &self.controllers {
             let tag = ctrl.current_tag();
             let node = ctrl.node();
             let users = ctrl.current_users();
-            if let Err(e) = ctrl.add_all_users(&self.xray_client).await {
-                tracing::error!("node {}: add users after restart failed: {}", ctrl.client_info.node_id, e);
+            let report = ctrl.reconcile_users(&self.xray_client).await;
+            if report.converged {
+                tracing::info!(node_id = ctrl.client_info.node_id, "user sync after restart: {}", report.summary());
+            } else {
+                tracing::warn!(
+                    node_id = ctrl.client_info.node_id,
+                    desired = report.desired,
+                    applied = report.applied,
+                    pending = report.pending,
+                    "user sync NOT converged after restart; pending operations will be retried: {}",
+                    report.summary()
+                );
             }
             if let Err(e) = self
                 .limiter

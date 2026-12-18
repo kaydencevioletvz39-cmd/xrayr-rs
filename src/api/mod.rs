@@ -278,10 +278,121 @@ pub fn header_etag(resp: &reqwest::Response) -> Option<String> {
 
 /// Update an ETag map entry from a response header. Returns nothing.
 pub fn store_etag(etags: &mut HashMap<String, String>, key: &str, resp: &reqwest::Response) {
-    if let Some(tag) = header_etag(resp) {
+    store_etag_header(etags, key, header_etag(resp));
+}
+
+/// Commit an ETag captured from a response. Validation paths call this only after the whole payload was
+/// accepted, so a rejected list can never poison the next conditional request with a 304.
+pub fn store_etag_header(etags: &mut HashMap<String, String>, key: &str, tag: Option<String>) {
+    if let Some(tag) = tag {
         if !tag.is_empty() && etags.get(key) != Some(&tag) {
             etags.insert(key.to_string(), tag);
         }
+    }
+}
+
+// --- strict payload validation used by get_user_list (authoritative desired-state input) ---
+//
+// Generic JSON helpers deliberately stay tolerant (old panels send numbers as strings, and unrelated
+// model fields use them). The user-list boundary is different: accepting a damaged item or envelope can
+// delete healthy kernel users, so required fields and container types are checked before mapping.
+
+pub(crate) fn list_items<'a>(data: &'a Value, what: &str) -> ApiResult<&'a Vec<Value>> {
+    data.as_array()
+        .ok_or_else(|| ApiError::other(format!("{}: list must be a JSON array", what)))
+}
+
+pub(crate) fn list_item_object<'a>(item: &'a Value, what: &str, index: usize) -> ApiResult<&'a serde_json::Map<String, Value>> {
+    item.as_object()
+        .ok_or_else(|| ApiError::other(format!("{}[{}]: user item must be a JSON object", what, index)))
+}
+
+fn integer_like(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64).map(|f| f as i64)
+        }),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn unsigned_like(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0 && *f <= u64::MAX as f64).map(|f| f as u64)
+        }),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn number_like(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+pub(crate) fn required_id(obj: &serde_json::Map<String, Value>, field: &str, what: &str) -> ApiResult<i64> {
+    let v = obj
+        .get(field)
+        .ok_or_else(|| ApiError::other(format!("{}: missing required '{}' ", what, field)))?;
+    integer_like(v)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| ApiError::other(format!("{}: '{}' must be a positive integer", what, field)))
+}
+
+pub(crate) fn required_string<'a>(obj: &'a serde_json::Map<String, Value>, field: &str, what: &str) -> ApiResult<&'a str> {
+    let v = obj
+        .get(field)
+        .ok_or_else(|| ApiError::other(format!("{}: missing required '{}' ", what, field)))?;
+    v.as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::other(format!("{}: '{}' must be a non-empty string", what, field)))
+}
+
+pub(crate) fn required_object<'a>(obj: &'a serde_json::Map<String, Value>, field: &str, what: &str) -> ApiResult<&'a serde_json::Map<String, Value>> {
+    let v = obj
+        .get(field)
+        .ok_or_else(|| ApiError::other(format!("{}: missing required object '{}' ", what, field)))?;
+    v.as_object()
+        .ok_or_else(|| ApiError::other(format!("{}: '{}' must be a JSON object", what, field)))
+}
+
+pub(crate) fn optional_string(obj: &serde_json::Map<String, Value>, field: &str, what: &str) -> ApiResult<Option<String>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(ApiError::other(format!("{}: '{}' must be a string", what, field))),
+    }
+}
+
+pub(crate) fn optional_i64(obj: &serde_json::Map<String, Value>, field: &str, what: &str) -> ApiResult<Option<i64>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => integer_like(v)
+            .map(Some)
+            .ok_or_else(|| ApiError::other(format!("{}: '{}' must be an integer", what, field))),
+    }
+}
+
+pub(crate) fn optional_u64(obj: &serde_json::Map<String, Value>, field: &str, what: &str) -> ApiResult<Option<u64>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => unsigned_like(v)
+            .map(Some)
+            .ok_or_else(|| ApiError::other(format!("{}: '{}' must be a non-negative integer", what, field))),
+    }
+}
+
+pub(crate) fn optional_f64(obj: &serde_json::Map<String, Value>, field: &str, what: &str) -> ApiResult<Option<f64>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => number_like(v)
+            .map(Some)
+            .ok_or_else(|| ApiError::other(format!("{}: '{}' must be a finite number", what, field))),
     }
 }
 

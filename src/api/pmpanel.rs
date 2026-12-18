@@ -120,7 +120,7 @@ impl ApiClient {
     async fn parse_response(&self, resp: reqwest::Response, path: &str) -> ApiResult<Response> {
         let status = resp.status();
         let text = resp.text().await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
-        if status.as_u16() > 400 {
+        if status.as_u16() >= 400 {
             return Err(ApiError::other(format!("request {} failed: {}", self.url(path), body_snippet(&text))));
         }
         let parsed: Response = serde_json::from_str(&text)
@@ -253,8 +253,20 @@ impl Api for ApiClient {
         );
         let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
         let parsed = self.parse_response(resp, path).await?;
-        let users: Vec<UserResponse> = serde_json::from_value(parsed.data)
-            .map_err(|e| ApiError::other(format!("unmarshal user list failed: {}", e)))?;
+        let raw_users = list_items(&parsed.data, "pmpanel data")?;
+        let mut users: Vec<UserResponse> = Vec::with_capacity(raw_users.len());
+        for (idx, item) in raw_users.iter().enumerate() {
+            let what = format!("pmpanel data[{}]", idx);
+            let obj = list_item_object(item, "pmpanel data", idx)?;
+            let id = required_id(obj, "id", &what)?;
+            let passwd = required_string(obj, "passwd", &what)?.to_string();
+            let node_speedlimit = optional_f64(obj, "node_speedlimit", &what)?.unwrap_or(0.0);
+            if node_speedlimit < 0.0 {
+                return Err(ApiError::other(format!("{}: 'node_speedlimit' must not be negative", what)));
+            }
+            let node_connector = optional_i64(obj, "node_connector", &what)?.unwrap_or(0);
+            users.push(UserResponse { id, passwd, node_speedlimit, node_connector });
+        }
         Ok(self.parse_user_list_response(&users))
     }
 

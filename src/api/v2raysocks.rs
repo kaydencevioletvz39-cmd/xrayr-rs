@@ -74,7 +74,7 @@ impl ApiClient {
         if status.as_u16() == 304 {
             return Err(ApiError::NotModified(NODE_NOT_MODIFIED));
         }
-        if status.as_u16() > 400 {
+        if status.as_u16() >= 400 {
             return Err(ApiError::other(format!("request {} failed: {}", self.api_host, body_snippet(&text))));
         }
         serde_json::from_str::<Value>(&text)
@@ -237,41 +237,93 @@ impl Api for ApiClient {
         if resp.status().as_u16() == 304 {
             return Err(ApiError::NotModified(USER_NOT_MODIFIED));
         }
-        self.set_etag_from("user", &resp);
+        // The legacy V2RaySocks API used by the original nested `v2ray_user` schema returns `{"data": [...]}`
+        // without a business-status field. A non-empty, fully valid data-only list remains accepted; an empty
+        // data-only list is ambiguous (it may be a damaged/error payload) and is rejected below. When status
+        // markers are present, every one of them must agree on success.
+        let response_etag = header_etag(&resp);
         let value = self.parse_response(resp).await?;
-        let data = value.get("data").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let root = value
+            .as_object()
+            .ok_or_else(|| ApiError::other("v2raysocks users: response must be a JSON object"))?;
+        let mut saw_business_status = false;
+        if let Some(v) = root.get("success") {
+            saw_business_status = true;
+            if v.as_bool() != Some(true) {
+                return Err(ApiError::other("v2raysocks users: business status is not successful"));
+            }
+        }
+        if let Some(v) = root.get("status") {
+            saw_business_status = true;
+            let ok = v
+                .as_str()
+                .map(|s| s.eq_ignore_ascii_case("success") || s.eq_ignore_ascii_case("ok"))
+                .unwrap_or(false);
+            if !ok {
+                return Err(ApiError::other("v2raysocks users: business status is not successful"));
+            }
+        }
+        if let Some(v) = root.get("ret") {
+            saw_business_status = true;
+            let ok = v.as_i64() == Some(1) || v.as_str().map(|s| s.trim() == "1").unwrap_or(false);
+            if !ok {
+                return Err(ApiError::other("v2raysocks users: business ret is not successful"));
+            }
+        }
+        if let Some(v) = root.get("code") {
+            saw_business_status = true;
+            let ok = v.as_i64() == Some(0) || v.as_i64() == Some(200) || v.as_str().map(|s| s.trim() == "0" || s.trim() == "200").unwrap_or(false);
+            if !ok {
+                return Err(ApiError::other("v2raysocks users: business code is not successful"));
+            }
+        }
+        let legacy_data_only = !saw_business_status;
+        let data = root
+            .get("data")
+            .ok_or_else(|| ApiError::other("v2raysocks users: missing 'data' array"))?
+            .as_array()
+            .ok_or_else(|| ApiError::other("v2raysocks users: 'data' must be an array"))?;
         let mut user_list = Vec::with_capacity(data.len());
-        for item in &data {
+        for (idx, item) in data.iter().enumerate() {
+            let what = format!("v2raysocks data[{}]", idx);
+            let obj = list_item_object(item, "v2raysocks data", idx)?;
+            let uid = required_id(obj, "id", &what)?;
+            let speed_limit_raw;
+            let device_limit_raw;
             let mut user = UserInfo {
-                uid: item.get("id").map(json_i64).unwrap_or(0),
+                uid,
                 ..Default::default()
             };
             match self.node_type.as_str() {
                 "Shadowsocks" => {
-                    let s = item.get("shadowsocks_user").cloned().unwrap_or(Value::Null);
-                    user.email = s.get("secret").map(json_str).unwrap_or_default();
-                    user.passwd = s.get("secret").map(json_str).unwrap_or_default();
-                    user.method = s.get("cipher").map(json_str).unwrap_or_default();
-                    user.speed_limit = (s.get("speed_limit").map(json_u64).unwrap_or(0) * 1000000) / 8;
-                    user.device_limit = s.get("device_limit").map(json_i64).unwrap_or(0);
+                    let s = required_object(obj, "shadowsocks_user", &what)?;
+                    let secret = required_string(s, "secret", &what)?;
+                    user.email = secret.to_string();
+                    user.passwd = secret.to_string();
+                    user.method = optional_string(s, "cipher", &what)?.ok_or_else(|| ApiError::other(format!("{}: missing required 'cipher'", what)))?;
+                    speed_limit_raw = optional_u64(s, "speed_limit", &what)?.unwrap_or(0);
+                    device_limit_raw = optional_i64(s, "device_limit", &what)?.unwrap_or(0);
                 }
                 "Trojan" => {
-                    let s = item.get("trojan_user").cloned().unwrap_or(Value::Null);
-                    let pw = s.get("password").map(json_str).unwrap_or_default();
-                    user.uuid = pw.clone();
-                    user.email = pw;
-                    user.speed_limit = (s.get("speed_limit").map(json_u64).unwrap_or(0) * 1000000) / 8;
-                    user.device_limit = s.get("device_limit").map(json_i64).unwrap_or(0);
+                    let s = required_object(obj, "trojan_user", &what)?;
+                    let pw = required_string(s, "password", &what)?;
+                    user.uuid = pw.to_string();
+                    user.email = pw.to_string();
+                    speed_limit_raw = optional_u64(s, "speed_limit", &what)?.unwrap_or(0);
+                    device_limit_raw = optional_i64(s, "device_limit", &what)?.unwrap_or(0);
                 }
-                _ => {
-                    let s = item.get("v2ray_user").cloned().unwrap_or(Value::Null);
-                    user.uuid = s.get("uuid").map(json_str).unwrap_or_default();
-                    user.email = s.get("email").map(json_str).unwrap_or_default();
-                    user.alter_id = s.get("alter_id").map(json_u64).unwrap_or(0) as u16;
-                    user.speed_limit = (s.get("speed_limit").map(json_u64).unwrap_or(0) * 1000000) / 8;
-                    user.device_limit = s.get("device_limit").map(json_i64).unwrap_or(0);
+                "V2ray" | "Vmess" | "Vless" => {
+                    let s = required_object(obj, "v2ray_user", &what)?;
+                    user.uuid = required_string(s, "uuid", &what)?.to_string();
+                    user.email = required_string(s, "email", &what)?.to_string();
+                    user.alter_id = optional_u64(s, "alter_id", &what)?.unwrap_or(0) as u16;
+                    speed_limit_raw = optional_u64(s, "speed_limit", &what)?.unwrap_or(0);
+                    device_limit_raw = optional_i64(s, "device_limit", &what)?.unwrap_or(0);
                 }
+                other => return Err(ApiError::other(format!("unsupported Node type: {}", other))),
             }
+            user.speed_limit = (speed_limit_raw * 1000000) / 8;
+            user.device_limit = device_limit_raw;
             if self.speed_limit > 0.0 {
                 user.speed_limit = ((self.speed_limit * 1000000.0) / 8.0) as u64;
             }
@@ -280,6 +332,12 @@ impl Api for ApiClient {
             }
             user_list.push(user);
         }
+        if legacy_data_only && user_list.is_empty() {
+            return Err(ApiError::other(
+                "v2raysocks users: empty data-only list has no explicit success status",
+            ));
+        }
+        store_etag_header(&mut self.etags.lock().unwrap(), "user", response_etag);
         Ok(user_list)
     }
 

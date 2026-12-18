@@ -188,7 +188,7 @@ impl ApiClient {
         if status.as_u16() == 304 {
             return Err(ApiError::NotModified(NODE_NOT_MODIFIED));
         }
-        if status.as_u16() > 400 {
+        if status.as_u16() >= 400 {
             return Err(ApiError::other(format!(
                 "request {} failed: {}",
                 self.url(path),
@@ -213,6 +213,63 @@ impl ApiClient {
 
     fn version(&self) -> String {
         self.version.lock().unwrap().clone()
+    }
+
+    /// Validate the raw `/mod_mu/users` payload before it may influence the runtime's desired user set.
+    /// Required identity fields depend on the credential the selected protocol actually uses.
+    fn checked_user_list(&self, data: &Value) -> ApiResult<Vec<UserInfo>> {
+        let raw_users = list_items(data, "sspanel data")?;
+        let mut users: Vec<UserResponse> = Vec::with_capacity(raw_users.len());
+        for (idx, item) in raw_users.iter().enumerate() {
+            let what = format!("sspanel data[{}]", idx);
+            let obj = list_item_object(item, "sspanel data", idx)?;
+            let id = required_id(obj, "id", &what)?;
+            let passwd = optional_string(obj, "passwd", &what)?.unwrap_or_default();
+            let uuid = optional_string(obj, "uuid", &what)?.unwrap_or_default();
+            let method = optional_string(obj, "method", &what)?.unwrap_or_default();
+            match self.node_type.as_str() {
+                "V2ray" | "Vmess" | "Vless" | "Trojan" => {
+                    if uuid.is_empty() {
+                        return Err(ApiError::other(format!("{}: missing required non-empty 'uuid'", what)));
+                    }
+                }
+                "Shadowsocks" => {
+                    if passwd.is_empty() {
+                        return Err(ApiError::other(format!("{}: missing required non-empty 'passwd'", what)));
+                    }
+                }
+                "Shadowsocks-Plugin" => {
+                    if passwd.is_empty() {
+                        return Err(ApiError::other(format!("{}: missing required non-empty 'passwd'", what)));
+                    }
+                    if method.is_empty() {
+                        return Err(ApiError::other(format!("{}: missing required non-empty 'method'", what)));
+                    }
+                }
+                _ => {}
+            }
+            let port = optional_u64(obj, "port", &what)?
+                .map(|p| u32::try_from(p).map_err(|_| ApiError::other(format!("{}: 'port' is out of range", what))))
+                .transpose()?
+                .unwrap_or(0);
+            let node_speedlimit = optional_f64(obj, "node_speedlimit", &what)?.unwrap_or(0.0);
+            if node_speedlimit < 0.0 {
+                return Err(ApiError::other(format!("{}: 'node_speedlimit' must not be negative", what)));
+            }
+            let node_iplimit = optional_i64(obj, "node_iplimit", &what)?.unwrap_or(0);
+            let alive_ip = optional_i64(obj, "alive_ip", &what)?.unwrap_or(0);
+            users.push(UserResponse {
+                id,
+                passwd,
+                port,
+                method,
+                node_speedlimit,
+                node_iplimit,
+                uuid,
+                alive_ip,
+            });
+        }
+        Ok(self.parse_user_list_response(&users))
     }
 
     pub fn parse_user_list_response(&self, users: &[UserResponse]) -> Vec<UserInfo> {
@@ -307,11 +364,12 @@ impl Api for ApiClient {
         if resp.status().as_u16() == 304 {
             return Err(ApiError::NotModified(USER_NOT_MODIFIED));
         }
-        self.set_etag_from("users", &resp);
+        // Rejected payloads (bad envelope, ret!=1, malformed items) must not be pinned behind a later 304.
+        let response_etag = header_etag(&resp);
         let parsed = self.parse_response(resp, path).await?;
-        let users: Vec<UserResponse> = serde_json::from_value(parsed.data)
-            .map_err(|e| ApiError::other(format!("unmarshal user list failed: {}", e)))?;
-        Ok(self.parse_user_list_response(&users))
+        let mapped = self.checked_user_list(&parsed.data)?;
+        store_etag_header(&mut self.etags.lock().unwrap(), "users", response_etag);
+        Ok(mapped)
     }
 
     async fn report_node_status(&self, status: &NodeStatus) -> ApiResult<()> {

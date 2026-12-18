@@ -198,12 +198,12 @@ impl ApiClient {
     async fn parse_response(&self, resp: reqwest::Response, path: &str) -> ApiResult<Response> {
         let status = resp.status();
         let text = resp.text().await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
-        if status.as_u16() > 400 {
+        if status.as_u16() >= 400 {
             return Err(ApiError::other(format!("request {} failed: {}", self.url(path), body_snippet(&text))));
         }
         let parsed: Response = serde_json::from_str(&text)
             .map_err(|_| ApiError::other(format!("ret {} invalid", body_snippet(&text))))?;
-        if parsed.status != "success" {
+        if parsed.status != "success" || !matches!(parsed.code, 0 | 200) {
             return Err(ApiError::other(format!(
                 "ret {} invalid (code={}, message={})",
                 body_snippet(&text),
@@ -356,6 +356,29 @@ impl Api for ApiClient {
         let rb = self.common_request(reqwest::Method::GET, &self.url(&path));
         let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(&path), e)))?;
         let parsed = self.parse_response(resp, &path).await?;
+        // Validate the raw list before either protocol-specific mapper (which uses permissive serde defaults)
+        // can turn a damaged item into a zero-value user.
+        let raw_users = list_items(&parsed.data, "proxypanel data")?;
+        for (idx, item) in raw_users.iter().enumerate() {
+            let what = format!("proxypanel data[{}]", idx);
+            let obj = list_item_object(item, "proxypanel data", idx)?;
+            match self.node_type.as_str() {
+                "V2ray" | "Vmess" | "Vless" => {
+                    let _ = required_id(obj, "uid", &what)?;
+                    let _ = required_string(obj, "vmess_uid", &what)?;
+                }
+                "Trojan" => {
+                    let _ = required_id(obj, "uid", &what)?;
+                    let _ = required_string(obj, "password", &what)?;
+                }
+                "Shadowsocks" => {
+                    let _ = required_id(obj, "uid", &what)?;
+                    let _ = required_string(obj, "passwd", &what)?;
+                }
+                other => return Err(ApiError::other(format!("unsupported Node type: {}", other))),
+            }
+            let _ = optional_u64(obj, "speed_limit", &what)?;
+        }
         match self.node_type.as_str() {
             "V2ray" | "Vmess" | "Vless" => self.parse_v2ray_user_list(&parsed.data),
             "Trojan" => self.parse_trojan_user_list(&parsed.data),

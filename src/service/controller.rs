@@ -7,7 +7,7 @@ use crate::config::ControllerConfig;
 use crate::runtime::App;
 use crate::xray::user::{build_user_tag, build_users};
 use crate::xray::XrayClient;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,77 @@ pub struct AutoLimitState {
     pub warned_users: HashMap<UserInfo, i64>,
 }
 
+/// One user identity/action that has not yet reached the kernel-confirmed state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUser {
+    pub uid: i64,
+    /// Kernel identity (`tag|email|uid`), never a password or key.
+    pub identity: String,
+    /// `add`, `remove` or `replace` (old config must be removed before the new one is added).
+    pub action: String,
+    /// Failed RPC attempts recorded for the outstanding operation(s).
+    pub attempts: u32,
+    pub last_failure: Option<String>,
+}
+
+/// A failed user add/remove operation in the current reconciliation pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSyncFailure {
+    pub uid: i64,
+    pub identity: String,
+    pub action: String,
+    pub failure: String,
+    pub attempts: u32,
+}
+
+/// Visible reconciliation result. `converged` is only true when every desired user is confirmed in the
+/// kernel and no obsolete/old-config user remains there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserSyncReport {
+    pub desired: usize,
+    pub applied: usize,
+    pub pending: usize,
+    pub added: usize,
+    pub removed: usize,
+    /// Users whose new/updated config was confirmed by the kernel during this pass.
+    pub newly_applied: Vec<UserInfo>,
+    pub pending_items: Vec<PendingUser>,
+    /// Failures observed during this pass (empty for a read-only snapshot).
+    pub failures: Vec<UserSyncFailure>,
+    pub converged: bool,
+}
+
+impl UserSyncReport {
+    pub fn summary(&self) -> String {
+        let pending = self
+            .pending_items
+            .iter()
+            .map(|p| format!("uid={} action={} attempts={} failure={}", p.uid, p.action, p.attempts, p.last_failure.as_deref().unwrap_or("-")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "desired={} applied={} pending={} added={} removed={} converged={} pending[{}]",
+            self.desired, self.applied, self.pending, self.added, self.removed, self.converged, pending
+        )
+    }
+}
+
+/// Desired users live in `Controller::users`; this state only records what the xray kernel has explicitly
+/// confirmed (or not yet confirmed), plus retry bookkeeping. Nothing here is persisted.
+#[derive(Default)]
+struct UserSyncState {
+    /// kernel email -> config confirmed present. A changed UserInfo keeps the old entry until RemoveUser
+    /// is explicitly confirmed, then the new config is added and only then replaces the entry.
+    applied: HashMap<String, UserInfo>,
+    /// Identities whose AddUser outcome was ambiguous (timeout/disconnect/unknown). Before adding again we
+    /// first remove any copy the lost RPC may have created, otherwise credentials could remain stale.
+    uncertain_adds: HashSet<String>,
+    /// "<operation>:<kernel email>" -> failed attempts since the last confirmed success.
+    attempts: HashMap<String, u32>,
+    /// "<operation>:<kernel email>" -> safe failure category (never raw server/account text).
+    last_failures: HashMap<String, String>,
+}
+
 pub struct Controller {
     pub panel_type: String,
     pub api: Arc<dyn Api>,
@@ -32,6 +103,7 @@ pub struct Controller {
     pub node_info: RwLock<NodeInfo>,
     pub tag: RwLock<String>,
     pub users: RwLock<Vec<UserInfo>>,
+    user_sync: Mutex<UserSyncState>,
     pub started_at: Instant,
     pub auto_limit: Mutex<AutoLimitState>,
     pub last_cert_check: Mutex<Instant>,
@@ -54,6 +126,295 @@ pub fn node_needs_cert(config: &ControllerConfig, node: &NodeInfo) -> bool {
     !is_reality && config.cert_config.cert_mode != "none"
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddOutcome {
+    AlreadyExists,
+    Definite,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoveOutcome {
+    AlreadyAbsent,
+    Definite,
+    Ambiguous,
+}
+
+/// Normalise an `XrayClient` error (which carries the gRPC status message) for conservative classification.
+fn normalized_rpc_error(err: &str) -> String {
+    err.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn looks_definite(msg: &str) -> bool {
+    [
+        "invalid argument",
+        "invalid user",
+        "invalid email",
+        "invalid uuid",
+        "invalid account",
+        "unsupported",
+        "malformed",
+        "failed to parse",
+        "parse failed",
+        "unknown user type",
+        "missing user",
+        "nil user",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
+/// AddUser answers. Anything not positively recognised as an idempotent success or a definite rejection is
+/// treated as ambiguous so the next attempt compensates instead of assuming the user is absent.
+fn classify_add_error(err: &str) -> AddOutcome {
+    let msg = normalized_rpc_error(err);
+    if msg.contains("already exist") || msg.contains("already present") || msg.contains("duplicate user") {
+        return AddOutcome::AlreadyExists;
+    }
+    if looks_definite(&msg) {
+        return AddOutcome::Definite;
+    }
+    AddOutcome::Ambiguous
+}
+
+/// Whether an error says that this *user* is absent. A missing inbound/handler (also often reported as
+/// "not found") means the RPC targeted the wrong place, not that the credential was removed.
+fn is_user_absent_message(msg: &str) -> bool {
+    if msg.contains("no such user") || msg.contains("already absent") {
+        return true;
+    }
+    let words: Vec<&str> = msg.split_whitespace().collect();
+    for (idx, word) in words.iter().enumerate() {
+        if *word != "user" && *word != "users" {
+            continue;
+        }
+        let rest = &words[idx + 1..];
+        for at in 0..rest.len() {
+            let absent = match rest[at] {
+                "missing" => true,
+                "not" => matches!(rest.get(at + 1), Some(&"found") | Some(&"present") | Some(&"exists")),
+                "does" => matches!(rest.get(at + 1), Some(&"not")) && matches!(rest.get(at + 2), Some(&"exist")),
+                "doesn" => matches!(rest.get(at + 1), Some(&"t")) && matches!(rest.get(at + 2), Some(&"exist")),
+                _ => false,
+            };
+            if absent {
+                let subject = &rest[..at];
+                // "user handler not found", "failed to get user handler: not found" and
+                // "user inbound not found" describe missing infrastructure, not an absent account.
+                if matches!(subject.first(), Some(&"handler") | Some(&"inbound") | Some(&"inbounds")) {
+                    break;
+                }
+                return true;
+            }
+        }
+    }
+    msg.contains("missing user")
+}
+
+/// RemoveUser answers. Only an explicit answer that the user is absent is the protocol's idempotent
+/// success. Unknown inbound/handler and transport errors keep the applied entry until confirmed.
+fn classify_remove_error(err: &str) -> RemoveOutcome {
+    let msg = normalized_rpc_error(err);
+    if is_user_absent_message(&msg) {
+        return RemoveOutcome::AlreadyAbsent;
+    }
+    if looks_definite(&msg) {
+        return RemoveOutcome::Definite;
+    }
+    RemoveOutcome::Ambiguous
+}
+
+fn op_key(action: &str, identity: &str) -> String {
+    format!("{}:{}", action, identity)
+}
+
+fn clear_op_attempts(state: &mut UserSyncState, action: &str, identity: &str) -> u32 {
+    let key = op_key(action, identity);
+    state.last_failures.remove(&key);
+    state.attempts.remove(&key).unwrap_or(0)
+}
+
+fn record_sync_failure(
+    node_id: i64,
+    state: &mut UserSyncState,
+    report: &mut UserSyncReport,
+    uid: i64,
+    action: &str,
+    identity: &str,
+    failure: &str,
+) {
+    let key = op_key(action, identity);
+    let attempts = {
+        let entry = state.attempts.entry(key.clone()).or_insert(0);
+        *entry += 1;
+        *entry
+    };
+    state.last_failures.insert(key, failure.to_string());
+    report.failures.push(UserSyncFailure {
+        uid,
+        identity: identity.to_string(),
+        action: action.to_string(),
+        failure: failure.to_string(),
+        attempts,
+    });
+    // Deliberately do not log the raw server error or any account material: the error string can come from an
+    // external binary and is not guaranteed to be free of credentials. Identity is the kernel email only.
+    tracing::warn!(
+        node_id = node_id,
+        uid = uid,
+        action = action,
+        failure_type = failure,
+        attempts = attempts,
+        identity = identity,
+        "user kernel reconciliation action failed"
+    );
+}
+
+fn log_sync_recovered(node_id: i64, uid: i64, action: &str, identity: &str, attempts: u32, outcome: &str) {
+    if attempts > 1 || outcome == "already_absent" || outcome == "already_exists" {
+        tracing::info!(
+            node_id = node_id,
+            uid = uid,
+            action = action,
+            failure_type = outcome,
+            attempts = attempts,
+            identity = identity,
+            "user kernel reconciliation action succeeded"
+        );
+    }
+}
+
+fn desired_user_map(tag: &str, users: &[UserInfo]) -> BTreeMap<String, UserInfo> {
+    let mut desired = BTreeMap::new();
+    for user in users {
+        desired.insert(build_user_tag(tag, user), user.clone());
+    }
+    desired
+}
+
+fn last_failure(state: &UserSyncState, action: &str, identity: &str) -> Option<String> {
+    state.last_failures.get(&op_key(action, identity)).cloned()
+}
+
+fn attempts_of(state: &UserSyncState, action: &str, identity: &str) -> u32 {
+    state.attempts.get(&op_key(action, identity)).copied().unwrap_or(0)
+}
+
+fn uid_from_identity(identity: &str) -> i64 {
+    identity.rsplit_once('|').and_then(|(_, uid)| uid.parse::<i64>().ok()).unwrap_or(0)
+}
+
+/// Pending explanation for an identity whose kernel presence is unknown. The most recent operation may be
+/// a failed Add/AlreadyExists, an ambiguous Remove, or a failed compensating Remove.
+fn uncertain_pending_reason(state: &UserSyncState, identity: &str) -> (u32, Option<String>) {
+    for action in ["compensate_remove", "add", "remove"] {
+        let attempts = attempts_of(state, action, identity);
+        if attempts > 0 {
+            return (attempts, last_failure(state, action, identity));
+        }
+    }
+    (0, None)
+}
+
+fn pending_items_for(desired: &BTreeMap<String, UserInfo>, state: &UserSyncState) -> Vec<PendingUser> {
+    let mut pending = Vec::new();
+    // Obsolete entries and old configs still present in the kernel.
+    for (identity, old) in &state.applied {
+        match desired.get(identity) {
+            Some(new_user) if new_user == old => {}
+            Some(new_user) => pending.push(PendingUser {
+                uid: new_user.uid,
+                identity: identity.clone(),
+                action: "replace".to_string(),
+                attempts: attempts_of(state, "remove", identity),
+                last_failure: last_failure(state, "remove", identity),
+            }),
+            None => match desired.values().find(|new_user| new_user.uid == old.uid) {
+                // Credential-derived kernel identities can change for the same panel user. The old identity
+                // must be confirmed absent before the new identity may be applied.
+                Some(new_user) => pending.push(PendingUser {
+                    uid: new_user.uid,
+                    identity: identity.clone(),
+                    action: "replace".to_string(),
+                    attempts: attempts_of(state, "remove", identity),
+                    last_failure: last_failure(state, "remove", identity),
+                }),
+                None => pending.push(PendingUser {
+                    uid: old.uid,
+                    identity: identity.clone(),
+                    action: "remove".to_string(),
+                    attempts: attempts_of(state, "remove", identity),
+                    last_failure: last_failure(state, "remove", identity),
+                }),
+            },
+        }
+    }
+    // Unknown-presence identities are not allowed to disappear from pending when the desired list drops them:
+    // an earlier Add may have landed, or an ambiguous Remove may have left the credential behind.
+    for identity in &state.uncertain_adds {
+        if desired.contains_key(identity) {
+            continue;
+        }
+        let uid = uid_from_identity(identity);
+        let (attempts, failure) = uncertain_pending_reason(state, identity);
+        match desired.values().find(|new_user| new_user.uid == uid) {
+            Some(new_user) => pending.push(PendingUser {
+                uid: new_user.uid,
+                identity: identity.clone(),
+                action: "replace".to_string(),
+                attempts,
+                last_failure: failure,
+            }),
+            None => pending.push(PendingUser {
+                uid,
+                identity: identity.clone(),
+                action: "remove".to_string(),
+                attempts,
+                last_failure: failure,
+            }),
+        }
+    }
+    // Desired entries not confirmed in the kernel with exactly the desired config.
+    for (identity, user) in desired {
+        if state.applied.get(identity) == Some(user) {
+            continue;
+        }
+        if state.applied.contains_key(identity) || state.applied.values().any(|old| old.uid == user.uid) {
+            // Already represented as "replace" against the old confirmed identity above.
+            continue;
+        }
+        if state.uncertain_adds.contains(identity) {
+            let (attempts, failure) = uncertain_pending_reason(state, identity);
+            pending.push(PendingUser {
+                uid: user.uid,
+                identity: identity.clone(),
+                action: "add".to_string(),
+                attempts,
+                last_failure: failure,
+            });
+            continue;
+        }
+        if state.uncertain_adds.iter().any(|other| other != identity && uid_from_identity(other) == user.uid) {
+            // Represented as "replace" against the uncertain old identity above. No new credential may be
+            // added until that identity has been explicitly removed.
+            continue;
+        }
+        pending.push(PendingUser {
+            uid: user.uid,
+            identity: identity.clone(),
+            action: "add".to_string(),
+            attempts: attempts_of(state, "add", identity),
+            last_failure: last_failure(state, "add", identity),
+        });
+    }
+    pending
+}
+
 impl Controller {
     pub fn new(panel_type: String, api: Arc<dyn Api>, config: ControllerConfig) -> Arc<Self> {
         let client_info = api.describe();
@@ -65,6 +426,7 @@ impl Controller {
             node_info: RwLock::new(NodeInfo::default()),
             tag: RwLock::new(String::new()),
             users: RwLock::new(Vec::new()),
+            user_sync: Mutex::new(UserSyncState::default()),
             started_at: Instant::now(),
             auto_limit: Mutex::new(AutoLimitState::default()),
             last_cert_check: Mutex::new(Instant::now()),
@@ -113,21 +475,280 @@ impl Controller {
         Ok(())
     }
 
-    /// Add all current users to this controller's inbound through the xray gRPC API.
+    /// Legacy convenience wrapper: succeeds only when every desired user is kernel-confirmed.
     pub async fn add_all_users(&self, client: &XrayClient) -> Result<usize, String> {
+        let report = self.reconcile_users(client).await;
+        if report.converged {
+            Ok(report.added)
+        } else {
+            Err(report.summary())
+        }
+    }
+
+    /// The xray process was restarted (or is about to be treated as empty): no user is applied in the new kernel
+    /// until a fresh AddUser is confirmed. Desired users are intentionally kept.
+    pub fn mark_kernel_reset(&self) {
+        let mut st = self.user_sync.lock().unwrap();
+        st.applied.clear();
+        st.uncertain_adds.clear();
+        st.attempts.clear();
+        st.last_failures.clear();
+    }
+
+    /// Read-only view of desired vs kernel-confirmed applied users and every outstanding operation.
+    pub fn user_sync_snapshot(&self) -> UserSyncReport {
+        let tag = self.current_tag();
+        let desired = desired_user_map(&tag, &self.current_users());
+        let st = self.user_sync.lock().unwrap();
+        let pending_items = pending_items_for(&desired, &st);
+        let converged = pending_items.is_empty();
+        UserSyncReport {
+            desired: desired.len(),
+            applied: st.applied.len(),
+            pending: pending_items.len(),
+            pending_items,
+            converged,
+            ..Default::default()
+        }
+    }
+
+    /// Reconcile the panel-desired user set with the kernel-confirmed applied set.
+    ///
+    /// Only an explicit AddUser/RemoveUser success (or a protocol idempotency result such as already-exists /
+    /// not-found) changes `applied`. Definite rejections and ambiguous outcomes (timeout, disconnect, unknown
+    /// error) leave the operation pending; every later monitor cycle retries it regardless of panel 304s or an
+    /// unchanged list. Each user is handled independently so one failure never blocks the others.
+    pub async fn reconcile_users(&self, client: &XrayClient) -> UserSyncReport {
         let tag = self.current_tag();
         let node = self.node();
-        let users = self.current_users();
-        let built = build_users(&self.panel_type, &node, &users, &tag)?;
-        let mut added = 0usize;
-        for u in built {
-            let email = u.email.clone();
-            match client.add_user(&tag, u).await {
-                Ok(()) => added += 1,
-                Err(e) => tracing::warn!("AddUser {} to {} failed: {}", email, tag, e),
+        let desired = desired_user_map(&tag, &self.current_users());
+        let node_id = self.client_info.node_id;
+        let (applied_snapshot, uncertain_snapshot): (Vec<(String, UserInfo)>, Vec<String>) = {
+            let st = self.user_sync.lock().unwrap();
+            (
+                st.applied.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                st.uncertain_adds.iter().cloned().collect(),
+            )
+        };
+        let mut report = UserSyncReport { desired: desired.len(), applied: applied_snapshot.len(), ..Default::default() };
+
+        // Phase 1: remove users that are no longer desired, and old configs that must be replaced. The applied
+        // entry changes only after the kernel explicitly confirms absence (including idempotent not-found).
+        for (identity, old) in &applied_snapshot {
+            let obsolete = match desired.get(identity) {
+                Some(new_user) => new_user != old,
+                None => true,
+            };
+            if !obsolete {
+                continue;
+            }
+            match client.remove_user(&tag, identity).await {
+                Ok(()) => {
+                    let prev = {
+                        let mut st = self.user_sync.lock().unwrap();
+                        st.applied.remove(identity);
+                        st.uncertain_adds.remove(identity);
+                        clear_op_attempts(&mut st, "remove", identity)
+                    };
+                    report.removed += 1;
+                    log_sync_recovered(node_id, old.uid, "remove", identity, prev + 1, "confirmed");
+                }
+                Err(e) => match classify_remove_error(&e) {
+                    RemoveOutcome::AlreadyAbsent => {
+                        let prev = {
+                            let mut st = self.user_sync.lock().unwrap();
+                            st.applied.remove(identity);
+                            st.uncertain_adds.remove(identity);
+                            clear_op_attempts(&mut st, "remove", identity)
+                        };
+                        report.removed += 1;
+                        log_sync_recovered(node_id, old.uid, "remove", identity, prev + 1, "already_absent");
+                    }
+                    RemoveOutcome::Definite => {
+                        let mut st = self.user_sync.lock().unwrap();
+                        record_sync_failure(node_id, &mut st, &mut report, old.uid, "remove", identity, "definite");
+                    }
+                    RemoveOutcome::Ambiguous => {
+                        let mut st = self.user_sync.lock().unwrap();
+                        // The credential may or may not still be present. Do not keep it in the confirmed applied
+                        // ledger: park the identity in the unknown-presence set so a later cycle must explicitly
+                        // remove it before this identity (or a different identity of the same uid) can converge.
+                        st.applied.remove(identity);
+                        st.uncertain_adds.insert(identity.clone());
+                        record_sync_failure(node_id, &mut st, &mut report, old.uid, "remove", identity, "ambiguous");
+                    }
+                },
             }
         }
-        Ok(added)
+
+        // Phase 1.5: identities whose earlier Add/Remove outcome was unknown are not owned by `desired`.
+        // Even when the panel has since dropped the user (or never listed it), their possible kernel
+        // credential must be explicitly removed. This also covers identities parked here during Phase 1
+        // in an earlier cycle. RPCs are only issued for identities already parked at the start of the pass.
+        for identity in &uncertain_snapshot {
+            if desired.contains_key(identity) {
+                continue;
+            }
+            let uid = uid_from_identity(identity);
+            match client.remove_user(&tag, identity).await {
+                Ok(()) => {
+                    let prev = {
+                        let mut st = self.user_sync.lock().unwrap();
+                        st.uncertain_adds.remove(identity);
+                        clear_op_attempts(&mut st, "add", identity);
+                        clear_op_attempts(&mut st, "remove", identity);
+                        clear_op_attempts(&mut st, "compensate_remove", identity)
+                    };
+                    log_sync_recovered(node_id, uid, "compensate_remove", identity, prev + 1, "confirmed");
+                }
+                Err(e) => match classify_remove_error(&e) {
+                    RemoveOutcome::AlreadyAbsent => {
+                        let prev = {
+                            let mut st = self.user_sync.lock().unwrap();
+                            st.uncertain_adds.remove(identity);
+                            clear_op_attempts(&mut st, "add", identity);
+                            clear_op_attempts(&mut st, "remove", identity);
+                            clear_op_attempts(&mut st, "compensate_remove", identity)
+                        };
+                        log_sync_recovered(node_id, uid, "compensate_remove", identity, prev + 1, "already_absent");
+                    }
+                    RemoveOutcome::Definite => {
+                        let mut st = self.user_sync.lock().unwrap();
+                        record_sync_failure(node_id, &mut st, &mut report, uid, "compensate_remove", identity, "definite");
+                    }
+                    RemoveOutcome::Ambiguous => {
+                        let mut st = self.user_sync.lock().unwrap();
+                        record_sync_failure(node_id, &mut st, &mut report, uid, "compensate_remove", identity, "ambiguous");
+                    }
+                },
+            }
+        }
+
+        // Phase 2: add every desired user that is not kernel-confirmed with exactly this config.
+        for (identity, user) in &desired {
+            {
+                let st = self.user_sync.lock().unwrap();
+                // Either already applied with this config, or an obsolete applied entry (possibly under a
+                // credential-derived identity for the same uid) could not be removed yet.
+                if st.applied.contains_key(identity) || st.applied.values().any(|old| old.uid == user.uid) {
+                    continue;
+                }
+            }
+            let uncertain_prior_add = self.user_sync.lock().unwrap().uncertain_adds.contains(identity);
+            if uncertain_prior_add {
+                // The previous Add may have reached the kernel even though its response was lost. Confirm absence
+                // before adding the current desired config, otherwise an old credential could survive behind an
+                // "already exists" answer to the next Add.
+                match client.remove_user(&tag, identity).await {
+                    Ok(()) => {
+                        let prev = {
+                            let mut st = self.user_sync.lock().unwrap();
+                            st.uncertain_adds.remove(identity);
+                            clear_op_attempts(&mut st, "compensate_remove", identity)
+                        };
+                        log_sync_recovered(node_id, user.uid, "compensate_remove", identity, prev + 1, "confirmed");
+                    }
+                    Err(e) => match classify_remove_error(&e) {
+                        RemoveOutcome::AlreadyAbsent => {
+                            let prev = {
+                                let mut st = self.user_sync.lock().unwrap();
+                                st.uncertain_adds.remove(identity);
+                                clear_op_attempts(&mut st, "compensate_remove", identity)
+                            };
+                            log_sync_recovered(node_id, user.uid, "compensate_remove", identity, prev + 1, "already_absent");
+                        }
+                        RemoveOutcome::Definite => {
+                            let mut st = self.user_sync.lock().unwrap();
+                            record_sync_failure(node_id, &mut st, &mut report, user.uid, "compensate_remove", identity, "definite");
+                            continue;
+                        }
+                        RemoveOutcome::Ambiguous => {
+                            let mut st = self.user_sync.lock().unwrap();
+                            record_sync_failure(node_id, &mut st, &mut report, user.uid, "compensate_remove", identity, "ambiguous");
+                            continue;
+                        }
+                    },
+                }
+            }
+            {
+                let st = self.user_sync.lock().unwrap();
+                // Another unknown-presence identity for this same panel user could not be cleared yet.
+                // Adding the replacement now would leave the old credential usable alongside the new one.
+                if st.uncertain_adds.iter().any(|other| other != identity && uid_from_identity(other) == user.uid) {
+                    continue;
+                }
+            }
+
+            let built = match build_users(&self.panel_type, &node, std::slice::from_ref(user), &tag) {
+                Ok(mut one) if one.len() == 1 => one.remove(0),
+                _ => {
+                    // Incomplete/invalid account data is a definite local failure; never an RPC success.
+                    let mut st = self.user_sync.lock().unwrap();
+                    record_sync_failure(node_id, &mut st, &mut report, user.uid, "add", identity, "invalid_user");
+                    continue;
+                }
+            };
+
+            let add_result = client.add_user(&tag, built).await;
+            let succeeded = match &add_result {
+                Ok(()) => true,
+                Err(e) => match classify_add_error(e) {
+                    AddOutcome::AlreadyExists => {
+                        // "Already exists" proves only that some credential is registered under this identity,
+                        // not that it is the desired config. An earlier attempt may have stored an old password
+                        // (or one arrived outside this ledger). Treat it like a possibly-landed Add: compensate
+                        // with an explicitly confirmed RemoveUser before adding the desired account again.
+                        let mut st = self.user_sync.lock().unwrap();
+                        st.uncertain_adds.insert(identity.clone());
+                        record_sync_failure(node_id, &mut st, &mut report, user.uid, "add", identity, "already_exists");
+                        false
+                    }
+                    AddOutcome::Definite => {
+                        let mut st = self.user_sync.lock().unwrap();
+                        record_sync_failure(node_id, &mut st, &mut report, user.uid, "add", identity, "definite");
+                        false
+                    }
+                    AddOutcome::Ambiguous => {
+                        let mut st = self.user_sync.lock().unwrap();
+                        st.uncertain_adds.insert(identity.clone());
+                        record_sync_failure(node_id, &mut st, &mut report, user.uid, "add", identity, "ambiguous");
+                        false
+                    }
+                },
+            };
+            if succeeded {
+                let prev = {
+                    let mut st = self.user_sync.lock().unwrap();
+                    st.applied.insert(identity.clone(), user.clone());
+                    st.uncertain_adds.remove(identity);
+                    clear_op_attempts(&mut st, "compensate_remove", identity);
+                    clear_op_attempts(&mut st, "remove", identity);
+                    clear_op_attempts(&mut st, "add", identity)
+                };
+                report.added += 1;
+                report.newly_applied.push(user.clone());
+                let total = prev + 1;
+                if total > 1 {
+                    tracing::info!(
+                        node_id = node_id,
+                        uid = user.uid,
+                        action = "add",
+                        failure_type = "confirmed",
+                        attempts = total,
+                        "user kernel reconciliation action succeeded"
+                    );
+                }
+            }
+        }
+
+        {
+            let st = self.user_sync.lock().unwrap();
+            report.applied = st.applied.len();
+            report.pending_items = pending_items_for(&desired, &st);
+            report.pending = report.pending_items.len();
+            report.converged = report.pending == 0;
+        }
+        report
     }
 
     /// Run one periodic monitor cycle (node monitor + user monitor + cert monitor).
@@ -144,95 +765,85 @@ impl Controller {
         let _guard = app.op_lock.lock().await;
 
         // 1. Node info
-        let mut node_changed = true;
         let old_node = self.node();
-        let new_node = match self.api.get_node_info().await {
-            Ok(n) => n,
-            Err(e) if e.is_not_modified() => {
-                node_changed = false;
-                old_node.clone()
+        let (new_node, node_changed) = match self.api.get_node_info().await {
+            Ok(n) if n.port == 0 => {
+                tracing::error!("node {} server port must > 0", self.client_info.node_id);
+                (old_node.clone(), false)
             }
+            Ok(n) => (n, true),
+            Err(e) if e.is_not_modified() => (old_node.clone(), false),
             Err(e) => {
+                // Keep the last known-good node info. Do not return: outstanding user operations still need
+                // their periodic retry even while one panel read is failing.
                 tracing::warn!("node {} get node info failed: {}", self.client_info.node_id, e);
-                return;
+                (old_node.clone(), false)
             }
         };
-        if new_node.port == 0 {
-            tracing::error!("node {} server port must > 0", self.client_info.node_id);
-            return;
-        }
 
-        // 2. User list
-        let mut users_changed = true;
-        let old_users = self.current_users();
-        let new_users = match self.api.get_user_list().await {
-            Ok(u) => u,
+        // 2. User list. Only a validated Ok payload defines new desire. 304 and any error (including a rejected
+        // bad envelope/incomplete list from the API layer) keep desired/applied/pending exactly as they were,
+        // while reconciliation below still retries work that was already pending from earlier cycles.
+        let (new_users, users_changed) = match self.api.get_user_list().await {
+            Ok(u) => (u, true),
             Err(e) if e.is_not_modified() => {
-                users_changed = false;
-                old_users.clone()
+                (self.current_users(), false)
             }
             Err(e) => {
                 tracing::warn!("node {} get user list failed: {}", self.client_info.node_id, e);
-                return;
+                (self.current_users(), false)
             }
         };
+        // Only a fully validated Ok list (the API layer rejects bad envelopes/items) may replace the
+        // authoritative panel-desired set. 304 and errors keep the previous desired/applied/pending state.
+        if users_changed {
+            *self.users.write().unwrap() = new_users.clone();
+        }
 
         // 3. Node changed -> rebuild whole xray config & restart (also re-adds all users).
-        if node_changed {
-            if old_node != new_node {
-                tracing::info!(
-                    "node {} info changed (port {} -> {}), reloading xray config",
-                    self.client_info.node_id,
-                    old_node.port,
-                    new_node.port
-                );
-                if let Err(e) = app.reload_with_node_change(self, new_node.clone(), new_users.clone()).await {
-                    tracing::error!("reload xray with changed node failed: {}", e);
-                    return;
-                }
-                self.sync_rules(app).await;
+        if node_changed && old_node != new_node {
+            tracing::info!(
+                "node {} info changed (port {} -> {}), reloading xray config",
+                self.client_info.node_id,
+                old_node.port,
+                new_node.port
+            );
+            if let Err(e) = app.reload_with_node_change(self, new_node.clone(), self.current_users()).await {
+                tracing::error!("reload xray with changed node failed: {}", e);
                 return;
             }
-            node_changed = false;
+            self.sync_rules(app).await;
+            return;
         }
 
         // 4. Rules (every cycle)
         self.sync_rules(app).await;
 
-        // 5. Incremental user sync
-        if node_changed {
-            return;
-        }
+        // 5. Reconcile desired users against kernel-confirmed state. This runs every cycle, including
+        // panel 304s and lists identical to the previous snapshot, so pending work is always retried.
         let tag = self.current_tag();
-        if users_changed {
-            let (deleted, added) = compare_user_list(&old_users, &new_users);
-            let client = app.xray_client();
-            for u in &deleted {
-                let email = build_user_tag(&tag, u);
-                if let Err(e) = client.remove_user(&tag, &email).await {
-                    tracing::warn!("RemoveUser {} from {} failed: {}", email, tag, e);
-                }
+        let report = self.reconcile_users(&app.xray_client()).await;
+        if !report.newly_applied.is_empty() {
+            // Limiter bookkeeping only follows users the kernel has actually accepted this pass. Removal of
+            // old limiter entries is outside P0-1 and intentionally unchanged.
+            if let Err(e) = app.limiter.update_inbound_limiter(&tag, &report.newly_applied) {
+                tracing::warn!("update limiter failed: {}", e);
             }
-            if !added.is_empty() {
-                let node = self.node();
-                match build_users(&self.panel_type, &node, &added, &tag) {
-                    Ok(built) => {
-                        for u in built {
-                            let email = u.email.clone();
-                            if let Err(e) = client.add_user(&tag, u).await {
-                                tracing::warn!("AddUser {} to {} failed: {}", email, tag, e);
-                            }
-                        }
-                    }
-                    Err(e) => tracing::warn!("build users failed: {}", e),
-                }
-                if let Err(e) = app.limiter.update_inbound_limiter(&tag, &added) {
-                    tracing::warn!("update limiter failed: {}", e);
-                }
-            }
-            tracing::info!("node {}: {} user deleted, {} user added", self.client_info.node_id, deleted.len(), added.len());
         }
-        *self.users.write().unwrap() = new_users;
+        if report.converged {
+            if users_changed || report.added > 0 || report.removed > 0 {
+                tracing::info!(node_id = self.client_info.node_id, "user sync: {}", report.summary());
+            }
+        } else {
+            tracing::warn!(
+                node_id = self.client_info.node_id,
+                desired = report.desired,
+                applied = report.applied,
+                pending = report.pending,
+                "user sync NOT converged; pending operations stay queued for the next cycle: {}",
+                report.summary()
+            );
+        }
     }
 
     async fn sync_rules(&self, app: &Arc<App>) {
@@ -533,5 +1144,50 @@ mod tests {
         let s = format_ts(1_797_000_000);
         assert_eq!(s.len(), 14);
         assert_eq!(&s[2..3], "-");
+    }
+
+    #[test]
+    fn absent_user_is_not_confused_with_missing_inbound_or_ambiguous_rpc() {
+        // Protocol/user-absent answers, including the fake kernel's code_name form.
+        for msg in [
+            "AlterInbound(tag) failed: User tag|a@b|1 not found.",
+            "AlterInbound(tag) failed: user \"tag|a@b|1\" not found in inbound \"tag\"",
+            "AlterInbound(tag) failed: User V2ray_0.0.0.0_443|handler@example.com|9 not found.",
+            "user_not_found",
+            "no such user",
+        ] {
+            assert_eq!(classify_remove_error(msg), RemoveOutcome::AlreadyAbsent, "{msg}");
+        }
+        // A missing destination is not proof the credential is gone; it must remain applied/pending.
+        for msg in [
+            "AlterInbound(tag) failed: inbound \"tag\" not found",
+            "AlterInbound(tag) failed: failed to get handler: tag",
+            "AlterInbound(tag) failed: handler not found",
+            "failed to get user handler: not found",
+            "failed to remove user: handler not found",
+            "user inbound handler not found",
+            "AlterInbound(tag) failed: request timed out",
+            "AlterInbound(tag) failed: permission denied",
+            "AlterInbound(tag) failed: failed to remove user: transport reset",
+        ] {
+            assert_ne!(classify_remove_error(msg), RemoveOutcome::AlreadyAbsent, "{msg}");
+        }
+        assert_eq!(classify_remove_error("AlterInbound(tag) failed: invalid argument"), RemoveOutcome::Definite);
+        assert_eq!(classify_remove_error("AlterInbound(tag) failed: failed to get handler: tag"), RemoveOutcome::Ambiguous);
+    }
+
+    #[test]
+    fn add_error_classification_is_conservative() {
+        assert_eq!(classify_add_error("user_already_exists"), AddOutcome::AlreadyExists);
+        assert_eq!(classify_add_error("AlterInbound(tag) failed: invalid user uuid"), AddOutcome::Definite);
+        // Generic server wrappers/transport errors do not prove the kernel rejected the mutation.
+        for msg in [
+            "AlterInbound(tag) failed: failed to add user: internal I/O error",
+            "AlterInbound(tag) failed: transport reset",
+            "AlterInbound(tag) failed: permission denied while writing state",
+            "simulated_timeout: response_lost",
+        ] {
+            assert_ne!(classify_add_error(msg), AddOutcome::Definite, "{msg}");
+        }
     }
 }

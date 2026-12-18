@@ -266,20 +266,38 @@ impl Api for ApiClient {
         if resp.status().as_u16() == 304 {
             return Err(ApiError::NotModified(USER_NOT_MODIFIED));
         }
-        self.set_etag_from("users", &resp);
+        // Validate the whole authoritative list before committing its ETag.
+        let response_etag = header_etag(&resp);
         let value = self.parse_response(resp, path).await?;
-        let users: Vec<User> = value
-            .get("users")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| ApiError::other(format!("unmarshal users failed: {}", e)))?
-            .unwrap_or_default();
-        if users.is_empty() {
+        let root = value
+            .as_object()
+            .ok_or_else(|| ApiError::other("unmarshal users failed: response must be a JSON object"))?;
+        let raw_users = match root.get("users") {
+            Some(Value::Array(items)) => items,
+            Some(_) => return Err(ApiError::other("unmarshal users failed: 'users' must be an array")),
+            None => return Err(ApiError::other("unmarshal users failed: missing 'users' array")),
+        };
+        // Keep the existing conservative rejection of an empty/missing GoV2Panel list.
+        if raw_users.is_empty() {
             return Err(ApiError::other("users is null"));
         }
+        let mut users: Vec<User> = Vec::with_capacity(raw_users.len());
+        for (idx, item) in raw_users.iter().enumerate() {
+            let what = format!("gov2panel users[{}]", idx);
+            let obj = list_item_object(item, "gov2panel users", idx)?;
+            let _ = required_id(obj, "id", &what)?;
+            let _ = required_string(obj, "uuid", &what)?;
+            if let Some(speed) = optional_i64(obj, "speed_limit", &what)? {
+                if speed < 0 {
+                    return Err(ApiError::other(format!("{}: 'speed_limit' must not be negative", what)));
+                }
+            }
+            let u: User = serde_json::from_value(item.clone())
+                .map_err(|e| ApiError::other(format!("unmarshal users failed at {}: {}", what, e)))?;
+            users.push(u);
+        }
         let mut out = Vec::with_capacity(users.len());
-        for u in users {
+        for u in &users {
             let speed_limit = if self.speed_limit > 0.0 {
                 ((self.speed_limit * 1000000.0) / 8.0) as u64
             } else {
@@ -294,10 +312,11 @@ impl Api for ApiClient {
                 ..Default::default()
             };
             if self.node_type == "Shadowsocks" {
-                info.passwd = u.uuid;
+                info.passwd = u.uuid.clone();
             }
             out.push(info);
         }
+        store_etag_header(&mut self.etags.lock().unwrap(), "users", response_etag);
         Ok(out)
     }
 

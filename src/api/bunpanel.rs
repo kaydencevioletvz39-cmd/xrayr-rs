@@ -161,7 +161,7 @@ impl ApiClient {
     async fn parse_response(&self, resp: reqwest::Response, path: &str) -> ApiResult<Response> {
         let status = resp.status();
         let text = resp.text().await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
-        if status.as_u16() > 400 {
+        if status.as_u16() >= 400 {
             return Err(ApiError::other(format!("request {} failed: {}", self.url(path), body_snippet(&text))));
         }
         let parsed: Response = serde_json::from_str(&text)
@@ -313,12 +313,27 @@ impl Api for ApiClient {
         if resp.status().as_u16() == 304 {
             return Err(ApiError::NotModified(USER_NOT_MODIFIED));
         }
-        self.set_etag_from("users", &resp);
+        // Commit the ETag only after the business status and every user item have been accepted.
+        let response_etag = header_etag(&resp);
         let parsed = self.parse_response(resp, path).await?;
-        let datas = parsed.datas.unwrap_or(Value::Array(vec![]));
-        let users: Vec<User> = serde_json::from_value(datas)
-            .map_err(|e| ApiError::other(format!("unmarshal user list failed: {}", e)))?;
-        Ok(self.parse_user_list_response(&users))
+        let datas = parsed
+            .datas
+            .ok_or_else(|| ApiError::other("unmarshal user list failed: missing 'datas' array"))?;
+        let raw_users = list_items(&datas, "bunpanel datas")?;
+        let mut users: Vec<User> = Vec::with_capacity(raw_users.len());
+        for (idx, item) in raw_users.iter().enumerate() {
+            let what = format!("bunpanel datas[{}]", idx);
+            let obj = list_item_object(item, "bunpanel datas", idx)?;
+            let id = required_id(obj, "id", &what)?;
+            let uuid = required_string(obj, "uuid", &what)?.to_string();
+            let speed_limit = optional_f64(obj, "speedLimit", &what)?.unwrap_or(0.0);
+            let device_limit = optional_i64(obj, "ipLimit", &what)?.unwrap_or(0);
+            let alive_ip = optional_i64(obj, "onlineIp", &what)?.unwrap_or(0);
+            users.push(User { id, uuid, speed_limit, device_limit, alive_ip });
+        }
+        let mapped = self.parse_user_list_response(&users);
+        store_etag_header(&mut self.etags.lock().unwrap(), "users", response_etag);
+        Ok(mapped)
     }
 
     async fn report_node_online_users(&self, online: &[OnlineUser]) -> ApiResult<()> {
