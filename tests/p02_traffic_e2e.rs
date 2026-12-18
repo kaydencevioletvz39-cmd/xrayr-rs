@@ -1236,10 +1236,13 @@ async fn real_xray_new_generation_new_process_starts_from_zero_and_preserves_old
     assert_eq!(zero_cycle.dispatch.skipped.as_deref(), Some("no_pending"));
     assert_eq!(panel.requests().len(), 0, "old pending obligation must not be sent under the new target/generation");
     let snap_zero = mgr_new.snapshot();
-    assert_eq!(snap_zero.records.len(), 1);
-    assert_eq!(snap_zero.records[0].id, old_rec.id);
-    assert_eq!(snap_zero.records[0].state, RecordState::Pending);
-    assert_eq!(snap_zero.records[0].generation, "gen-old");
+    // S3 facade contract: a generation-bound manager sees only its own generation. Before new
+    // traffic, gen-new has no records/watermarks; old gen-old facts remain durable and are checked
+    // positively through gen-old's own facade after mgr_new is dropped below.
+    assert!(snap_zero.records.is_empty(), "gen-new facade must not show old gen-old pending");
+    assert!(snap_zero.watermarks.is_empty());
+    assert!(snap_zero.frozen.is_empty());
+    assert!(snap_zero.paused_targets.is_empty());
 
     // First new-generation real traffic: obligation is the full new cumulative from zero baseline.
     let (sent_new, recv_new) = traffic_round(&kernel_new, target.port, 4096, 2).await.expect("new generation traffic");
@@ -1277,35 +1280,57 @@ async fn real_xray_new_generation_new_process_starts_from_zero_and_preserves_old
         "panel must receive only the new generation's full amount, never old pending or a blend"
     );
     let snap = mgr_new.snapshot();
-    assert_eq!(snap.records.len(), 2);
-    let old_after = snap.records.iter().find(|r| r.id == old_rec.id).unwrap();
-    assert_eq!(old_after.generation, "gen-old");
-    assert_eq!((old_after.upload, old_after.download), (up_old, down_old), "old pending amount/generation must remain untouched");
-    assert_eq!(old_after.state, RecordState::Pending);
-    assert_eq!(old_after.attempts, 0);
+    assert_eq!(snap.records.len(), 1, "gen-new facade exposes only the new generation record");
     let new_after = snap.records.iter().find(|r| r.id == new_rec.id).unwrap();
     assert_eq!(new_after.generation, "gen-new");
     assert_eq!(new_after.state, RecordState::Acked);
+    assert_eq!(new_after.attempts, 1);
+    assert_eq!((new_after.upload, new_after.download), (up_new, down_new));
     assert_eq!(snap.paused_targets, Vec::<String>::new());
-    // Separate durable watermarks per generation, no mixing/offsetting.
-    assert_eq!(snap.watermarks.len(), 4);
-    assert!(snap.watermarks.iter().filter(|w| w.generation == "gen-old").all(|w| w.target == old_target_hash));
+    // Gen-new's own watermark namespace is full real cumulative; old namespace is not mixed in.
+    assert_eq!(snap.watermarks.len(), 2);
     assert!(snap.watermarks.iter().filter(|w| w.generation == "gen-new").all(|w| w.target == new_target_hash));
-    let old_marks: Vec<i64> = snap.watermarks.iter().filter(|w| w.generation == "gen-old").map(|w| w.value).collect();
-    let mut old_sorted = old_marks.clone();
-    old_sorted.sort_unstable();
-    assert_eq!(old_sorted, vec![up_old.min(down_old), up_old.max(down_old)]);
     let new_marks: Vec<i64> = snap.watermarks.iter().filter(|w| w.generation == "gen-new").map(|w| w.value).collect();
     let mut new_sorted = new_marks.clone();
     new_sorted.sort_unstable();
     assert_eq!(new_sorted, vec![up_new.min(down_new), up_new.max(down_new)]);
     let st = mgr_new.status();
     assert_eq!(st.generation_current.as_deref(), Some("gen-new"));
-    assert_target_counts(&st, &old_target_hash, 1, 0, 0, 0);
+    assert!(st.targets.iter().all(|t| t.target == new_target_hash), "gen-new status view must not include old target");
+    assert!(st.records.iter().all(|r| r.generation == "gen-new"));
+    assert!(st.watermarks.iter().all(|w| w.generation == "gen-new"));
     assert_target_counts(&st, &new_target_hash, 0, 0, 0, 1);
     assert_eq!(status_from_file(&mgr_new), st);
     eprintln!("[p02-e2e][newgen] old_pending preserved old_up={} old_down={} gen-old | new_full_acked up={} down={} gen-new | panel_requests={}", up_old, down_old, up_new, down_new, panel.requests().len());
     drop(mgr_new);
+    // Positive old-generation evidence after releasing the exclusive lock: opening the old
+    // generation's own manager re-reads the same real ledger and shows its original pending record
+    // and watermarks untouched by gen-new's seal/ACK activity.
+    {
+        let old_facade = manager(&work, "gen-old");
+        assert!(old_facade.ledger_error().is_none(), "{:?}", old_facade.ledger_error());
+        let old_snap = old_facade.snapshot();
+        assert_eq!(old_snap.records.len(), 1, "old gen-old pending must remain durable");
+        let old_after = &old_snap.records[0];
+        assert_eq!(old_after.id, old_rec.id);
+        assert_eq!(old_after.generation, "gen-old");
+        assert_eq!((old_after.upload, old_after.download), (up_old, down_old), "old pending original amount must remain untouched");
+        assert_eq!(old_after.state, RecordState::Pending);
+        assert_eq!(old_after.attempts, 0);
+        assert!(old_after.batch_id.is_none());
+        assert_eq!(old_snap.watermarks.len(), 2);
+        assert!(old_snap.watermarks.iter().all(|w| w.generation == "gen-old" && w.target == old_target_hash));
+        let mut old_sorted: Vec<i64> = old_snap.watermarks.iter().map(|w| w.value).collect();
+        old_sorted.sort_unstable();
+        assert_eq!(old_sorted, vec![up_old.min(down_old), up_old.max(down_old)], "old watermarks remain original cumulative");
+        let old_status = old_facade.status();
+        assert_eq!(old_status.generation_current.as_deref(), Some("gen-old"));
+        assert_eq!(old_status.totals.pending, 1);
+        assert_eq!(old_status.totals.acked, 0);
+        assert_target_counts(&old_status, &old_target_hash, 1, 0, 0, 0);
+        assert_eq!(status_from_file(&old_facade), old_status, "stopped old facade can still publish its own deterministic view");
+        eprintln!("[p02-e2e][newgen] old facade reopened: pending id={} gen={} upload={} download={} attempts=0 old_watermarks={:?}", old_after.id, old_after.generation, old_after.upload, old_after.download, old_sorted);
+    }
     assert_ledger_private(&work);
     assert_eq!(ledger_event_kinds(&work), vec!["commit", "commit", "attempt_started", "acked"]);
     let raw = ledger_text(&work);

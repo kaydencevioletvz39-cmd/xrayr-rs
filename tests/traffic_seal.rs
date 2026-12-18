@@ -190,11 +190,17 @@ async fn seal_with_delta_atomic_v2_idempotent_restart_old_obligation_delivery_an
     let got3 = receipt(m3.seal_generation(&r2, "gen-new", &SealPlan { targets: vec![SealTargetPlan { target: t2.clone(), tag: "vless-in".into(), users: vec![SealUser { uid: UID, user_tag: TAG.into() }] }] }).await);
     assert_eq!((got3.seal_seq, got3.created_record_ids.len(), got3.already_sealed), (6, 1, false));
     let st3 = m3.status();
-    assert_eq!(st3.sealed_generations.len(), 2);
-    assert_eq!(st3.totals.acked, 2);
+    // S3 facade view is generation-scoped: current gen-new sees only its own facts.
+    assert_eq!(st3.sealed_generations.len(), 1);
+    assert_eq!(st3.totals.acked, 0);
     assert_eq!(st3.totals.pending, 2, "new generation has its earlier pending plus the final seal delta");
-    assert!(st3.sealed_generations.iter().any(|s| s.generation == GEN && s.seal_seq == 2));
     assert!(st3.sealed_generations.iter().any(|s| s.generation == "gen-new" && s.seal_seq == 6));
+    drop(m3);
+    let old_view = mgr(&w, GEN).status();
+    assert_eq!(old_view.sealed_generations.len(), 1);
+    assert_eq!(old_view.totals.acked, 2);
+    assert_eq!(old_view.totals.pending, 0);
+    assert!(old_view.sealed_generations.iter().any(|s| s.generation == GEN && s.seal_seq == 2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

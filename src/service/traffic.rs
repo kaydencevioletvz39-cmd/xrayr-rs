@@ -26,6 +26,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(any(test, feature = "test-utils"))]
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -221,6 +223,189 @@ pub enum SealOutcome {
     Sealed(SealedGeneration),
     NotSealedDefinite { reason: &'static str },
     IndeterminatePersistence { reason: &'static str },
+}
+
+// ---------------------------------------------------------------------------
+// S3 authority lifecycle boundary (frozen v0.3). No runtime wiring in this slice.
+// ---------------------------------------------------------------------------
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReserveEvidence {
+    pub executor_id: String,
+    pub predecessor_generation: String,
+    pub predecessor_pid: Option<u32>,
+    pub predecessor_cleanup_confirmed: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateReadyEvidence {
+    pub candidate_pid: u32,
+    pub api_ready_asserted: bool,
+    pub api_port: Option<u16>,
+    pub readiness_evidence_sha256: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupConfirmedEvidence {
+    pub executor_id: String,
+    pub generation: String,
+    pub candidate_pid: Option<u32>,
+    pub cleanup_confirmed: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateReason {
+    ApiUnreadable,
+    EarlyExit,
+    SpawnFailed,
+    SealIndeterminate,
+    OperatorAbort,
+    RecoveryCleanup,
+}
+impl TerminateReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ApiUnreadable => "api_unreadable",
+            Self::EarlyExit => "early_exit",
+            Self::SpawnFailed => "spawn_failed",
+            Self::SealIndeterminate => "seal_indeterminate",
+            Self::OperatorAbort => "operator_abort",
+            Self::RecoveryCleanup => "recovery_cleanup",
+        }
+    }
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "api_unreadable" => Some(Self::ApiUnreadable),
+            "early_exit" => Some(Self::EarlyExit),
+            "spawn_failed" => Some(Self::SpawnFailed),
+            "seal_indeterminate" => Some(Self::SealIndeterminate),
+            "operator_abort" => Some(Self::OperatorAbort),
+            "recovery_cleanup" => Some(Self::RecoveryCleanup),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnknownTailRisk {
+    #[serde(rename = "unknown_tail_possible")]
+    Possible,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationClosure {
+    pub generation: String,
+    pub reason_code: String,
+    pub risk: UnknownTailRisk,
+    pub unknown_tail_possible: bool,
+    pub executor_id: String,
+    pub candidate_pid: Option<u32>,
+    pub cleanup_confirmed: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReserveReject {
+    StaleGenerationHandle,
+    CurrentNotClosed,
+    InvalidEvidence,
+    CleanupUnconfirmed,
+    PredecessorMismatch,
+    RecoveryReviewRequired,
+    LedgerFailClosed,
+    BindingDegraded,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReserveAttemptReport {
+    pub predecessor_generation: String,
+    pub attempted_generation: String,
+    pub rollback_succeeded: bool,
+}
+#[derive(Debug)]
+pub enum ReserveOutcome {
+    Reserved(GenerationAttempt),
+    Rejected { reason: ReserveReject },
+    IndeterminatePersistence { reason: &'static str, report: ReserveAttemptReport },
+}
+pub struct GenerationAttempt {
+    core: Arc<AuthorityCore>,
+    generation: String,
+    executor_id: String,
+    reservation_seq: u64,
+}
+impl GenerationAttempt {
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+    pub fn executor_id(&self) -> &str {
+        &self.executor_id
+    }
+}
+impl std::fmt::Debug for GenerationAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerationAttempt").field("generation", &self.generation).field("executor_id", &self.executor_id).field("reservation_seq", &self.reservation_seq).finish()
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivateReject {
+    StaleOrForeignAttempt,
+    NoCurrentReservation,
+    ReservationMismatch,
+    AlreadyActivated,
+    InvalidEvidence,
+    RecoveryReviewRequired,
+    LedgerFailClosed,
+    BindingDegraded,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivateAttemptReport {
+    pub attempted_generation: String,
+    pub candidate_pid: u32,
+    pub rollback_succeeded: bool,
+}
+#[derive(Debug)]
+pub enum ActivateOutcome {
+    Activated(Arc<TrafficManager>),
+    Rejected { reason: ActivateReject },
+    IndeterminatePersistence { reason: &'static str, report: ActivateAttemptReport },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminateReject {
+    StaleGenerationHandle,
+    NeverActivated,
+    NotReservedOrActivated,
+    InvalidEvidence,
+    CleanupUnconfirmed,
+    PidOrExecutorMismatch,
+    AlreadySealed,
+    TerminationConflict,
+    LedgerFailClosed,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminateOutcome {
+    TerminatedUnsealed { receipt: GenerationClosure },
+    AlreadyApplied { receipt: GenerationClosure },
+    Rejected { reason: TerminateReject },
+    IndeterminatePersistence { reason: &'static str },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorityHealth {
+    Healthy,
+    Sealing,
+    FrozenDegraded,
+    ReserveBindingDegraded,
+    ActivationBindingDegraded,
+    TerminationDegraded,
+    RecoveryReview,
+    LedgerFailClosed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveredDisk {
+    ReservedUnconfirmed,
+    ActivatedUnsealed,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerationState {
+    NeverActivated,
+    LegacyUnsealed,
+    ReservedUnconfirmed { executor_id: String, predecessor_generation: String },
+    BoundActive,
+    RecoveryReview { recovered_from: RecoveredDisk },
+    Sealed(SealedGeneration),
+    TerminatedUnsealed { reason_code: String, risk: UnknownTailRisk, unknown_tail_possible: bool },
+    AuthorityDegraded,
 }
 
 /// Testable async stat reader boundary. Production seal always uses `XrayClient::read_stat`
@@ -522,11 +707,39 @@ enum LedgerEvent {
         boundaries: Vec<SealBoundary>,
         targets_disabled: Vec<String>,
     },
+    GenerationReserved {
+        generation: String,
+        executor_id: String,
+        predecessor_generation: String,
+        predecessor_pid: Option<u32>,
+        predecessor_cleanup_confirmed: bool,
+    },
+    GenerationActivated {
+        generation: String,
+        executor_id: String,
+        candidate_pid: u32,
+        api_ready_asserted: bool,
+        api_port: Option<u16>,
+        readiness_evidence_sha256: Option<String>,
+    },
+    GenerationTerminatedUnsealed {
+        generation: String,
+        executor_id: String,
+        candidate_pid: Option<u32>,
+        cleanup_confirmed: bool,
+        reason_code: String,
+        risk: UnknownTailRisk,
+        unknown_tail_possible: bool,
+    },
 }
 
 fn event_frame_version(event: &LedgerEvent) -> u32 {
     match event {
-        LedgerEvent::Disposition { .. } | LedgerEvent::Seal { .. } => DISPOSITION_EVENT_VERSION,
+        LedgerEvent::Disposition { .. }
+        | LedgerEvent::Seal { .. }
+        | LedgerEvent::GenerationReserved { .. }
+        | LedgerEvent::GenerationActivated { .. }
+        | LedgerEvent::GenerationTerminatedUnsealed { .. } => DISPOSITION_EVENT_VERSION,
         _ => LEDGER_VERSION,
     }
 }
@@ -563,6 +776,26 @@ struct WatermarkKey {
     target: String,
     generation: String,
     counter: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReservedFact {
+    executor_id: String,
+    predecessor_generation: String,
+    predecessor_pid: Option<u32>,
+    reservation_seq: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivatedFact {
+    executor_id: String,
+    candidate_pid: u32,
+    api_port: Option<u16>,
+    readiness_evidence_sha256: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TerminatedFact {
+    executor_id: String,
+    candidate_pid: Option<u32>,
+    reason_code: String,
 }
 
 /// Exactly the three clients whose current success envelope is strict and verified in the contract.
@@ -616,6 +849,30 @@ fn random_generation() -> String {
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
+fn valid_executor_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+fn valid_sha256_hex(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// v0.4 errata C: predecessor_pid is the exact durable predecessor identity, never an optional
+/// check switch. Some(0) is always invalid; durable None accepts only None; pure legacy requires
+/// a trusted Some(nonzero) assertion. Returns "invalid_pid" or "mismatch".
+fn predecessor_pid_rule(activated: Option<&ActivatedFact>, terminated: Option<&TerminatedFact>, supplied: Option<u32>) -> Result<(), &'static str> {
+    if supplied == Some(0) {
+        return Err("invalid_pid");
+    }
+    if let Some(act) = activated {
+        return if supplied == Some(act.candidate_pid) { Ok(()) } else { Err("mismatch") };
+    }
+    if let Some(term) = terminated {
+        return if supplied == term.candidate_pid { Ok(()) } else { Err("mismatch") };
+    }
+    // Pure legacy predecessor with no new activated/terminated PID fact.
+    if matches!(supplied, Some(pid) if pid != 0) { Ok(()) } else { Err("mismatch") }
+}
 
 fn counter_hash(full_counter_name: &str) -> String {
     let mut hasher = Sha256::new();
@@ -640,10 +897,14 @@ struct ReplayState {
     records: BTreeMap<String, ObligationRecord>,
     watermarks: HashMap<WatermarkKey, i64>,
     frozen: HashMap<WatermarkKey, String>,
-    paused_targets: HashSet<String>,
+    paused_targets: HashSet<(String, String)>,
     dispositions: Vec<DispositionAudit>,
     disposition_ops: HashMap<String, usize>,
     sealed: BTreeMap<String, SealedGeneration>,
+    reserved: BTreeMap<String, ReservedFact>,
+    activated: BTreeMap<String, ActivatedFact>,
+    terminated: BTreeMap<String, TerminatedFact>,
+    lifecycle_current: Option<String>,
 }
 
 impl ReplayState {
@@ -655,7 +916,7 @@ impl ReplayState {
             // Live dispatch never calls this after AttemptStarted, so its own in-flight resend does
             // not self-pause; healthy restart first persists that raw InFlight as explicit Ambiguous.
             if matches!(record.state, RecordState::Ambiguous | RecordState::InFlight) {
-                self.paused_targets.insert(record.target.clone());
+                self.paused_targets.insert((record.generation.clone(), record.target.clone()));
             }
         }
     }
@@ -673,6 +934,16 @@ impl ReplayState {
                 }
                 if self.sealed.contains_key(generation) {
                     return Err(format!("commit for already sealed generation {}", generation));
+                }
+                if self.terminated.contains_key(generation) {
+                    return Err(format!("commit for terminated generation {}", generation));
+                }
+                if let Some(current) = &self.lifecycle_current {
+                    if generation != current || !self.activated.contains_key(current) {
+                        return Err("commit must target the current activated generation".into());
+                    }
+                } else if self.reserved.contains_key(generation) || self.activated.contains_key(generation) {
+                    return Err("commit for non-current generation".into());
                 }
                 for record in records {
                     if record.id.is_empty()
@@ -919,7 +1190,7 @@ impl ReplayState {
                 let remaining_same_target = self
                     .records
                     .values()
-                    .any(|r| r.target == *target && matches!(r.state, RecordState::Ambiguous | RecordState::InFlight) && !record_ids.contains(&r.id));
+                    .any(|r| r.target == *target && r.generation == *generation && matches!(r.state, RecordState::Ambiguous | RecordState::InFlight) && !record_ids.contains(&r.id));
                 if remaining_same_target != *target_still_paused {
                     return Err("disposition target_still_paused does not match resulting state".into());
                 }
@@ -942,6 +1213,16 @@ impl ReplayState {
             } => {
                 if generation.is_empty() || boundaries.is_empty() || self.sealed.contains_key(generation) {
                     return Err("invalid or duplicate seal event".into());
+                }
+                if self.terminated.contains_key(generation) {
+                    return Err("seal after termination is forbidden".into());
+                }
+                if let Some(current) = &self.lifecycle_current {
+                    if generation != current || !self.activated.contains_key(current) {
+                        return Err("seal must target the current activated generation".into());
+                    }
+                } else if self.reserved.contains_key(generation) || self.activated.contains_key(generation) {
+                    return Err("seal for unactivated reserved generation".into());
                 }
                 let mut boundary_map: BTreeMap<(String, String), &SealBoundary> = BTreeMap::new();
                 let mut target_disabled_policy: BTreeMap<String, bool> = BTreeMap::new();
@@ -1110,6 +1391,92 @@ impl ReplayState {
                 );
                 Ok(())
             }
+            LedgerEvent::GenerationReserved { generation, executor_id, predecessor_generation, predecessor_pid, predecessor_cleanup_confirmed } => {
+                if generation.is_empty() || !valid_executor_id(executor_id) || predecessor_generation.is_empty() || !*predecessor_cleanup_confirmed {
+                    return Err("invalid generation_reserved event".into());
+                }
+                let seen = self.reserved.contains_key(generation)
+                    || self.activated.contains_key(generation)
+                    || self.terminated.contains_key(generation)
+                    || self.sealed.contains_key(generation)
+                    || self.records.values().any(|r| r.generation == *generation)
+                    || self.watermarks.keys().any(|k| k.generation == *generation)
+                    || self.frozen.keys().any(|k| k.generation == *generation);
+                if seen {
+                    return Err("reservation generation already seen or duplicated".into());
+                }
+                let closed = if let Some(current) = &self.lifecycle_current {
+                    predecessor_generation == current && (self.sealed.contains_key(current) || self.terminated.contains_key(current))
+                } else {
+                    // Legacy current must already be durably closed.
+                    self.sealed.contains_key(predecessor_generation) || self.terminated.contains_key(predecessor_generation)
+                };
+                if !closed {
+                    return Err("reservation predecessor is not authority-current closed".into());
+                }
+                match predecessor_pid_rule(self.activated.get(predecessor_generation), self.terminated.get(predecessor_generation), *predecessor_pid) {
+                    Ok(()) => {}
+                    Err("invalid_pid") => return Err("reservation predecessor Some(0) is invalid".into()),
+                    Err(_) => return Err("reservation predecessor does not match persisted activated/terminated/legacy pid identity".into()),
+                }
+                if let Some(act) = self.activated.get(predecessor_generation) {
+                    if act.executor_id != *executor_id { return Err("reservation predecessor executor mismatch".into()); }
+                }
+                if let Some(term) = self.terminated.get(predecessor_generation) {
+                    if term.executor_id != *executor_id { return Err("reservation predecessor executor mismatch".into()); }
+                }
+                self.reserved.insert(generation.clone(), ReservedFact { executor_id: executor_id.clone(), predecessor_generation: predecessor_generation.clone(), predecessor_pid: *predecessor_pid, reservation_seq: 0 });
+                self.lifecycle_current = Some(generation.clone());
+                Ok(())
+            }
+            LedgerEvent::GenerationActivated { generation, executor_id, candidate_pid, api_ready_asserted, api_port, readiness_evidence_sha256 } => {
+                if !*api_ready_asserted || *candidate_pid == 0 || api_port == &Some(0) || readiness_evidence_sha256.as_ref().map(|h| !valid_sha256_hex(h)).unwrap_or(false) || !valid_executor_id(executor_id) {
+                    return Err("invalid generation_activated evidence".into());
+                }
+                let Some(res) = self.reserved.get(generation) else {
+                    return Err("activation without matching reservation".into());
+                };
+                if self.lifecycle_current.as_deref() != Some(generation.as_str()) || res.executor_id != *executor_id {
+                    return Err("activation does not match current reservation executor".into());
+                }
+                if self.activated.contains_key(generation) || self.sealed.contains_key(generation) || self.terminated.contains_key(generation) {
+                    return Err("generation already activated or closed".into());
+                }
+                self.activated.insert(generation.clone(), ActivatedFact { executor_id: executor_id.clone(), candidate_pid: *candidate_pid, api_port: *api_port, readiness_evidence_sha256: readiness_evidence_sha256.clone() });
+                Ok(())
+            }
+            LedgerEvent::GenerationTerminatedUnsealed { generation, executor_id, candidate_pid, cleanup_confirmed, reason_code, risk, unknown_tail_possible } => {
+                if !*cleanup_confirmed || *risk != UnknownTailRisk::Possible || !*unknown_tail_possible || TerminateReason::from_code(reason_code).is_none() || !valid_executor_id(executor_id) || candidate_pid == &Some(0) {
+                    return Err("invalid generation_terminated_unsealed event".into());
+                }
+                if self.sealed.contains_key(generation) {
+                    return Err("cannot terminate sealed generation".into());
+                }
+                if self.terminated.contains_key(generation) {
+                    return Err("generation already terminated".into());
+                }
+                if let Some(current) = &self.lifecycle_current {
+                    if current != generation {
+                        return Err("terminate stale non-current generation".into());
+                    }
+                    if let Some(act) = self.activated.get(generation) {
+                        if act.executor_id != *executor_id || *candidate_pid != Some(act.candidate_pid) {
+                            return Err("terminate evidence does not match activated pid/executor".into());
+                        }
+                    } else if let Some(res) = self.reserved.get(generation) {
+                        if res.executor_id != *executor_id {
+                            return Err("terminate executor does not match reservation".into());
+                        }
+                    } else {
+                        return Err("terminate generation is not reserved or activated".into());
+                    }
+                } else {
+                    // Authority-held legacy generation abnormal closure: recorded assertion is the fact.
+                }
+                self.terminated.insert(generation.clone(), TerminatedFact { executor_id: executor_id.clone(), candidate_pid: *candidate_pid, reason_code: reason_code.clone() });
+                self.lifecycle_current = Some(generation.clone());
+                Ok(())
+            }
         }
     }
 }
@@ -1120,6 +1487,9 @@ enum CollectionGate {
     Sealing,
     Sealed,
     FrozenDegraded,
+    Reserved,
+    RecoveryReview,
+    Terminated,
 }
 
 impl CollectionGate {
@@ -1129,6 +1499,9 @@ impl CollectionGate {
             CollectionGate::Sealing => "sealing",
             CollectionGate::Sealed => "sealed",
             CollectionGate::FrozenDegraded => "frozen_degraded",
+            CollectionGate::Reserved => "reserved",
+            CollectionGate::RecoveryReview => "recovery_review",
+            CollectionGate::Terminated => "terminated",
         }
     }
 }
@@ -1148,7 +1521,17 @@ struct Inner {
     reporting_disabled: Option<bool>,
     /// Readable labels for target hashes in this process (memory-only, never in the ledger).
     target_labels: BTreeMap<String, TrafficTargetLabel>,
-    auto_send_halted: Option<String>,
+    auto_send_halted: BTreeMap<String, String>,
+    /// Facade generation that currently holds authority control (may be old G0 while a successor
+    /// is reserved and no successor facade has yet been delivered).
+    controller_generation: String,
+    /// Current authority lifecycle generation (reserved/activated/closed), not necessarily controller.
+    current_generation: String,
+    reserve_binding_degraded: bool,
+    activation_binding_degraded: bool,
+    termination_degraded: bool,
+    recovery_review: bool,
+    termination_degraded_attempt: Option<(TerminateReason, Option<u32>)>,
     collection_gate: CollectionGate,
     degraded_reason_kind: Option<&'static str>,
     /// Last per-target upload-reporting policy observed by this manager's `sample`/collect.
@@ -1158,6 +1541,8 @@ struct Inner {
     target_users: BTreeMap<String, BTreeMap<i64, String>>,
     #[cfg(any(test, feature = "test-utils"))]
     fail_next_append: Option<(TestEventTag, TestFailure)>,
+    #[cfg(any(test, feature = "test-utils"))]
+    mint_override: VecDeque<String>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1169,6 +1554,9 @@ pub enum TestEventTag {
     Ambiguous,
     Disposition,
     Seal,
+    GenerationReserved,
+    GenerationActivated,
+    GenerationTerminatedUnsealed,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1187,6 +1575,9 @@ fn test_event_tag(event: &LedgerEvent) -> TestEventTag {
         LedgerEvent::Ambiguous { .. } => TestEventTag::Ambiguous,
         LedgerEvent::Disposition { .. } => TestEventTag::Disposition,
         LedgerEvent::Seal { .. } => TestEventTag::Seal,
+        LedgerEvent::GenerationReserved { .. } => TestEventTag::GenerationReserved,
+        LedgerEvent::GenerationActivated { .. } => TestEventTag::GenerationActivated,
+        LedgerEvent::GenerationTerminatedUnsealed { .. } => TestEventTag::GenerationTerminatedUnsealed,
     }
 }
 
@@ -1289,6 +1680,11 @@ impl Inner {
                 fact.seal_seq = seq;
             }
         }
+        if let LedgerEvent::GenerationReserved { generation, .. } = &event {
+            if let Some(fact) = self.state.reserved.get_mut(generation) {
+                fact.reservation_seq = seq;
+            }
+        }
         #[cfg(any(test, feature = "test-utils"))]
         test_disposition_kill_point("after_commit");
         Ok(seq)
@@ -1302,7 +1698,7 @@ impl Inner {
                     if record.attempts == 0 {
                         record.attempts = 1;
                     }
-                    self.state.paused_targets.insert(record.target.clone());
+                    self.state.paused_targets.insert((record.generation.clone(), record.target.clone()));
                 }
             }
         }
@@ -1402,7 +1798,7 @@ fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
                 frame.v, frame.seq, LEDGER_VERSION, DISPOSITION_EVENT_VERSION
             ));
         }
-        if matches!(frame.event, LedgerEvent::Disposition { .. } | LedgerEvent::Seal { .. }) && frame.v != DISPOSITION_EVENT_VERSION {
+        if matches!(frame.event, LedgerEvent::Disposition { .. } | LedgerEvent::Seal { .. } | LedgerEvent::GenerationReserved { .. } | LedgerEvent::GenerationActivated { .. } | LedgerEvent::GenerationTerminatedUnsealed { .. }) && frame.v != DISPOSITION_EVENT_VERSION {
             return Err(format!("traffic ledger disposition/seal event requires v2 at seq {}", frame.seq));
         }
         if frame.seq != expected_seq {
@@ -1421,6 +1817,11 @@ fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
         if let LedgerEvent::Seal { generation, .. } = &frame.event {
             if let Some(fact) = state.sealed.get_mut(generation) {
                 fact.seal_seq = frame.seq;
+            }
+        }
+        if let LedgerEvent::GenerationReserved { generation, .. } = &frame.event {
+            if let Some(fact) = state.reserved.get_mut(generation) {
+                fact.reservation_seq = frame.seq;
             }
         }
         expected_seq += 1;
@@ -1532,14 +1933,21 @@ fn status_from_state(
     labels: &BTreeMap<String, TrafficTargetLabel>,
     runtime_collection_state: Option<&str>,
     runtime_degraded_reason_kind: Option<&str>,
+    paused_view_generation: Option<&str>,
+    view_generation: Option<&str>,
 ) -> TrafficStatus {
     let mut targets: BTreeMap<String, TargetStatus> = BTreeMap::new();
-    for target in labels.keys() {
-        target_status_entry(&mut targets, labels, target);
+    if view_generation.is_none() {
+        for target in labels.keys() {
+            target_status_entry(&mut targets, labels, target);
+        }
     }
     let mut totals = StatusCounts::default();
     let mut records: Vec<StatusRecord> = Vec::with_capacity(state.records.len());
     for record in state.records.values() {
+        if view_generation.map(|g| record.generation != g).unwrap_or(false) {
+            continue;
+        }
         let entry = target_status_entry(&mut targets, labels, &record.target);
         match record.state {
             RecordState::Pending => {
@@ -1588,6 +1996,7 @@ fn status_from_state(
     let mut watermarks: Vec<StatusWatermark> = state
         .watermarks
         .iter()
+        .filter(|(key, _)| view_generation.map(|g| key.generation == g).unwrap_or(true))
         .map(|(key, value)| StatusWatermark {
             target: key.target.clone(),
             generation: key.generation.clone(),
@@ -1603,6 +2012,7 @@ fn status_from_state(
     let mut frozen: Vec<StatusFrozen> = state
         .frozen
         .iter()
+        .filter(|(key, _)| view_generation.map(|g| key.generation == g).unwrap_or(true))
         .map(|(key, reason)| StatusFrozen {
             target: key.target.clone(),
             generation: key.generation.clone(),
@@ -1615,15 +2025,26 @@ fn status_from_state(
         target_status_entry(&mut targets, labels, &mark.target);
     }
 
-    let mut paused_targets: Vec<String> = state.paused_targets.iter().cloned().collect();
+    let mut paused_targets: Vec<String> = state
+        .paused_targets
+        .iter()
+        .filter(|(generation, _)| paused_view_generation.map(|g| g == generation).unwrap_or(true))
+        .map(|(_, target)| target.clone())
+        .collect();
     paused_targets.sort();
+    paused_targets.dedup();
     for target in &paused_targets {
         let entry = target_status_entry(&mut targets, labels, target);
         entry.paused = true;
         entry.quarantined = true;
     }
 
-    let mut sealed_generations: Vec<SealedGeneration> = state.sealed.values().cloned().collect();
+    let mut sealed_generations: Vec<SealedGeneration> = state
+        .sealed
+        .values()
+        .filter(|s| view_generation.map(|g| s.generation == g).unwrap_or(true))
+        .cloned()
+        .collect();
     sealed_generations.sort_by(|a, b| a.generation.cmp(&b.generation));
     let current_generation_sealed = generation_current.as_ref().map(|g| state.sealed.contains_key(g)).unwrap_or(false);
     let collection_state = runtime_collection_state
@@ -1649,7 +2070,12 @@ fn status_from_state(
         records,
         watermarks,
         frozen,
-        dispositions: state.dispositions.clone(),
+        dispositions: state
+            .dispositions
+            .iter()
+            .filter(|d| view_generation.map(|g| d.generation == g).unwrap_or(true))
+            .cloned()
+            .collect(),
         collection_state,
         degraded_reason_kind: runtime_degraded_reason_kind.map(str::to_string),
         current_generation_sealed,
@@ -1807,6 +2233,8 @@ pub fn traffic_status_json(config_path: &Path, offline: bool) -> Result<String, 
                 &labels,
                 None,
                 None,
+                None,
+                None,
             );
             render_status(&status)
         }
@@ -1876,7 +2304,7 @@ struct SealGateGuard<'a> {
 impl Drop for SealGateGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let mut inner = self.mgr.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let mut inner = self.mgr.core.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.collection_gate == CollectionGate::Sealing {
                 inner.collection_gate = self.previous;
             }
@@ -2134,7 +2562,7 @@ pub fn traffic_disposition_json(config_path: &Path, req: &DispositionRequest) ->
         .state
         .records
         .values()
-        .any(|r| r.target == norm.target && matches!(r.state, RecordState::Ambiguous | RecordState::InFlight) && !bound.contains(&r.id));
+        .any(|r| r.target == norm.target && r.generation == norm.generation && matches!(r.state, RecordState::Ambiguous | RecordState::InFlight) && !bound.contains(&r.id));
     let event = LedgerEvent::Disposition {
         operation_id: norm.operation_id.clone(),
         action: norm.action.clone(),
@@ -2169,13 +2597,22 @@ pub fn traffic_disposition_json(config_path: &Path, req: &DispositionRequest) ->
         last_error_kind: None,
         reporting_disabled: None,
         target_labels: BTreeMap::new(),
-        auto_send_halted: None,
+        auto_send_halted: BTreeMap::new(),
+        controller_generation: String::new(),
+        current_generation: String::new(),
+        reserve_binding_degraded: false,
+        activation_binding_degraded: false,
+        termination_degraded: false,
+        recovery_review: false,
+        termination_degraded_attempt: None,
         collection_gate: CollectionGate::Active,
         degraded_reason_kind: None,
         target_policy: BTreeMap::new(),
         target_users: BTreeMap::new(),
         #[cfg(any(test, feature = "test-utils"))]
         fail_next_append: None,
+        #[cfg(any(test, feature = "test-utils"))]
+        mint_override: VecDeque::new(),
     };
     #[cfg(any(test, feature = "test-utils"))]
     {
@@ -2204,14 +2641,22 @@ pub fn traffic_disposition_json(config_path: &Path, req: &DispositionRequest) ->
     render_receipt(&receipt_from_audit(&audit, false))
 }
 
-pub struct TrafficManager {
+/// Shared across every generation-bound facade. Owns the one opened ledger file / lifetime lock.
+struct AuthorityCore {
     path: PathBuf,
-    generation: String,
     inner: Mutex<Inner>,
     cycle_lock: tokio::sync::Mutex<()>,
-    /// Serializes the whole derived-status refresh (snapshot -> render -> temp write/sync -> rename).
-    /// Never held while mutating the ledger; inner is only borrowed briefly inside `status()`.
     status_write_lock: Mutex<()>,
+}
+/// Generation-bound facade over a shared AuthorityCore. Clones/facades keep the same Core alive.
+pub struct TrafficManager {
+    core: Arc<AuthorityCore>,
+    generation: String,
+}
+impl std::fmt::Debug for TrafficManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrafficManager").field("generation", &self.generation).finish()
+    }
 }
 
 fn short_counter(counter: &str) -> &str {
@@ -2327,7 +2772,25 @@ impl TrafficManager {
                 (None, ReplayState::default(), 1, Some(err), Vec::new())
             }
         };
-        let initial_gate = if state.sealed.contains_key(&generation) { CollectionGate::Sealed } else { CollectionGate::Active };
+        // Lifecycle-bearing ledgers always recover to the disk authority-current generation; caller
+        // supplied/random legacy generation can never mint a sampling bypass around an unclosed one.
+        let lifecycle_gen = state.lifecycle_current.clone();
+        let generation = lifecycle_gen.clone().unwrap_or(generation);
+        let recovered_unclosed = lifecycle_gen.is_some()
+            && !state.sealed.contains_key(&generation)
+            && !state.terminated.contains_key(&generation)
+            && (state.activated.contains_key(&generation) || state.reserved.contains_key(&generation));
+        let initial_gate = if state.sealed.contains_key(&generation) {
+            CollectionGate::Sealed
+        } else if state.terminated.contains_key(&generation) {
+            CollectionGate::Terminated
+        } else if recovered_unclosed {
+            CollectionGate::RecoveryReview
+        } else if state.reserved.contains_key(&generation) && !state.activated.contains_key(&generation) {
+            CollectionGate::Reserved
+        } else {
+            CollectionGate::Active
+        };
         let mut inner = Inner {
             file,
             state,
@@ -2338,13 +2801,22 @@ impl TrafficManager {
             last_error_kind: None,
             reporting_disabled: None,
             target_labels: BTreeMap::new(),
-            auto_send_halted: None,
+            auto_send_halted: BTreeMap::new(),
+            controller_generation: generation.clone(),
+            current_generation: generation.clone(),
+            reserve_binding_degraded: false,
+            activation_binding_degraded: false,
+            termination_degraded: false,
+            recovery_review: recovered_unclosed,
+            termination_degraded_attempt: None,
             collection_gate: initial_gate,
             degraded_reason_kind: None,
             target_policy: BTreeMap::new(),
             target_users: BTreeMap::new(),
             #[cfg(any(test, feature = "test-utils"))]
             fail_next_append: None,
+            #[cfg(any(test, feature = "test-utils"))]
+            mint_override: VecDeque::new(),
         };
         // Healthy writer recovery: a durable attempt_started with no terminal event is persisted as
         // one explicit ambiguous frame while holding the exclusive lock. That makes such a batch
@@ -2360,25 +2832,25 @@ impl TrafficManager {
                 inner.last_error = Some(err);
             }
         }
-        let manager = Self {
+        let core = Arc::new(AuthorityCore {
             path,
-            generation,
             inner: Mutex::new(inner),
             cycle_lock: tokio::sync::Mutex::new(()),
             status_write_lock: Mutex::new(()),
-        };
+        });
+        let manager = Self { core, generation };
         // Initial derived status view (only possible when we actually own the ledger lock).
         manager.refresh_status();
         manager
     }
 
     pub fn ledger_path(&self) -> PathBuf {
-        self.path.clone()
+        self.core.path.clone()
     }
 
     /// Derived read-only status view path (`config_dir/traffic-status.json`). Never a recovery input.
     pub fn status_path(&self) -> PathBuf {
-        self.path.with_file_name(TRAFFIC_STATUS_FILE)
+        self.core.path.with_file_name(TRAFFIC_STATUS_FILE)
     }
 
     pub fn generation(&self) -> &str {
@@ -2388,11 +2860,48 @@ impl TrafficManager {
     /// Deterministic, secret-free live status view for this manager. Pure read: does not write the
     /// ledger, status file, or mutate any record/watermark/error state.
     pub fn status(&self) -> TrafficStatus {
-        let inner = self.inner.lock().unwrap();
-        let halted = inner.auto_send_halted.is_some();
+        self.status_for_generation(&self.generation)
+    }
+
+    fn status_for_generation(&self, generation: &str) -> TrafficStatus {
+        let inner = self.core.inner.lock().unwrap();
+        let is_authority_current = generation == inner.current_generation;
+        let halted = inner.auto_send_halted.contains_key(generation);
+        let health = authority_health_of(&inner);
+        let collection_state: &'static str = if is_authority_current {
+            match health {
+                AuthorityHealth::Healthy => inner.collection_gate.as_str(),
+                AuthorityHealth::Sealing => "sealing",
+                AuthorityHealth::FrozenDegraded => "frozen_degraded",
+                AuthorityHealth::ReserveBindingDegraded => "reserve_binding_degraded",
+                AuthorityHealth::ActivationBindingDegraded => "activation_binding_degraded",
+                AuthorityHealth::TerminationDegraded => "termination_degraded",
+                AuthorityHealth::RecoveryReview => "recovery_review",
+                AuthorityHealth::LedgerFailClosed => "ledger_fail_closed",
+            }
+        } else if inner.state.sealed.contains_key(generation) {
+            "sealed"
+        } else if inner.state.terminated.contains_key(generation) {
+            "terminated"
+        } else {
+            "legacy_view"
+        };
+        let degraded = if is_authority_current {
+            match health {
+                AuthorityHealth::FrozenDegraded => Some("seal_persistence_indeterminate"),
+                AuthorityHealth::ReserveBindingDegraded => Some("reserve_persistence_indeterminate"),
+                AuthorityHealth::ActivationBindingDegraded => Some("activation_persistence_indeterminate"),
+                AuthorityHealth::TerminationDegraded => Some("termination_persistence_indeterminate"),
+                AuthorityHealth::RecoveryReview => Some("recovery_review_required"),
+                AuthorityHealth::LedgerFailClosed => Some("ledger_fail_closed"),
+                _ => None,
+            }
+        } else {
+            None
+        };
         status_from_state(
             "live_manager_snapshot",
-            Some(self.generation.clone()),
+            Some(generation.to_string()),
             inner.file.is_some(),
             inner.file.is_some() && inner.failed_closed.is_none(),
             inner.failed_closed.as_deref().map(ledger_error_kind_from_raw),
@@ -2400,12 +2909,14 @@ impl TrafficManager {
             halted,
             if halted { Some("terminal_state_persist_failed") } else { None },
             inner.last_error_kind,
-            inner.reporting_disabled,
+            if is_authority_current { inner.reporting_disabled } else { None },
             0,
             &inner.state,
             &inner.target_labels,
-            Some(inner.collection_gate.as_str()),
-            inner.degraded_reason_kind,
+            Some(collection_state),
+            degraded,
+            Some(generation),
+            Some(generation),
         )
     }
 
@@ -2421,8 +2932,9 @@ impl TrafficManager {
     /// its `status()` read (updates that happen later have their own refresh queued behind it).
     /// `inner` is never held across status-file I/O.
     fn refresh_status(&self) {
-        let _status_writer = self.status_write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let status = self.status();
+        let _status_writer = self.core.status_write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let authority_generation = self.core.inner.lock().unwrap_or_else(|p| p.into_inner()).current_generation.clone();
+        let status = self.status_for_generation(&authority_generation);
         if !status.ledger_present {
             // Only the manager holding the real ledger handle may publish a derived view.
             return;
@@ -2446,29 +2958,36 @@ impl TrafficManager {
     /// never changes sending/quarantine semantics; refreshes the derived live status view.
     pub fn register_target_label(&self, target: &str, label: TrafficTargetLabel) {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.core.inner.lock().unwrap();
             inner.target_labels.insert(target.to_string(), label);
         }
         self.refresh_status();
     }
 
     pub fn is_paused(&self, target: &str) -> bool {
-        self.inner.lock().unwrap().state.paused_targets.contains(target)
+        self.core.inner.lock().unwrap().state.paused_targets.contains(&(self.generation.clone(), target.to_string()))
     }
 
     pub fn ledger_error(&self) -> Option<String> {
-        self.inner.lock().unwrap().failed_closed.clone()
+        self.core.inner.lock().unwrap().failed_closed.clone()
     }
 
     /// Read-only state for logs/tests. Never mutates the ledger or record states.
     pub fn snapshot(&self) -> TrafficSnapshot {
-        let inner = self.inner.lock().unwrap();
-        let mut records: Vec<ObligationRecord> = inner.state.records.values().cloned().collect();
+        let inner = self.core.inner.lock().unwrap();
+        let mut records: Vec<ObligationRecord> = inner
+            .state
+            .records
+            .values()
+            .filter(|r| r.generation == self.generation)
+            .cloned()
+            .collect();
         records.sort_by(|a, b| a.id.cmp(&b.id));
         let mut watermarks: Vec<WatermarkView> = inner
             .state
             .watermarks
             .iter()
+            .filter(|(k, _)| k.generation == self.generation)
             .map(|(k, v)| WatermarkView {
                 target: k.target.clone(),
                 generation: k.generation.clone(),
@@ -2481,6 +3000,7 @@ impl TrafficManager {
             .state
             .frozen
             .iter()
+            .filter(|(k, _)| k.generation == self.generation)
             .map(|(k, reason)| FrozenCounterView {
                 target: k.target.clone(),
                 generation: k.generation.clone(),
@@ -2489,22 +3009,39 @@ impl TrafficManager {
             })
             .collect();
         frozen.sort_by(|a, b| (&a.target, &a.generation, &a.counter).cmp(&(&b.target, &b.generation, &b.counter)));
-        let mut paused_targets: Vec<String> = inner.state.paused_targets.iter().cloned().collect();
+        let mut paused_targets: Vec<String> = inner
+            .state
+            .paused_targets
+            .iter()
+            .filter(|(generation, _)| generation == &self.generation)
+            .map(|(_, target)| target.clone())
+            .collect();
         paused_targets.sort();
-        let mut sealed_generations: Vec<SealedGeneration> = inner.state.sealed.values().cloned().collect();
+        paused_targets.dedup();
+        let mut sealed_generations: Vec<SealedGeneration> = inner.state.sealed.get(&self.generation).cloned().into_iter().collect();
         sealed_generations.sort_by(|a, b| a.generation.cmp(&b.generation));
+        let is_current = self.generation == inner.current_generation;
+        let view_state = if is_current {
+            inner.collection_gate.as_str().to_string()
+        } else if inner.state.sealed.contains_key(&self.generation) {
+            "sealed".to_string()
+        } else if inner.state.terminated.contains_key(&self.generation) {
+            "terminated".to_string()
+        } else {
+            "legacy_view".to_string()
+        };
         TrafficSnapshot {
             generation: self.generation.clone(),
-            ledger_path: self.path.clone(),
+            ledger_path: self.core.path.clone(),
             ledger_error: inner.failed_closed.clone(),
             last_error: inner.last_error.clone(),
-            auto_send_halted: inner.auto_send_halted.clone(),
+            auto_send_halted: inner.auto_send_halted.get(&self.generation).cloned(),
             records,
             watermarks,
             frozen,
             paused_targets,
-            collection_state: inner.collection_gate.as_str().to_string(),
-            degraded_reason_kind: inner.degraded_reason_kind.map(str::to_string),
+            collection_state: view_state,
+            degraded_reason_kind: if is_current { inner.degraded_reason_kind.map(str::to_string) } else { None },
             sealed_generations,
         }
     }
@@ -2523,13 +3060,41 @@ impl TrafficManager {
     fn sample_inner(&self, target: &str, users: &[SampledUser], disabled: bool) -> SampleOutcome {
         let mut out = SampleOutcome::default();
         let generation = self.generation.clone();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.core.inner.lock().unwrap();
+        if inner.current_generation != self.generation {
+            out.skipped = Some("stale_generation_handle".to_string());
+            return out;
+        }
+        let health = authority_health_of(&inner);
+        if health != AuthorityHealth::Healthy {
+            if health == AuthorityHealth::LedgerFailClosed {
+                out.ledger_error = inner.failed_closed.clone();
+                return out;
+            }
+            out.skipped = Some(
+                match health {
+                    AuthorityHealth::TerminationDegraded => "termination_degraded",
+                    AuthorityHealth::ActivationBindingDegraded => "activation_binding_degraded",
+                    AuthorityHealth::ReserveBindingDegraded => "reserve_binding_degraded",
+                    AuthorityHealth::RecoveryReview => "recovery_review",
+                    AuthorityHealth::Sealing => "sealing",
+                    AuthorityHealth::FrozenDegraded => "collection_frozen_degraded",
+                    AuthorityHealth::LedgerFailClosed => "ledger_error",
+                    AuthorityHealth::Healthy => unreachable!(),
+                }
+                .to_string(),
+            );
+            return out;
+        }
         if inner.collection_gate != CollectionGate::Active {
             out.skipped = Some(
                 match inner.collection_gate {
                     CollectionGate::Sealing => "sealing",
                     CollectionGate::Sealed => "generation_sealed",
                     CollectionGate::FrozenDegraded => "collection_frozen_degraded",
+                    CollectionGate::Reserved => "generation_reserved_unactivated",
+                    CollectionGate::RecoveryReview => "recovery_review",
+                    CollectionGate::Terminated => "generation_terminated_unsealed",
                     CollectionGate::Active => unreachable!(),
                 }
                 .to_string(),
@@ -2712,18 +3277,18 @@ impl TrafficManager {
             return out;
         }
         let (ids, batch) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.core.inner.lock().unwrap();
             if let Some(err) = inner.failed_closed.clone() {
                 out.skipped = Some("ledger_error".to_string());
                 out.error = Some(err);
                 return out;
             }
-            if let Some(err) = inner.auto_send_halted.clone() {
+            if let Some(err) = inner.auto_send_halted.get(&self.generation).cloned() {
                 out.skipped = Some("auto_send_halted".to_string());
                 out.error = Some(err);
                 return out;
             }
-            if inner.state.paused_targets.contains(target) {
+            if inner.state.paused_targets.contains(&(self.generation.clone(), target.to_string())) {
                 out.skipped = Some("target_paused".to_string());
                 return out;
             }
@@ -2733,7 +3298,7 @@ impl TrafficManager {
             // normal Pending obligations form a fresh attempt-1 batch.
             let mut approved: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for record in inner.state.records.values() {
-                if record.target == target && record.state == RecordState::ResendApproved {
+                if record.target == target && record.generation == self.generation && record.state == RecordState::ResendApproved {
                     let Some(batch_id) = &record.batch_id else {
                         let err = "resend_approved record without durable batch_id".to_string();
                         inner.last_error_kind = Some("ledger_apply_failed");
@@ -2766,7 +3331,7 @@ impl TrafficManager {
                     .state
                     .records
                     .values()
-                    .filter(|r| r.target == target && r.state == RecordState::Pending)
+                    .filter(|r| r.target == target && r.generation == self.generation && r.state == RecordState::Pending)
                     .map(|r| r.id.clone())
                     .collect();
                 (ids, 1)
@@ -2821,7 +3386,7 @@ impl TrafficManager {
         // Exactly one network call. Never retried here, and the client's report_user_traffic uses
         // Http::send_once so there is no hidden transport retry either.
         let result = api.report_user_traffic(&batch).await;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.core.inner.lock().unwrap();
         match result {
             Ok(()) => match inner.append_event(LedgerEvent::Acked { record_ids: ids.clone() }) {
                 Ok(_) => {
@@ -2837,9 +3402,7 @@ impl TrafficManager {
                     inner.mark_ambiguous_in_memory(&ids);
                     inner.last_error_kind = Some("terminal_state_persist_failed");
                     let halted = format!("panel ACK received but terminal state could not be persisted: {}", err);
-                    if inner.auto_send_halted.is_none() {
-                        inner.auto_send_halted = Some(halted.clone());
-                    }
+                    inner.auto_send_halted.entry(self.generation.clone()).or_insert_with(|| halted.clone());
                     tracing::error!(traffic_target = %target, "{}; records remain ambiguous and automatic sending is halted", halted);
                     out.ambiguous_ids = ids.clone();
                     out.error = Some(halted);
@@ -2865,9 +3428,7 @@ impl TrafficManager {
                         inner.mark_ambiguous_in_memory(&ids);
                         inner.last_error_kind = Some("terminal_state_persist_failed");
                         let halted = format!("traffic report failed ({}) and ambiguous state could not be persisted ({})", err, persist_err);
-                        if inner.auto_send_halted.is_none() {
-                            inner.auto_send_halted = Some(halted.clone());
-                        }
+                        inner.auto_send_halted.entry(self.generation.clone()).or_insert_with(|| halted.clone());
                         tracing::error!(traffic_target = %target, "{}; records held ambiguous in memory, automatic sending is halted", halted);
                     }
                 }
@@ -2891,19 +3452,30 @@ impl TrafficManager {
         users: &[UserInfo],
         disabled: bool,
     ) -> CycleReport {
-        let _cycle = self.cycle_lock.lock().await;
-        let gate = self.inner.lock().unwrap().collection_gate;
-        if gate != CollectionGate::Active {
+        let _cycle = self.core.cycle_lock.lock().await;
+        let (gate, current_generation) = {
+            let inner = self.core.inner.lock().unwrap();
+            (inner.collection_gate, inner.current_generation.clone())
+        };
+        if gate != CollectionGate::Active || current_generation != self.generation {
             let code = match gate {
                 CollectionGate::Sealing => "sealing",
                 CollectionGate::Sealed => "generation_sealed",
                 CollectionGate::FrozenDegraded => "collection_frozen_degraded",
+                CollectionGate::Reserved => "generation_reserved_unactivated",
+                CollectionGate::RecoveryReview => "recovery_review",
+                CollectionGate::Terminated => "generation_terminated_unsealed",
                 CollectionGate::Active => unreachable!(),
             };
+            let code = if current_generation != self.generation { "stale_generation_handle" } else { code };
             let sample = SampleOutcome {
                 skipped: Some(code.to_string()),
                 ..Default::default()
             };
+            if current_generation != self.generation && self.status().current_generation_sealed {
+                let dispatch = self.dispatch_pending(api, target, panel_type, users, disabled).await;
+                return CycleReport { sample, dispatch };
+            }
             if gate == CollectionGate::Sealed {
                 // Sealed: never read_stat or create new obligations, but old obligations may still be
                 // delivered/acked/isolated by the normal single-attempt dispatcher.
@@ -2953,10 +3525,10 @@ impl TrafficManager {
         if expected_generation != self.generation {
             return SealOutcome::NotSealedDefinite { reason: "generation_mismatch" };
         }
-        let _cycle = self.cycle_lock.lock().await;
+        let _cycle = self.core.cycle_lock.lock().await;
         // Validate caller/plan/state and atomically enter Sealing under one short inner lock.
         let (previous_gate, normalized) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let mut inner = self.core.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(fact) = inner.state.sealed.get(&self.generation) {
                 let mut receipt = fact.clone();
                 receipt.already_sealed = true;
@@ -2967,6 +3539,20 @@ impl TrafficManager {
             }
             if inner.collection_gate == CollectionGate::Sealing {
                 return SealOutcome::NotSealedDefinite { reason: "seal_in_progress" };
+            }
+            if inner.recovery_review {
+                return SealOutcome::NotSealedDefinite { reason: "recovery_review_required" };
+            }
+            if inner.current_generation != self.generation || inner.reserve_binding_degraded || inner.activation_binding_degraded || inner.termination_degraded {
+                return SealOutcome::NotSealedDefinite { reason: "not_current_active_generation" };
+            }
+            if inner.state.terminated.contains_key(&self.generation) {
+                return SealOutcome::NotSealedDefinite { reason: "generation_terminated" };
+            }
+            let is_activated = inner.state.activated.contains_key(&self.generation);
+            let is_legacy = inner.state.lifecycle_current.is_none() && !inner.state.reserved.contains_key(&self.generation) && !is_activated;
+            if !is_activated && !is_legacy || inner.collection_gate == CollectionGate::Reserved {
+                return SealOutcome::NotSealedDefinite { reason: "not_current_active_generation" };
             }
             let mut tracked: BTreeSet<String> = inner.target_policy.keys().cloned().collect();
             // Only the manager's current generation is being sealed. Old generations in the same
@@ -3054,7 +3640,7 @@ impl TrafficManager {
             readings.push(per_user);
         }
 
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.core.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.collection_gate != CollectionGate::Sealing {
             guard.armed = false;
             return SealOutcome::NotSealedDefinite { reason: "seal_interrupted" };
@@ -3199,7 +3785,7 @@ impl TrafficManager {
 
     #[cfg(test)]
     fn inject_failure(&self, tag: TestEventTag, mode: TestFailure) {
-        self.inner.lock().unwrap().fail_next_append = Some((tag, mode));
+        self.core.inner.lock().unwrap().fail_next_append = Some((tag, mode));
     }
 
     /// Test-only, `test-utils`-feature-gated fault injection hook for independent harnesses.
@@ -3208,11 +3794,22 @@ impl TrafficManager {
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn test_inject_next_append_failure(&self, tag: TestEventTag, mode: TestFailure) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.core.inner.lock().unwrap();
         if inner.fail_next_append.is_some() {
             return false;
         }
         inner.fail_next_append = Some((tag, mode));
+        true
+    }
+
+    /// Test-only deterministic mint queue. Collisions with any seen generation are skipped.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn test_push_generation_mints(&self, ids: &[&str]) -> bool {
+        let mut inner = self.core.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for id in ids {
+            inner.mint_override.push_back((*id).to_string());
+        }
         true
     }
 
@@ -3221,7 +3818,7 @@ impl TrafficManager {
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn test_read_ledger_bytes(&self) -> std::io::Result<Vec<u8>> {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.core.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(file) = inner.file.as_mut() else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ledger not open"));
         };
@@ -3230,6 +3827,463 @@ impl TrafficManager {
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+}
+
+impl TrafficManager {
+    pub fn recover_authority(config_dir: &Path) -> Arc<TrafficManager> {
+        TrafficManager::open(config_dir)
+    }
+
+    pub fn authority_health(&self) -> AuthorityHealth {
+        let inner = self.core.inner.lock().unwrap_or_else(|p| p.into_inner());
+        authority_health_of(&inner)
+    }
+
+    pub fn generation_state(&self, generation: &str) -> GenerationState {
+        let inner = self.core.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let health = if inner.failed_closed.is_some() {
+            AuthorityHealth::LedgerFailClosed
+        } else if inner.termination_degraded {
+            AuthorityHealth::TerminationDegraded
+        } else if inner.activation_binding_degraded {
+            AuthorityHealth::ActivationBindingDegraded
+        } else if inner.reserve_binding_degraded {
+            AuthorityHealth::ReserveBindingDegraded
+        } else if inner.collection_gate == CollectionGate::Sealing {
+            AuthorityHealth::Sealing
+        } else if inner.collection_gate == CollectionGate::FrozenDegraded {
+            AuthorityHealth::FrozenDegraded
+        } else if inner.recovery_review {
+            AuthorityHealth::RecoveryReview
+        } else {
+            AuthorityHealth::Healthy
+        };
+        if let Some(f) = inner.state.sealed.get(generation) {
+            return GenerationState::Sealed(f.clone());
+        }
+        if let Some(t) = inner.state.terminated.get(generation) {
+            return GenerationState::TerminatedUnsealed {
+                reason_code: t.reason_code.clone(),
+                risk: UnknownTailRisk::Possible,
+                unknown_tail_possible: true,
+            };
+        }
+        if health == AuthorityHealth::RecoveryReview && generation == inner.current_generation {
+            if inner.state.activated.contains_key(generation) {
+                return GenerationState::RecoveryReview { recovered_from: RecoveredDisk::ActivatedUnsealed };
+            }
+            if inner.state.reserved.contains_key(generation) {
+                return GenerationState::RecoveryReview { recovered_from: RecoveredDisk::ReservedUnconfirmed };
+            }
+        }
+        if inner.state.activated.contains_key(generation) && generation == inner.current_generation {
+            return GenerationState::BoundActive;
+        }
+        if let Some(r) = inner.state.reserved.get(generation) {
+            if !inner.state.activated.contains_key(generation) && generation == inner.current_generation {
+                return GenerationState::ReservedUnconfirmed { executor_id: r.executor_id.clone(), predecessor_generation: r.predecessor_generation.clone() };
+            }
+        }
+        let legacy = inner.state.lifecycle_current.is_none()
+            && (generation == inner.current_generation
+                || inner.state.records.values().any(|r| r.generation == generation)
+                || inner.state.watermarks.keys().any(|k| k.generation == generation)
+                || inner.state.frozen.keys().any(|k| k.generation == generation));
+        if health == AuthorityHealth::Healthy {
+            if legacy {
+                return GenerationState::LegacyUnsealed;
+            }
+            return GenerationState::NeverActivated;
+        }
+        if legacy {
+            return GenerationState::LegacyUnsealed;
+        }
+        GenerationState::AuthorityDegraded
+    }
+
+    pub async fn reserve_generation_attempt(&self, evidence: &ReserveEvidence) -> ReserveOutcome {
+        let _cycle = self.core.cycle_lock.lock().await;
+        let mut inner = self.core.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.failed_closed.is_some() {
+            return ReserveOutcome::Rejected { reason: ReserveReject::LedgerFailClosed };
+        }
+        if inner.reserve_binding_degraded || inner.activation_binding_degraded || inner.termination_degraded {
+            return ReserveOutcome::Rejected { reason: ReserveReject::BindingDegraded };
+        }
+        if inner.recovery_review {
+            return ReserveOutcome::Rejected { reason: ReserveReject::RecoveryReviewRequired };
+        }
+        if inner.controller_generation != self.generation {
+            return ReserveOutcome::Rejected { reason: ReserveReject::StaleGenerationHandle };
+        }
+        if !valid_executor_id(&evidence.executor_id) || evidence.predecessor_generation.is_empty() || evidence.predecessor_pid == Some(0) {
+            return ReserveOutcome::Rejected { reason: ReserveReject::InvalidEvidence };
+        }
+        if !evidence.predecessor_cleanup_confirmed {
+            return ReserveOutcome::Rejected { reason: ReserveReject::CleanupUnconfirmed };
+        }
+        let current = inner.current_generation.clone();
+        if evidence.predecessor_generation != current {
+            return ReserveOutcome::Rejected { reason: ReserveReject::PredecessorMismatch };
+        }
+        let closed = inner.state.sealed.contains_key(&current) || inner.state.terminated.contains_key(&current);
+        if !closed || inner.collection_gate == CollectionGate::Sealing {
+            return ReserveOutcome::Rejected { reason: ReserveReject::CurrentNotClosed };
+        }
+        let act = inner.state.activated.get(&current);
+        let term = inner.state.terminated.get(&current);
+        match predecessor_pid_rule(act, term, evidence.predecessor_pid) {
+            Ok(()) => {}
+            Err("invalid_pid") => return ReserveOutcome::Rejected { reason: ReserveReject::InvalidEvidence },
+            Err(_) => return ReserveOutcome::Rejected { reason: ReserveReject::PredecessorMismatch },
+        }
+        if let Some(act) = act {
+            if act.executor_id != evidence.executor_id { return ReserveOutcome::Rejected { reason: ReserveReject::PredecessorMismatch }; }
+        }
+        if let Some(term) = term {
+            if term.executor_id != evidence.executor_id { return ReserveOutcome::Rejected { reason: ReserveReject::PredecessorMismatch }; }
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        let mut minted = inner.mint_override.pop_front().unwrap_or_else(random_generation);
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let mut minted = random_generation();
+        let mut tries = 0;
+        while inner.state.reserved.contains_key(&minted)
+            || inner.state.activated.contains_key(&minted)
+            || inner.state.terminated.contains_key(&minted)
+            || inner.state.sealed.contains_key(&minted)
+            || inner.state.records.values().any(|r| r.generation == minted)
+            || inner.state.watermarks.keys().any(|k| k.generation == minted)
+        {
+            #[cfg(any(test, feature = "test-utils"))]
+            {
+                minted = inner.mint_override.pop_front().unwrap_or_else(random_generation);
+            }
+            #[cfg(not(any(test, feature = "test-utils")))]
+            {
+                minted = random_generation();
+            }
+            tries += 1;
+            if tries > 8 {
+                return ReserveOutcome::Rejected { reason: ReserveReject::InvalidEvidence };
+            }
+        }
+        let event = LedgerEvent::GenerationReserved {
+            generation: minted.clone(),
+            executor_id: evidence.executor_id.clone(),
+            predecessor_generation: evidence.predecessor_generation.clone(),
+            predecessor_pid: evidence.predecessor_pid,
+            predecessor_cleanup_confirmed: true,
+        };
+        if inner.state.clone().apply(&event).is_err() {
+            return ReserveOutcome::Rejected { reason: ReserveReject::InvalidEvidence };
+        }
+        let seq = inner.next_seq;
+        #[cfg(any(test, feature = "test-utils"))]
+        test_disposition_kill_point("s3_reserve_before_commit");
+        match inner.append_event(event) {
+            Ok(committed_seq) => {
+                inner.current_generation = minted.clone();
+                inner.collection_gate = CollectionGate::Reserved;
+                inner.target_policy.clear();
+                inner.target_users.clear();
+                inner.reporting_disabled = None;
+                inner.degraded_reason_kind = None;
+                #[cfg(any(test, feature = "test-utils"))]
+                test_disposition_kill_point("s3_reserve_after_commit");
+                drop(inner);
+                self.refresh_status();
+                ReserveOutcome::Reserved(GenerationAttempt {
+                    core: self.core.clone(),
+                    generation: minted,
+                    executor_id: evidence.executor_id.clone(),
+                    reservation_seq: if committed_seq == seq { seq } else { committed_seq },
+                })
+            }
+            Err(_) => {
+                let rollback_succeeded = inner.failed_closed.is_none();
+                if rollback_succeeded {
+                    inner.reserve_binding_degraded = true;
+                }
+                drop(inner);
+                self.refresh_status();
+                ReserveOutcome::IndeterminatePersistence {
+                    reason: "reserve_persistence_indeterminate",
+                    report: ReserveAttemptReport { predecessor_generation: evidence.predecessor_generation.clone(), attempted_generation: minted, rollback_succeeded },
+                }
+            }
+        }
+    }
+
+    pub async fn activate_reserved_generation(attempt: &GenerationAttempt, evidence: &CandidateReadyEvidence) -> ActivateOutcome {
+        let core = attempt.core.clone();
+        let _cycle = core.cycle_lock.lock().await;
+        let mut inner = core.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.failed_closed.is_some() {
+            return ActivateOutcome::Rejected { reason: ActivateReject::LedgerFailClosed };
+        }
+        if inner.recovery_review {
+            return ActivateOutcome::Rejected { reason: ActivateReject::RecoveryReviewRequired };
+        }
+        if inner.current_generation == attempt.generation && inner.state.activated.contains_key(&attempt.generation) {
+            return ActivateOutcome::Rejected { reason: ActivateReject::AlreadyActivated };
+        }
+        if inner.reserve_binding_degraded || inner.termination_degraded {
+            return ActivateOutcome::Rejected { reason: ActivateReject::BindingDegraded };
+        }
+        if inner.current_generation != attempt.generation {
+            return ActivateOutcome::Rejected { reason: ActivateReject::StaleOrForeignAttempt };
+        }
+        let Some(res) = inner.state.reserved.get(&attempt.generation).cloned() else {
+            return ActivateOutcome::Rejected { reason: ActivateReject::NoCurrentReservation };
+        };
+        if res.executor_id != attempt.executor_id || res.reservation_seq != attempt.reservation_seq || inner.state.activated.contains_key(&attempt.generation) {
+            return ActivateOutcome::Rejected { reason: ActivateReject::ReservationMismatch };
+        }
+        if evidence.candidate_pid == 0
+            || !evidence.api_ready_asserted
+            || evidence.api_port == Some(0)
+            || evidence.readiness_evidence_sha256.as_ref().map(|h| !valid_sha256_hex(h)).unwrap_or(false)
+        {
+            return ActivateOutcome::Rejected { reason: ActivateReject::InvalidEvidence };
+        }
+        let event = LedgerEvent::GenerationActivated {
+            generation: attempt.generation.clone(),
+            executor_id: attempt.executor_id.clone(),
+            candidate_pid: evidence.candidate_pid,
+            api_ready_asserted: true,
+            api_port: evidence.api_port,
+            readiness_evidence_sha256: evidence.readiness_evidence_sha256.clone(),
+        };
+        if inner.state.clone().apply(&event).is_err() {
+            return ActivateOutcome::Rejected { reason: ActivateReject::InvalidEvidence };
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        test_disposition_kill_point("s3_activate_before_commit");
+        match inner.append_event(event) {
+            Ok(_) => {
+                inner.controller_generation = attempt.generation.clone();
+                inner.collection_gate = CollectionGate::Active;
+                inner.activation_binding_degraded = false;
+                inner.reserve_binding_degraded = false;
+                inner.termination_degraded = false;
+                inner.termination_degraded_attempt = None;
+                inner.recovery_review = false;
+                inner.degraded_reason_kind = None;
+                inner.target_policy.clear();
+                inner.target_users.clear();
+                inner.reporting_disabled = None;
+                #[cfg(any(test, feature = "test-utils"))]
+                test_disposition_kill_point("s3_activate_after_commit");
+                drop(inner);
+                let facade = Arc::new(TrafficManager { core: core.clone(), generation: attempt.generation.clone() });
+                facade.refresh_status();
+                ActivateOutcome::Activated(facade)
+            }
+            Err(_) => {
+                let rollback_succeeded = inner.failed_closed.is_none();
+                if rollback_succeeded {
+                    inner.activation_binding_degraded = true;
+                }
+                // Persistent live view is refreshed through a temporary facade on the same Core.
+                drop(inner);
+                let facade = Arc::new(TrafficManager { core: core.clone(), generation: attempt.generation.clone() });
+                facade.refresh_status();
+                ActivateOutcome::IndeterminatePersistence {
+                    reason: "activation_persistence_indeterminate",
+                    report: ActivateAttemptReport { attempted_generation: attempt.generation.clone(), candidate_pid: evidence.candidate_pid, rollback_succeeded },
+                }
+            }
+        }
+    }
+
+    pub async fn terminate_unsealed(&self, cleanup: &CleanupConfirmedEvidence, reason: TerminateReason) -> TerminateOutcome {
+        let _cycle = self.core.cycle_lock.lock().await;
+        let mut inner = self.core.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.failed_closed.is_some() {
+            return TerminateOutcome::Rejected { reason: TerminateReject::LedgerFailClosed };
+        }
+        if !valid_executor_id(&cleanup.executor_id) || cleanup.generation.is_empty() {
+            return TerminateOutcome::Rejected { reason: TerminateReject::InvalidEvidence };
+        }
+        if !cleanup.cleanup_confirmed {
+            return TerminateOutcome::Rejected { reason: TerminateReject::CleanupUnconfirmed };
+        }
+        if cleanup.candidate_pid == Some(0) {
+            return TerminateOutcome::Rejected { reason: TerminateReject::InvalidEvidence };
+        }
+        if inner.controller_generation != self.generation {
+            return TerminateOutcome::Rejected { reason: TerminateReject::StaleGenerationHandle };
+        }
+        let current = inner.current_generation.clone();
+        if cleanup.generation != current {
+            let known = inner.state.reserved.contains_key(&cleanup.generation)
+                || inner.state.activated.contains_key(&cleanup.generation)
+                || inner.state.sealed.contains_key(&cleanup.generation)
+                || inner.state.terminated.contains_key(&cleanup.generation)
+                || inner.state.records.values().any(|r| r.generation == cleanup.generation);
+            return TerminateOutcome::Rejected { reason: if known { TerminateReject::StaleGenerationHandle } else { TerminateReject::NeverActivated } };
+        }
+        if inner.state.sealed.contains_key(&current) || inner.collection_gate == CollectionGate::Sealed {
+            return TerminateOutcome::Rejected { reason: TerminateReject::AlreadySealed };
+        }
+        if let Some(t) = inner.state.terminated.get(&current).cloned() {
+            if t.executor_id == cleanup.executor_id && t.candidate_pid == cleanup.candidate_pid && t.reason_code == reason.code() {
+                return TerminateOutcome::AlreadyApplied { receipt: closure_receipt(&current, &t) };
+            }
+            return TerminateOutcome::Rejected { reason: TerminateReject::TerminationConflict };
+        }
+        if inner.reserve_binding_degraded {
+            return TerminateOutcome::Rejected { reason: TerminateReject::NotReservedOrActivated };
+        }
+        if inner.termination_degraded {
+            if inner.termination_degraded_attempt != Some((reason, cleanup.candidate_pid)) {
+                return TerminateOutcome::Rejected { reason: TerminateReject::TerminationConflict };
+            }
+        }
+        let activated = inner.state.activated.get(&current).cloned();
+        let reserved = inner.state.reserved.get(&current).cloned();
+        let legacy = inner.state.lifecycle_current.is_none() && activated.is_none() && reserved.is_none();
+        if let Some(act) = &activated {
+            if act.executor_id != cleanup.executor_id || cleanup.candidate_pid != Some(act.candidate_pid) {
+                return TerminateOutcome::Rejected { reason: TerminateReject::PidOrExecutorMismatch };
+            }
+        } else if let Some(res) = &reserved {
+            if res.executor_id != cleanup.executor_id {
+                return TerminateOutcome::Rejected { reason: TerminateReject::PidOrExecutorMismatch };
+            }
+        } else if legacy {
+            if cleanup.candidate_pid.is_none() {
+                return TerminateOutcome::Rejected { reason: TerminateReject::PidOrExecutorMismatch };
+            }
+        } else {
+            return TerminateOutcome::Rejected { reason: TerminateReject::NotReservedOrActivated };
+        }
+        let event = LedgerEvent::GenerationTerminatedUnsealed {
+            generation: current.clone(),
+            executor_id: cleanup.executor_id.clone(),
+            candidate_pid: cleanup.candidate_pid,
+            cleanup_confirmed: true,
+            reason_code: reason.code().to_string(),
+            risk: UnknownTailRisk::Possible,
+            unknown_tail_possible: true,
+        };
+        if inner.state.clone().apply(&event).is_err() {
+            return TerminateOutcome::Rejected { reason: TerminateReject::InvalidEvidence };
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        test_disposition_kill_point("s3_terminate_before_commit");
+        match inner.append_event(event) {
+            Ok(_) => {
+                inner.collection_gate = CollectionGate::Terminated;
+                inner.termination_degraded = false;
+                inner.activation_binding_degraded = false;
+                inner.reserve_binding_degraded = false;
+                inner.recovery_review = false;
+                inner.degraded_reason_kind = None;
+                inner.termination_degraded_attempt = None;
+                let fact = inner.state.terminated.get(&current).cloned().expect("terminated fact applied");
+                let receipt = closure_receipt(&current, &fact);
+                #[cfg(any(test, feature = "test-utils"))]
+                test_disposition_kill_point("s3_terminate_after_commit");
+                drop(inner);
+                self.refresh_status();
+                TerminateOutcome::TerminatedUnsealed { receipt }
+            }
+            Err(_) => {
+                let rollback_succeeded = inner.failed_closed.is_none();
+                if rollback_succeeded {
+                    inner.termination_degraded = true;
+                    inner.termination_degraded_attempt = Some((reason, cleanup.candidate_pid));
+                }
+                drop(inner);
+                self.refresh_status();
+                TerminateOutcome::IndeterminatePersistence { reason: "termination_persistence_indeterminate" }
+            }
+        }
+    }
+    /// Deliver at most one eligible original batch from retired (Sealed/TerminatedUnsealed)
+    /// generations. Callable on the current-control Arc, including G0 while a successor is reserved.
+    pub async fn dispatch_retired_pending(
+        &self,
+        api: &Arc<dyn Api>,
+        target: &str,
+        panel_type: &str,
+        users: &[UserInfo],
+        disabled: bool,
+    ) -> DispatchOutcome {
+        if disabled {
+            return DispatchOutcome { skipped: Some("upload_disabled".to_string()), ..Default::default() };
+        }
+        if !is_auto_send_panel(panel_type) {
+            return DispatchOutcome { skipped: Some("local_only".to_string()), ..Default::default() };
+        }
+        let selected = {
+            let inner = self.core.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.controller_generation != self.generation {
+                return DispatchOutcome { skipped: Some("stale_generation_handle".to_string()), ..Default::default() };
+            }
+            if inner.failed_closed.is_some() {
+                return DispatchOutcome { skipped: Some("ledger_error".to_string()), error: inner.failed_closed.clone(), ..Default::default() };
+            }
+            let mut choices: BTreeSet<String> = BTreeSet::new();
+            for record in inner.state.records.values() {
+                if record.target == target
+                    && matches!(record.state, RecordState::Pending | RecordState::ResendApproved)
+                    && record.generation != inner.current_generation
+                    && (inner.state.sealed.contains_key(&record.generation) || inner.state.terminated.contains_key(&record.generation))
+                {
+                    choices.insert(record.generation.clone());
+                }
+            }
+            choices.into_iter().find(|generation| {
+                !inner.state.paused_targets.contains(&(generation.clone(), target.to_string()))
+                    && !inner.auto_send_halted.contains_key(generation)
+            })
+        };
+        let Some(generation) = selected else {
+            return DispatchOutcome { skipped: Some("no_pending".to_string()), ..Default::default() };
+        };
+        let facade = Arc::new(TrafficManager { core: self.core.clone(), generation });
+        facade.dispatch_pending(api, target, panel_type, users, false).await
+    }
+}
+
+fn closure_receipt(generation: &str, fact: &TerminatedFact) -> GenerationClosure {
+    GenerationClosure {
+        generation: generation.to_string(),
+        reason_code: fact.reason_code.clone(),
+        risk: UnknownTailRisk::Possible,
+        unknown_tail_possible: true,
+        executor_id: fact.executor_id.clone(),
+        candidate_pid: fact.candidate_pid,
+        cleanup_confirmed: true,
+    }
+}
+
+fn authority_health_of(inner: &Inner) -> AuthorityHealth {
+    if inner.failed_closed.is_some() {
+        return AuthorityHealth::LedgerFailClosed;
+    }
+    if inner.termination_degraded {
+        return AuthorityHealth::TerminationDegraded;
+    }
+    if inner.activation_binding_degraded {
+        return AuthorityHealth::ActivationBindingDegraded;
+    }
+    if inner.reserve_binding_degraded {
+        return AuthorityHealth::ReserveBindingDegraded;
+    }
+    if inner.collection_gate == CollectionGate::Sealing {
+        return AuthorityHealth::Sealing;
+    }
+    if inner.collection_gate == CollectionGate::FrozenDegraded {
+        return AuthorityHealth::FrozenDegraded;
+    }
+    if inner.recovery_review {
+        return AuthorityHealth::RecoveryReview;
+    }
+    AuthorityHealth::Healthy
 }
 
 #[cfg(test)]
@@ -3376,6 +4430,9 @@ mod tests {
                     LedgerEvent::Ambiguous { .. } => "ambiguous",
                     LedgerEvent::Disposition { .. } => "disposition",
                     LedgerEvent::Seal { .. } => "seal",
+                    LedgerEvent::GenerationReserved { .. } => "generation_reserved",
+                    LedgerEvent::GenerationActivated { .. } => "generation_activated",
+                    LedgerEvent::GenerationTerminatedUnsealed { .. } => "generation_terminated_unsealed",
                 }
             })
             .collect()
@@ -3385,7 +4442,7 @@ mod tests {
     /// bytes through the manager's own locked handle. Seeking is harmless: append_event always
     /// seeks back to the committed length before writing.
     fn live_bytes(mgr: &TrafficManager) -> Vec<u8> {
-        let mut inner = mgr.inner.lock().unwrap();
+        let mut inner = mgr.core.inner.lock().unwrap();
         let file = inner.file.as_mut().expect("manager owns an open locked ledger handle");
         file.seek(SeekFrom::Start(0)).unwrap();
         let mut buf = Vec::new();
@@ -3486,12 +4543,21 @@ mod tests {
         assert_eq!(fresh.committed_seq, Some(3));
         assert_eq!((fresh.created[0].upload, fresh.created[0].download), (50, 70));
         let snap3 = new_gen.snapshot();
-        assert_eq!(snap3.records.len(), 3);
-        assert_eq!(snap3.watermarks.len(), 4);
-        assert_eq!(snap3.watermarks.iter().filter(|w| w.generation == "gen-1").count(), 2);
+        // S3 generation-bound facade view: current gen-2 sees only its own records/watermarks.
+        assert_eq!(snap3.records.len(), 1);
+        assert_eq!(snap3.watermarks.len(), 2);
+        assert_eq!(snap3.watermarks.iter().filter(|w| w.generation == "gen-1").count(), 0);
         assert_eq!(snap3.watermarks.iter().filter(|w| w.generation == "gen-2").count(), 2);
-        assert!(snap3.records.iter().any(|r| r.generation == "gen-1" && r.upload == 600));
+        assert!(snap3.records.iter().all(|r| r.generation == "gen-2") && snap3.records.iter().any(|r| r.upload == 50));
         drop(new_gen);
+        // Older generation's obligations/watermarks remain durable and visible through its own facade.
+        let old_view = TrafficManager::open_with_generation(&dir, "gen-1".to_string());
+        let old_snap = old_view.snapshot();
+        assert_eq!(old_snap.records.len(), 2);
+        assert_eq!(old_snap.watermarks.len(), 2);
+        assert!(old_snap.watermarks.iter().all(|w| w.generation == "gen-1"));
+        assert!(old_snap.records.iter().any(|r| r.generation == "gen-1" && r.upload == 600));
+        drop(old_view);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4113,9 +5179,17 @@ mod tests {
         assert_eq!(next.committed_seq, Some(4));
         assert_eq!(next.created.len(), 1);
         let snap = next_gen.snapshot();
-        assert_eq!(snap.frozen.len(), 2, "old generation frozen marks remain visible");
-        assert_eq!(snap.records.len(), 3);
+        // New generation facade carries only its own runtime/ledger view: old frozen marks and
+        // obligations stay durable in the shared ledger but are not shown as next-gen state.
+        assert_eq!(snap.frozen.len(), 0);
+        assert_eq!(snap.records.len(), 1);
+        assert!(snap.records.iter().all(|r| r.generation == "gen-frozen-next"));
         drop(next_gen);
+        let old_view = TrafficManager::open_with_generation(&dir, "gen-frozen".to_string());
+        let old_snap = old_view.snapshot();
+        assert_eq!(old_snap.frozen.len(), 2, "old generation frozen marks remain visible on old facade");
+        assert_eq!(old_snap.records.len(), 2);
+        drop(old_view);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4318,11 +5392,15 @@ mod tests {
         // continue the same durable sequence (seq 3), not restart at 1.
         let successor = TrafficManager::open_with_generation(&dir, "gen-successor".to_string());
         assert!(successor.ledger_error().is_none(), "{:?}", successor.ledger_error());
-        assert_eq!(successor.snapshot().records.len(), 2);
+        // gen-successor is a new facade: old gen-owner records remain durable but not in its view.
+        assert!(successor.snapshot().records.is_empty());
+        assert!(successor.snapshot().watermarks.is_empty());
         let third = successor.sample(TARGET_A, &[vals(1, TAG, 50, 70)], false);
         assert!(third.ledger_error.is_none());
         assert_eq!(third.committed_seq, Some(3));
         assert_eq!(live_ledger_seqs(&successor), vec![1, 2, 3]);
+        assert_eq!(successor.snapshot().records.len(), 1);
+        assert!(successor.snapshot().records.iter().all(|r| r.generation == "gen-successor"));
         // Windows locks are mandatory; Unix locks are advisory, so only assert the read block there.
         #[cfg(windows)]
         assert!(std::fs::read(&path).is_err(), "exclusive OS lock should block an independent unlocked reader on Windows");
@@ -4454,7 +5532,7 @@ mod tests {
         if mode == "hold_torn" {
             // Simulate an uncommitted torn tail written through the owner's locked handle: no
             // newline, not a valid frame, never acknowledged as a commit.
-            let mut inner = owner.inner.lock().unwrap();
+            let mut inner = owner.core.inner.lock().unwrap();
             let file = inner.file.as_mut().expect("child owns locked handle");
             file.seek(SeekFrom::End(0)).unwrap();
             file.write_all(b"{\"v\":1,\"seq\":2,\"partial\":").unwrap();
@@ -4683,7 +5761,7 @@ mod tests {
     }
 
     fn live_mtime(mgr: &TrafficManager) -> std::time::SystemTime {
-        let inner = mgr.inner.lock().unwrap();
+        let inner = mgr.core.inner.lock().unwrap();
         inner.file.as_ref().unwrap().metadata().unwrap().modified().unwrap()
     }
 
@@ -5055,7 +6133,7 @@ mod tests {
             state.apply(&LedgerEvent::AttemptStarted { attempt_no: 1, record_ids: vec![id.clone()] }).unwrap();
             state.apply(&LedgerEvent::Ambiguous { record_ids: vec![id.clone()], reason: "test".into() }).unwrap();
         }
-        assert_eq!(state.paused_targets, HashSet::from([target.clone()]));
+        assert_eq!(state.paused_targets, HashSet::from([("gen".to_string(), target.clone())]));
         let disposition = |id: &str, op: &str, action: &str, new_state: &str, still: bool| LedgerEvent::Disposition {
             operation_id: op.into(),
             action: action.into(),
@@ -5081,7 +6159,7 @@ mod tests {
         state.apply(&first).unwrap();
         assert_eq!(state.records[&ids[0]].state, RecordState::ResendApproved);
         assert_eq!(state.records[&ids[1]].state, RecordState::Ambiguous);
-        assert!(state.paused_targets.contains(&target), "approved resend must not release while another explicit ambiguous batch exists");
+        assert!(state.paused_targets.contains(&("gen".to_string(), target.clone())), "approved resend must not release while another explicit ambiguous batch exists");
         assert_eq!(state.records[&ids[0]].attempts, 1);
         // Last unresolved explicit ambiguous batch resolves -> target released, other target never touched.
         state
@@ -5096,8 +6174,8 @@ mod tests {
         state.apply(&LedgerEvent::Ambiguous { record_ids: vec!["r000000000003-000".into()], reason: "test".into() }).unwrap();
         let last = disposition(&ids[1], "op-2", "write-off-loss", "loss_written_off", false);
         state.apply(&last).unwrap();
-        assert!(!state.paused_targets.contains(&target), "last explicit ambiguous batch resolved");
-        assert!(state.paused_targets.contains(&other_target), "unrelated target quarantine must stay independent");
+        assert!(!state.paused_targets.contains(&("gen".to_string(), target.clone())), "last explicit ambiguous batch resolved");
+        assert!(state.paused_targets.contains(&("gen".to_string(), other_target.clone())), "unrelated target quarantine must stay independent");
         assert_eq!(state.dispositions.len(), 2);
 
         // Raw in-flight B (no explicit terminal yet) on the same target is unresolved for release
@@ -5124,7 +6202,7 @@ mod tests {
         raw.apply(&a_true).unwrap();
         assert_eq!(raw.records[&ids[0]].state, RecordState::CreditedVerified);
         assert_eq!(raw.records[&ids[1]].state, RecordState::InFlight);
-        assert!(raw.paused_targets.contains(&target), "other raw in-flight batch keeps target paused");
+        assert!(raw.paused_targets.contains(&("gen".to_string(), target.clone())), "other raw in-flight batch keeps target paused");
         assert!(raw.dispositions[0].target_still_paused);
     }
 }
