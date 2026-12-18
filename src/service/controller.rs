@@ -759,6 +759,17 @@ impl Controller {
         if self.started_at.elapsed().as_secs() < self.config.update_periodic {
             return;
         }
+        if app.s5_frozen.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let _reload_gate = app.reload_gate.read().await;
+        if app.s5_frozen.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let plane = app.current_plane();
+        if !plane.captures(self) {
+            return; // stale controller task from a retired generation
+        }
         self.node_monitor(app).await;
         self.user_monitor(app).await;
         self.cert_monitor(app).await;
@@ -766,6 +777,10 @@ impl Controller {
 
     async fn node_monitor(self: &Arc<Self>, app: &Arc<App>) {
         let _guard = app.op_lock.lock().await;
+        let plane = app.current_plane();
+        if !plane.captures(self) {
+            return;
+        }
 
         // 1. Node info
         let old_node = self.node();
@@ -839,11 +854,11 @@ impl Controller {
         // 5. Reconcile desired users against kernel-confirmed state. This runs every cycle, including
         // panel 304s and lists identical to the previous snapshot, so pending work is always retried.
         let tag = self.current_tag();
-        let report = self.reconcile_users(&app.xray_client()).await;
+        let report = self.reconcile_users(&plane.xray_client).await;
         if !report.newly_applied.is_empty() {
             // Limiter bookkeeping only follows users the kernel has actually accepted this pass. Removal of
             // old limiter entries is outside P0-1 and intentionally unchanged.
-            if let Err(e) = app.limiter.update_inbound_limiter(&tag, &report.newly_applied) {
+            if let Err(e) = plane.limiter.update_inbound_limiter(&tag, &report.newly_applied) {
                 tracing::warn!("update limiter failed: {}", e);
             }
         }
@@ -867,8 +882,9 @@ impl Controller {
         if self.config.disable_get_rule {
             return;
         }
+        let plane = app.current_plane();
         match self.api.get_node_rule().await {
-            Ok(list) if !list.is_empty() => app.rules.update_rule(&self.current_tag(), list),
+            Ok(list) if !list.is_empty() => plane.rules.update_rule(&self.current_tag(), list),
             Ok(_) => {}
             Err(e) if e.is_not_modified() => {}
             Err(e) => tracing::warn!("Get rule list failed: {}", e),
@@ -876,6 +892,10 @@ impl Controller {
     }
 
     async fn user_monitor(self: &Arc<Self>, app: &Arc<App>) {
+        let plane = app.current_plane();
+        if !plane.captures(self) {
+            return;
+        }
         let tag = self.current_tag();
 
         // 1. Report node status
@@ -923,7 +943,7 @@ impl Controller {
                 }
             }
             if !release.is_empty() {
-                if let Err(e) = app.limiter.update_inbound_limiter(&tag, &release) {
+                if let Err(e) = plane.limiter.update_inbound_limiter(&tag, &release) {
                     tracing::warn!("update limiter (release) failed: {}", e);
                 }
             }
@@ -935,7 +955,7 @@ impl Controller {
         let traffic_target = crate::service::traffic::target_key(&self.panel_type, &self.client_info.api_host, self.client_info.node_id);
         // Memory-only readable labels for the derived status view; never persisted to the ledger and
         // does not affect sending semantics.
-        app.traffic.register_target_label(
+        plane.traffic.register_target_label(
             &traffic_target,
             crate::service::traffic::TrafficTargetLabel {
                 panel_type: self.panel_type.clone(),
@@ -944,10 +964,10 @@ impl Controller {
                 config_tag: if tag.is_empty() { None } else { Some(tag.clone()) },
             },
         );
-        let traffic_cycle = app
+        let traffic_cycle = plane
             .traffic
             .collect_and_report(
-                &app.xray_client(),
+                &plane.xray_client,
                 &self.api,
                 &traffic_target,
                 &self.panel_type,
@@ -996,14 +1016,14 @@ impl Controller {
             }
         }
         if !limit_updates.is_empty() {
-            if let Err(e) = app.limiter.update_inbound_limiter(&tag, &limit_updates) {
+            if let Err(e) = plane.limiter.update_inbound_limiter(&tag, &limit_updates) {
                 tracing::warn!("update limiter (auto speed limit) failed: {}", e);
             }
         }
         if let Some(skip) = &traffic_cycle.dispatch.skipped {
             match skip.as_str() {
                 "local_only" => {
-                    let pending = app
+                    let pending = plane
                         .traffic
                         .snapshot()
                         .records
@@ -1052,7 +1072,7 @@ impl Controller {
         }
 
         // 4. Online devices
-        match app.limiter.get_online_device(&tag) {
+        match plane.limiter.get_online_device(&tag) {
             Ok(online) if !online.is_empty() => match self.api.report_node_online_users(&online).await {
                 Ok(()) => tracing::info!("Report {} online users", online.len()),
                 Err(e) => tracing::warn!("ReportNodeOnlineUsers failed: {}", e),
@@ -1062,7 +1082,7 @@ impl Controller {
         }
 
         // 5. Illegal behaviors
-        let results = app.rules.get_detect_result(&tag);
+        let results = plane.rules.get_detect_result(&tag);
         if !results.is_empty() {
             match self.api.report_illegal(&results).await {
                 Ok(()) => tracing::info!("Report {} illegal behaviors", results.len()),

@@ -2,19 +2,20 @@
 //! audit rules and the access-log event pipeline. Equivalent of `panel/panel.go` +
 //! `cmd/root.go` run loop.
 
-use crate::api::build_api;
+use crate::api::{build_api, NodeInfo, UserInfo};
 use crate::cert::CertManager;
 use crate::common::accesslog::{run_tailer, AccessEvent};
 use crate::common::limiter::Limiter;
 use crate::common::rule::RuleManager;
 use crate::config::PanelConfig;
-use crate::reload::{ReloadExecutor, ShutdownReport};
+use crate::reload::{ObserveErrorKind, ReloadExecutor, S5Handle, S5Status, ShutdownReport};
 use crate::service::controller::{node_needs_cert, Controller};
 use crate::service::traffic::TrafficManager;
 use crate::xray::config_gen::{build_config, NodeSpec};
 use crate::xray::XrayClient;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -25,6 +26,45 @@ fn pick_free_port() -> Result<u16, String> {
         .local_addr()
         .map(|a| a.port())
         .map_err(|e| format!("pick free api port failed: {}", e))
+}
+
+/// Effective controller fields captured for one committed plane. Runtime mutable state lives in
+/// the shared `Controller` interiors; this snapshot is the reportable/observable contract used by
+/// the S5 linearization check and by readers that must not mix two generations.
+#[derive(Clone)]
+pub struct EffectiveControllerView {
+    pub node: NodeInfo,
+    pub tag: String,
+    pub users: Vec<UserInfo>,
+}
+
+/// One atomically publishable active plane. Building a candidate never mutates this value; only
+/// the sole ReloadExecutor may publish a new Arc at the S5 linearization point.
+pub struct ActivePlane {
+    pub generation: String,
+    pub traffic: Arc<TrafficManager>,
+    pub xray_client: XrayClient,
+    pub pid: Option<u32>,
+    pub api_port: u16,
+    pub access_log: String,
+    pub applied_digest: String,
+    pub controllers: Vec<Arc<Controller>>,
+    pub controller_views: Vec<EffectiveControllerView>,
+    pub rules: Arc<RuleManager>,
+    pub limiter: Arc<Limiter>,
+}
+
+impl ActivePlane {
+    pub fn captures(&self, controller: &Arc<Controller>) -> bool {
+        self.controllers.iter().any(|c| Arc::ptr_eq(c, controller))
+    }
+
+    pub fn views(&self) -> Vec<EffectiveControllerView> {
+        self.controllers
+            .iter()
+            .map(|c| EffectiveControllerView { node: c.node(), tag: c.current_tag(), users: c.current_users() })
+            .collect()
+    }
 }
 
 pub struct App {
@@ -46,10 +86,46 @@ pub struct App {
     pub access_tx: broadcast::Sender<AccessEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// S5 current plane. Legacy public fields above remain the initial G0 handles for archive
+    /// compatibility; new sampling/access/monitor readers take this snapshot each operation.
+    pub active_plane: RwLock<Arc<ActivePlane>>,
+    /// S5 planned-maintenance gate: controller monitor cycles hold a read guard; the sole reload
+    /// executor holds the write guard from the old final sample through stop/candidate/rollback
+    /// commit. This is coordination, not a second executor.
+    pub(crate) reload_gate: tokio::sync::RwLock<()>,
+    /// True only after the old instance was stopped and until a replacement/rollback plane is
+    /// atomically published. Monitors never sample while frozen.
+    pub(crate) s5_frozen: AtomicBool,
+    /// Sole S5 task handle, present only in production main / explicit test-utils construction.
+    pub(crate) s5: Mutex<Option<Arc<S5Handle>>>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) s5_hooks: Option<Arc<crate::reload::s5::S5TestHooks>>,
 }
 
 impl App {
     pub async fn start(config: PanelConfig, xray_bin: PathBuf) -> Result<Arc<App>, String> {
+        Self::start_internal(config, xray_bin, None, None).await
+    }
+
+    /// Production main entry: starts the one S5 executor together with the initial S1/S3 ownership.
+    pub async fn start_with_reload(config: PanelConfig, xray_bin: PathBuf, initial_bytes: &[u8], config_path: &std::path::Path) -> Result<Arc<App>, String> {
+        Self::start_internal(config, xray_bin, Some((initial_bytes.to_vec(), config_path.to_path_buf())), Some(crate::reload::s5_impl::S5RuntimeConfig::production())).await
+    }
+
+    /// Test-utils construction with shortened real timings/manual clock/labelled fault hooks.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn start_with_reload_for_test(
+        config: PanelConfig,
+        xray_bin: PathBuf,
+        initial_bytes: &[u8],
+        config_path: &std::path::Path,
+        options: crate::reload::s5::S5TestOptions,
+    ) -> Result<Arc<App>, String> {
+        let runtime = crate::reload::s5_impl::runtime_config_from_test(options);
+        Self::start_internal(config, xray_bin, Some((initial_bytes.to_vec(), config_path.to_path_buf())), Some(runtime)).await
+    }
+
+    async fn start_internal(config: PanelConfig, xray_bin: PathBuf, initial_identity: Option<(Vec<u8>, PathBuf)>, s5_runtime: Option<crate::reload::s5_impl::S5RuntimeConfig>) -> Result<Arc<App>, String> {
         let config_dir = std::fs::canonicalize(&config.config_dir).unwrap_or_else(|_| config.config_dir.clone());
         // P0-2 slice 1: one traffic ledger for this App lifetime. A damaged/unwritable ledger never
         // aborts startup; the manager simply fails closed for reporting and logs the error.
@@ -98,6 +174,25 @@ impl App {
         let (access_tx, _) = broadcast::channel::<AccessEvent>(8192);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let initial_pid = reload.status().await.pid;
+        let plane = ActivePlane {
+            generation: traffic.generation().to_string(),
+            traffic: traffic.clone(),
+            xray_client: xray_client.clone(),
+            pid: initial_pid,
+            api_port,
+            access_log: access_log.clone(),
+            applied_digest: reload.last_good_digest().await,
+            controller_views: controllers
+                .iter()
+                .map(|c| EffectiveControllerView { node: c.node(), tag: c.current_tag(), users: c.current_users() })
+                .collect(),
+            controllers: controllers.clone(),
+            rules: rules.clone(),
+            limiter: limiter.clone(),
+        };
+        #[cfg(any(test, feature = "test-utils"))]
+        let s5_hooks = s5_runtime.as_ref().and_then(|r| r.hooks.clone());
         let app = Arc::new(App {
             config,
             config_dir,
@@ -115,6 +210,12 @@ impl App {
             access_tx,
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
+            active_plane: RwLock::new(Arc::new(plane)),
+            reload_gate: tokio::sync::RwLock::new(()),
+            s5_frozen: AtomicBool::new(false),
+            s5: Mutex::new(None),
+            #[cfg(any(test, feature = "test-utils"))]
+            s5_hooks,
         });
 
         // Register users, limiters and rules for every controller.
@@ -221,19 +322,84 @@ impl App {
             app.api_port,
             app.access_log
         );
+        if let (Some((bytes, path)), Some(runtime)) = (initial_identity, s5_runtime) {
+            let handle = crate::reload::start_s5_engine(&app, &bytes, &path, runtime);
+            *app.s5.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+        }
         Ok(app)
     }
 
+    pub fn observe_reload_sample(&self, now_ms: u64, sample: Result<Vec<u8>, ObserveErrorKind>) {
+        if let Some(h) = self.s5.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            h.observe(now_ms, sample);
+        }
+    }
+
+    pub fn s5_status(&self) -> Option<S5Status> {
+        self.s5.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|h| h.status())
+    }
+
+    pub fn reload_tracker_status(&self) -> Option<crate::reload::ConfigTrackerStatus> {
+        self.s5.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|h| h.tracker_status())
+    }
+
+    /// Explicit audited human retry for the current stable legal candidate. It resets only that
+    /// version's automatic attempt/isolation state; it never bypasses S3 seal or S4 readiness.
+    pub fn manual_reload_retry(&self, operator: &str, reason: &str) -> Result<(), &'static str> {
+        let h = self.s5.lock().unwrap_or_else(|p| p.into_inner()).clone().ok_or("s5_executor_not_enabled")?;
+        h.manual_retry(operator, reason);
+        Ok(())
+    }
+
     pub fn xray_client(&self) -> XrayClient {
-        self.xray_client.clone()
+        self.current_plane().xray_client.clone()
+    }
+
+    /// Snapshot of the currently committed production plane. Cheap Arc clone; an in-progress
+    /// reader keeps its old snapshot and never mixes fields from a newer generation.
+    pub fn current_plane(&self) -> Arc<ActivePlane> {
+        self.active_plane.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Sole executor publication hook. It atomically swaps the whole current plane and starts
+    /// monitor tasks for newly committed controllers; old controller tasks become stale by
+    /// pointer identity and cannot sample the new generation. No config/ledger I/O is done here.
+    pub(crate) fn publish_active_plane(self: &Arc<Self>, plane: ActivePlane) {
+        let new_controllers = plane.controllers.clone();
+        {
+            let mut slot = self.active_plane.write().unwrap_or_else(|p| p.into_inner());
+            *slot = Arc::new(plane);
+        }
+        let mut handles = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        for ctrl in new_controllers {
+            let app_ref = self.clone();
+            let ctrl2 = ctrl.clone();
+            let mut shutdown = self.shutdown_tx.subscribe();
+            let period = Duration::from_secs(ctrl.config.update_periodic.max(1));
+            handles.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(period);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => { if *shutdown.borrow() { break; } }
+                        _ = ticker.tick() => {
+                            if !app_ref.current_plane().captures(&ctrl2) { break; }
+                            ctrl2.monitor(&app_ref).await;
+                        }
+                    }
+                }
+            }));
+        }
     }
 
     async fn handle_access_event(&self, ev: AccessEvent) {
-        let _ = self.limiter.on_access(&ev).await;
+        let plane = self.current_plane();
+        let _ = plane.limiter.on_access(&ev).await;
         if ev.email.is_empty() {
             return;
         }
-        if self.rules.detect(&ev.inbound_tag, &ev.dest, &ev.email) {
+        if plane.rules.detect(&ev.inbound_tag, &ev.dest, &ev.email) {
             tracing::error!("User {} access {} reject by rule", ev.email, ev.dest);
         }
     }
@@ -248,6 +414,15 @@ impl App {
     /// its one stop attempt and report the real exit confirmation (or lack of it).
     pub async fn request_shutdown(&self) -> ShutdownReport {
         let _ = self.shutdown_tx.send(true);
+        let s5 = self.s5.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(h) = s5 {
+            h.cancel();
+            if let Some(task) = h.take_task() {
+                if let Err(e) = task.await {
+                    tracing::warn!(event = "s5_executor_join_error", "S5 executor task ended without a normal return: {}", e.is_panic());
+                }
+            }
+        }
         // Give tasks a moment to observe the shutdown signal, then abort the rest.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let handles: Vec<JoinHandle<()>> = self.tasks.lock().unwrap().drain(..).collect();

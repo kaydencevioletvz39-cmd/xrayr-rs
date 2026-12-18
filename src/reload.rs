@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -254,6 +254,23 @@ impl ReloadExecutor {
         let _ = (&inner.last_good.digest, &inner.last_good.bytes);
         ("last_good_immutable", inner.last_good.bytes.len(), inner.last_good.path.clone())
     }
+
+    pub async fn last_good_digest(&self) -> String {
+        self.inner.lock().await.last_good.digest.clone()
+    }
+
+    /// S5 production bridge. Only the sole `ReloadExecutor` can hand its owned process/token state
+    /// to the crate-private S4 transaction engine. Nothing in the default binary calls this yet;
+    /// enabling automatic scheduling is a separate, explicit S5 milestone.
+    #[allow(dead_code)]
+    pub(crate) async fn s5_transaction(
+        self: &Arc<Self>,
+        initial_facade: Arc<crate::service::traffic::TrafficManager>,
+        timings: s4_impl::S4Timings,
+        clock: Arc<dyn s4_impl::MonotonicClock>,
+    ) -> s4_impl::S4Transaction {
+        s4_impl::S4Transaction::new(self.clone(), initial_facade, timings, clock).await
+    }
 }
 
 /// Monotonic quiet window before a changed content digest may be evaluated.
@@ -413,6 +430,9 @@ pub struct ConfigReloadTracker {
     quiet: Option<QuietSample>,
     /// Outcomes are cached only after a digest survived the full quiet window and was evaluated.
     evaluated: HashMap<String, (ConfigTrackerState, &'static str)>,
+    /// Exact immutable stable bytes for locally legal evaluated digests. Never logged or exposed
+    /// publicly; only the sole S5 executor asks for them when it is ready to prepare a candidate.
+    evaluated_bytes: HashMap<String, Vec<u8>>,
     state: ConfigTrackerState,
     observed_digest: Option<String>,
     candidate_digest: Option<String>,
@@ -447,6 +467,7 @@ impl ConfigReloadTracker {
             applied_digest: applied_digest.clone(),
             quiet: None,
             evaluated: HashMap::new(),
+            evaluated_bytes: HashMap::new(),
             state: ConfigTrackerState::Applied,
             observed_digest: Some(applied_digest),
             candidate_digest: None,
@@ -551,8 +572,52 @@ impl ConfigReloadTracker {
             Ok(()) => (ConfigTrackerState::Pending, "awaiting_future_reload_application"),
             Err(reason) => (ConfigTrackerState::Rejected, reason),
         };
+        if state == ConfigTrackerState::Pending {
+            self.evaluated_bytes.insert(digest.clone(), quiet.bytes);
+        }
         self.evaluated.insert(digest.clone(), (state, reason));
         self.report_candidate(now_ms, &digest, state, reason, recovered);
+    }
+
+    /// Exact stable bytes of the latest locally legal Pending candidate, if still current. The
+    /// sole S5 executor is the only production caller.
+    pub(crate) fn stable_candidate_bytes(&self) -> Option<(String, Vec<u8>)> {
+        if self.state != ConfigTrackerState::Pending {
+            return None;
+        }
+        let digest = self.candidate_digest.as_ref()?;
+        let bytes = self.evaluated_bytes.get(digest)?;
+        Some((digest.clone(), bytes.clone()))
+    }
+
+    /// Record that the S5 executor durably installed the exact stable bytes with this raw-file
+    /// digest. Any newer raw observation already in the quiet window is retained.
+    pub(crate) fn mark_applied(&mut self, digest: &str) {
+        self.applied_digest = digest.to_string();
+        if self.observed_digest.as_deref() == Some(digest) {
+            self.quiet = None;
+            self.clear_candidate();
+            self.state = ConfigTrackerState::Applied;
+            self.observed_digest = Some(digest.to_string());
+            if let Some((previous_digest, previous_state)) = self.last_reported.take() {
+                if previous_digest != digest || previous_state != ConfigTrackerState::Applied {
+                    self.cleared_reports = self.cleared_reports.saturating_add(1);
+                }
+            }
+            self.emit_recovered_if_needed(None);
+        }
+    }
+
+    /// S5 preflight found a deterministic local refusal beyond S2's shallow classifier. Cache it
+    /// as Rejected without consuming any runtime attempt or starting a cooldown.
+    pub(crate) fn mark_permanent_rejected(&mut self, digest: &str, reason: &'static str) {
+        self.evaluated.insert(digest.to_string(), (ConfigTrackerState::Rejected, reason));
+        self.evaluated_bytes.remove(digest);
+        if self.candidate_digest.as_deref() == Some(digest) {
+            self.state = ConfigTrackerState::Rejected;
+            self.candidate_reason = Some(reason);
+            self.last_reported = Some((digest.to_string(), ConfigTrackerState::Rejected));
+        }
     }
 
     /// Feed one sample. `now_ms` is a caller-supplied monotonic clock in milliseconds; no wall
@@ -678,9 +743,8 @@ impl XrayInstance {
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub mod s4 {
+#[allow(dead_code)] // Production bridge: only ReloadExecutor hands this crate-private surface to its sole executor.
+pub(crate) mod s4_impl {
     //! S4 transactional *process* primitives for independent fault acceptance. This module is
     //! absent from the default production build. It consumes the real archived S3 authority API;
     //! it never applies config to the live controllers, never selects/retries/rolls back a
@@ -700,6 +764,7 @@ pub mod s4 {
     use std::pin::Pin;
     use std::sync::Mutex as StdMutex;
     use tokio::sync::Notify;
+    use std::sync::atomic::AtomicBool;
 
     pub const S4_EXECUTOR_ID: &str = "s4-reload-executor";
 
@@ -965,6 +1030,12 @@ pub mod s4 {
             S4UserCounts { desired: r.desired as u32, applied: r.applied as u32, pending: r.pending as u32, converged: r.converged }
         }
 
+        /// The fresh snapshot controller. After successful readiness confirmation this object holds
+        /// the real kernel-confirmed P0-1 state and may become the next committed plane's controller.
+        pub fn controller_arc(&self) -> Arc<Controller> {
+            self.controller.clone()
+        }
+
         /// Test-only purposeful P0-1 non-convergence control: desired users stay unchanged but
         /// are reconciled against a non-existent inbound tag. Never used on the success path.
         pub fn with_unmatched_inbound_tag_for_test(self, tag: &str) -> Self {
@@ -1096,6 +1167,15 @@ pub mod s4 {
         pub cleanup: Option<S4CleanupReport>,
     }
 
+    #[derive(Debug)]
+    pub struct S4AdoptReport {
+        pub generation: String,
+        pub pid: u32,
+        pub bytes: Vec<u8>,
+        pub digest: String,
+        pub path: PathBuf,
+    }
+
     struct S4Inner {
         executor: Arc<ReloadExecutor>,
         controller: Option<Arc<TrafficManager>>,
@@ -1119,6 +1199,7 @@ pub mod s4 {
         activation_outcome_unknown: bool,
         timings: S4Timings,
         clock: Arc<dyn MonotonicClock>,
+        cancel: Option<Arc<AtomicBool>>,
     }
 
     pub struct S4Transaction {
@@ -1163,8 +1244,42 @@ pub mod s4 {
                     activation_outcome_unknown: false,
                     timings,
                     clock,
+                    cancel: None,
                 },
             }
+        }
+
+        /// S5 supplies an abort flag observed only at safe wait boundaries. It is never consulted
+        /// while SIGKILL/wait or a durable S3 transition future is in flight.
+        pub fn set_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+            self.inner.cancel = Some(flag);
+        }
+
+        fn cancel_requested(&self) -> bool {
+            self.inner.cancel.as_ref().map(|f| f.load(Ordering::SeqCst)).unwrap_or(false)
+        }
+
+        /// Rollback instances use the dedicated T_rollback readiness budget.
+        pub fn set_ready_budget(&mut self, budget: Duration) {
+            self.inner.timings.t_ready = budget;
+        }
+
+        pub fn active_client(&self) -> Option<XrayClient> {
+            if self.inner.activated {
+                self.api_client()
+            } else {
+                None
+            }
+        }
+
+        /// True only when this transaction can still own a live/unresolved candidate child that a
+        /// normal shutdown must explicitly close from observed facts.
+        pub fn unresolved_owned_candidate(&self) -> bool {
+            self.inner.candidate.is_some()
+                && (self.inner.activated
+                    || self.inner.activation_outcome_unknown
+                    || self.inner.reserved.is_some()
+                    || self.inner.sticky_degraded.is_some())
         }
 
         pub fn last_good_digest(&self) -> &str {
@@ -1198,6 +1313,7 @@ pub mod s4 {
         /// Fault-injection hook compiled only in this cfg(test/test-utils) module. It simulates a
         /// dropped S3 activation future whose durable outcome is unknown, after a real token/
         /// candidate exists. Production has no such hook or state.
+        #[cfg(any(test, feature = "test-utils"))]
         pub fn simulate_activation_outcome_uncertain_for_test(&mut self) -> bool {
             if self.inner.reserved.is_some() && self.inner.candidate.is_some() {
                 self.inner.activation_outcome_unknown = true;
@@ -1389,6 +1505,9 @@ pub mod s4 {
             let deadline = spawned_at + self.inner.timings.t_ready;
             let mut readable = false;
             loop {
+                if self.cancel_requested() {
+                    return S4ActivateReport::NotReadable { code: "cancelled_before_activation" };
+                }
                 let alive = self.inner.candidate.as_mut().map(XrayInstance::is_running).unwrap_or(false);
                 if !alive {
                     return S4ActivateReport::NotReadable { code: "candidate_exited_before_api" };
@@ -1405,6 +1524,9 @@ pub mod s4 {
             }
             if !readable {
                 return S4ActivateReport::NotReadable { code: "api_not_readable_in_budget" };
+            }
+            if self.cancel_requested() {
+                return S4ActivateReport::NotReadable { code: "cancelled_before_activation" };
             }
             let evidence = CandidateReadyEvidence {
                 candidate_pid: pid,
@@ -1470,6 +1592,9 @@ pub mod s4 {
             let mut stable_since: Option<Duration> = None;
             let mut last_counts = Self::snapshot_counts(probes);
             loop {
+                if self.cancel_requested() {
+                    return S4ReadyReport::NotReady { code: "cancelled", users: Self::snapshot_counts(probes) };
+                }
                 let alive = self.inner.candidate.as_mut().map(XrayInstance::is_running).unwrap_or(false);
                 if !alive {
                     let code = if stable_since.is_some() { "candidate_exited_in_live_window" } else { "candidate_exited" };
@@ -1502,6 +1627,9 @@ pub mod s4 {
                 if all_ok {
                     let since = *stable_since.get_or_insert(now);
                     if now.saturating_sub(since) >= self.inner.timings.t_live {
+                        if self.cancel_requested() {
+                            return S4ReadyReport::NotReady { code: "cancelled", users: Self::snapshot_counts(probes) };
+                        }
                         // Final non-blocking rechecks at the boundary.
                         let still_alive = self.inner.candidate.as_mut().map(XrayInstance::is_running).unwrap_or(false);
                         let still_ports = ownership_ready(pid, &ports).unwrap_or(false);
@@ -1618,6 +1746,107 @@ pub mod s4 {
                 SealOutcome::NotSealedDefinite { reason } => S4SealReport::NotSealed { reason },
                 SealOutcome::IndeterminatePersistence { reason } => S4SealReport::Indeterminate { reason },
             }
+        }
+
+        /// Final non-destructive seal attempt on the currently active old generation, before any
+        /// stop signal is allowed. Uses the real old API client owned by the executor and the
+        /// complete plan derived from the old effective controllers. Only a durable S3 Sealed
+        /// receipt authorizes the caller to stop the old process.
+        pub async fn seal_current_generation(&self, probes: &[S4UserProbe]) -> S4SealReport {
+            let Some(facade) = self.inner.controller.clone() else {
+                return S4SealReport::NotSealed { reason: "no_current_facade" };
+            };
+            let client = {
+                let inner = self.inner.executor.inner.lock().await;
+                inner.instance.as_ref().map(XrayInstance::client)
+            };
+            let Some(client) = client else {
+                return S4SealReport::NotSealed { reason: "no_owned_old_instance" };
+            };
+            let generation = facade.generation().to_string();
+            let plan = Self::seal_plan(probes);
+            match facade.seal_generation(&client, &generation, &plan).await {
+                SealOutcome::Sealed(receipt) => S4SealReport::Sealed { generation: receipt.generation, already_sealed: receipt.already_sealed },
+                SealOutcome::NotSealedDefinite { reason } => S4SealReport::NotSealed { reason },
+                SealOutcome::IndeterminatePersistence { reason } => S4SealReport::Indeterminate { reason },
+            }
+        }
+
+        /// Final linearization recheck immediately before publication: the candidate must still be
+        /// alive, own every expected endpoint exclusively, answer a valid version RPC, and have all
+        /// fresh P0-1 probes converged. It never changes S3 authority or starts/stops anything.
+        pub async fn recheck_ready_for_commit(&mut self, probes: &[S4UserProbe]) -> Result<(), &'static str> {
+            if self.cancel_requested() {
+                return Err("cancelled");
+            }
+            if !self.inner.activated || !self.inner.ready {
+                return Err("not_ready");
+            }
+            let Some(facade) = self.inner.active_facade.clone() else {
+                return Err("no_active_facade");
+            };
+            if facade.generation() != self.inner.current_generation {
+                return Err("generation_mismatch");
+            }
+            let Some(pid) = self.inner.candidate_pid else {
+                return Err("no_candidate_pid");
+            };
+            let Some(client) = self.api_client() else {
+                return Err("rpc_client_unavailable");
+            };
+            let alive = self.inner.candidate.as_mut().map(XrayInstance::is_running).unwrap_or(false);
+            if !alive {
+                return Err("candidate_exited_before_commit");
+            }
+            if !valid_stats_probe(&client.read_stat("__xrayr_probe__").await) {
+                return Err("rpc_not_valid_before_commit");
+            }
+            if !ownership_ready(pid, &self.inner.candidate_ports.clone()).unwrap_or(false) {
+                return Err("listener_ownership_lost_before_commit");
+            }
+            for probe in probes {
+                let c = probe.counts();
+                if !c.converged || c.applied != c.desired || c.pending != 0 {
+                    return Err("p0_1_not_converged_before_commit");
+                }
+            }
+            if self.cancel_requested() {
+                return Err("cancelled");
+            }
+            Ok(())
+        }
+
+        /// Sole linearization ownership transfer: after a Ready, still-current candidate is chosen
+        /// for commit, move the real child handle into ReloadExecutor and replace the immutable
+        /// last-good snapshot with the exact bytes this candidate ran. Publication to App happens
+        /// separately and atomically through publish_active_plane. No old handle survives.
+        pub async fn adopt_committed_into_owner(&mut self) -> Result<S4AdoptReport, &'static str> {
+            if !self.inner.activated || !self.inner.ready {
+                return Err("candidate_not_ready_for_adoption");
+            }
+            let generation = self.inner.current_generation.clone();
+            let pid = self.inner.candidate_pid.ok_or("adoption_without_pid")?;
+            let Some(instance) = self.inner.candidate.as_ref() else {
+                return Err("adoption_without_instance");
+            };
+            let path = instance.config_path().to_path_buf();
+            let bytes = std::fs::read(&path).map_err(|_| "adopted_config_unreadable")?;
+            let digest = sha256_digest(&bytes);
+            let candidate = self.inner.candidate.take().ok_or("adoption_without_instance")?;
+            {
+                let mut inner = self.inner.executor.inner.lock().await;
+                // The previous live instance was the one this transaction stopped and confirmed.
+                // Keeping its dead handle in the executor until here is deliberate: there is never
+                // a moment with two owned live children.
+                inner.instance = Some(candidate);
+                inner.last_good = LastGoodConfig { bytes: bytes.clone(), path: path.clone(), digest: digest.clone() };
+                inner.lifecycle = ReloadLifecycle::Serving;
+                inner.last_shutdown = None;
+            }
+            self.inner.ready = false;
+            self.inner.activated = false;
+            self.inner.can_reserve = false;
+            Ok(S4AdoptReport { generation, pid, bytes, digest, path })
         }
 
         /// Failure closure. Activated candidate first gets a bounded best-effort final seal through
@@ -1889,7 +2118,7 @@ pub mod s4 {
             }
             let spawn = self.spawn_with_token(spec).await;
             report.spawn = Some(spawn.clone());
-            match spawn {
+            match spawn.clone() {
                 S4SpawnReport::Spawned { pid, generation, candidate_kind } => {
                     report.pid = Some(pid);
                     report.generation = generation;
@@ -1927,6 +2156,2535 @@ pub mod s4 {
             self.inner.candidate_pid.is_some() || self.inner.reserved.is_some() || self.inner.activated
         }
     }
+}
+
+/// S5 file-config reload complete loop. This is deliberately not a generic actor/scheduler: one
+/// ReloadExecutor task drives the approved narrow workflow using the real S2 tracker, real S3
+/// authority, real S4 process primitives and a single atomically published ActivePlane.
+pub(crate) mod s5_impl {
+    #![allow(unused_mut)] // several locals are mutated only by cfg(test/test-utils) fault branches
+    use super::*;
+    use crate::api::{Api, DetectRule, UserInfo};
+    use crate::common::limiter::Limiter;
+    use crate::common::rule::RuleManager;
+    use crate::config::{ControllerConfig, GlobalDeviceLimitConfig};
+    use crate::runtime::{ActivePlane, App, EffectiveControllerView};
+    use crate::service::controller::{node_needs_cert, Controller};
+    use crate::service::traffic::{target_key, SampledUser, TerminateReason};
+    use crate::xray::config_gen::{build_config, NodeSpec};
+    use crate::xray::grpc::StatRead;
+    use crate::xray::user::build_user_tag;
+    use s4_impl::{
+        S4ActivateReport, S4CandidateSpec, S4CleanupReport, S4ReadyReport, S4ReserveReport, S4SealReport, S4SpawnReport,
+        S4Timings, S4Transaction, S4UserProbe,
+    };
+    use std::collections::{HashMap, VecDeque};
+    use std::future::Future;
+    use std::pin::Pin;
+    #[cfg(any(test, feature = "test-utils"))]
+    use std::sync::atomic::AtomicU16;
+    use std::sync::{Mutex as StdMutex, Weak};
+    use tokio::sync::{watch, RwLockWriteGuard};
+    use tokio::task::JoinHandle;
+
+    pub const S5_MAX_CANDIDATE_ATTEMPTS: u32 = 3;
+    pub const S5_MAX_ROLLBACK_ATTEMPTS: u32 = 3;
+    pub const S5_COOLDOWN_MS: u64 = 3000;
+    pub const S5_BACKOFF_UPPER_1_MS: u64 = 1000;
+    pub const S5_BACKOFF_UPPER_2_MS: u64 = 2000;
+    pub const S5_T_ROLLBACK_MS: u64 = 15000;
+
+    pub(crate) fn initial_raw_digest(bytes: &[u8]) -> String {
+        sha256_digest(bytes)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum S5State {
+        Idle,
+        Pending,
+        Cooling,
+        BackingOff,
+        Preparing,
+        Sealed,
+        Stopping,
+        Starting,
+        Binding,
+        Ready,
+        Blocked,
+        Rollback,
+        RecoveredLastGood,
+        Exhausted,
+        Manual,
+        UnconfirmedDegraded,
+        Committed,
+        Stopped,
+    }
+
+    impl S5State {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Idle => "Idle",
+                Self::Pending => "Pending",
+                Self::Cooling => "Cooling",
+                Self::BackingOff => "BackingOff",
+                Self::Preparing => "Preparing",
+                Self::Sealed => "Sealed",
+                Self::Stopping => "Stopping",
+                Self::Starting => "Starting",
+                Self::Binding => "Binding",
+                Self::Ready => "Ready",
+                Self::Blocked => "Blocked",
+                Self::Rollback => "Rollback",
+                Self::RecoveredLastGood => "RecoveredLastGood",
+                Self::Exhausted => "Exhausted",
+                Self::Manual => "Manual",
+                Self::UnconfirmedDegraded => "UnconfirmedDegraded",
+                Self::Committed => "Committed",
+                Self::Stopped => "Stopped",
+            }
+        }
+    }
+
+    /// Secret-free, operator-visible S5 report. Digests are SHA-256 identities, never config bytes.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct S5Status {
+        pub state: S5State,
+        pub reason_code: &'static str,
+        pub candidate_digest: Option<String>,
+        pub applied_file_digest: Option<String>,
+        pub applied_config_digest: Option<String>,
+        pub generation: Option<String>,
+        pub active_generation: Option<String>,
+        pub candidate_pid: Option<u32>,
+        pub active_pid: Option<u32>,
+        pub attempts: u32,
+        pub max_candidate_attempts: u32,
+        pub rollback_attempts: u32,
+        pub max_rollback_attempts: u32,
+        pub next_retry_ms: Option<u64>,
+        pub manual_required: bool,
+        pub failed_version_quarantined: bool,
+        pub unconfirmed: bool,
+        pub p0_2_unresolved: bool,
+        pub last_seal_generation: Option<String>,
+        pub sealed_fact: bool,
+    }
+
+    impl Default for S5Status {
+        fn default() -> Self {
+            Self {
+                state: S5State::Idle,
+                reason_code: "initial",
+                candidate_digest: None,
+                applied_file_digest: None,
+                applied_config_digest: None,
+                generation: None,
+                active_generation: None,
+                candidate_pid: None,
+                active_pid: None,
+                attempts: 0,
+                max_candidate_attempts: S5_MAX_CANDIDATE_ATTEMPTS,
+                rollback_attempts: 0,
+                max_rollback_attempts: S5_MAX_ROLLBACK_ATTEMPTS,
+                next_retry_ms: None,
+                manual_required: false,
+                failed_version_quarantined: false,
+                unconfirmed: false,
+                p0_2_unresolved: false,
+                last_seal_generation: None,
+                sealed_fact: false,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct S5Timings {
+        pub s4: S4Timings,
+        pub t_rollback: Duration,
+        pub cooldown: Duration,
+        pub backoff_upper_1: Duration,
+        pub backoff_upper_2: Duration,
+    }
+
+    impl Default for S5Timings {
+        fn default() -> Self {
+            Self {
+                s4: S4Timings::default(),
+                t_rollback: Duration::from_millis(S5_T_ROLLBACK_MS),
+                cooldown: Duration::from_millis(S5_COOLDOWN_MS),
+                backoff_upper_1: Duration::from_millis(S5_BACKOFF_UPPER_1_MS),
+                backoff_upper_2: Duration::from_millis(S5_BACKOFF_UPPER_2_MS),
+            }
+        }
+    }
+
+    pub trait S5Jitter: Send + Sync {
+        /// Uniform fraction in [0, 1]. Full jitter delay = fraction * upper bound.
+        fn fraction(&self) -> f64;
+    }
+
+    struct RandomJitter;
+    impl S5Jitter for RandomJitter {
+        fn fraction(&self) -> f64 {
+            use rand::Rng;
+            rand::thread_rng().gen_range(0.0..=1.0)
+        }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    struct FixedJitter(f64);
+    #[cfg(any(test, feature = "test-utils"))]
+    impl S5Jitter for FixedJitter {
+        fn fraction(&self) -> f64 {
+            self.0.clamp(0.0, 1.0)
+        }
+    }
+
+    pub(crate) struct S5RuntimeConfig {
+        pub timings: S5Timings,
+        pub clock: Arc<dyn s4_impl::MonotonicClock>,
+        pub jitter: Arc<dyn S5Jitter>,
+        #[cfg(any(test, feature = "test-utils"))]
+        pub hooks: Option<Arc<S5TestHooks>>,
+    }
+
+    impl S5RuntimeConfig {
+        pub fn production() -> Self {
+            Self {
+                timings: S5Timings::default(),
+                clock: Arc::new(s4_impl::RealClock::new()),
+                jitter: Arc::new(RandomJitter),
+                #[cfg(any(test, feature = "test-utils"))]
+                hooks: None,
+            }
+        }
+    }
+
+    /// Test-only deterministic fault controls. Compiled only under cfg(test/test-utils); production
+    /// binaries built by default contain none of these branches.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub struct S5TestHooks {
+        pub skip_old_final_sample: AtomicBool,
+        pub fail_old_final_sample: AtomicBool,
+        pub unmatched_inbound_tag: StdMutex<Option<String>>,
+        pub corrupt_candidate_config: AtomicBool,
+        pub remove_candidate_api: AtomicBool,
+        pub extra_expected_port: AtomicU16,
+        pub simulate_activation_uncertain: AtomicBool,
+        pub kill_candidate_on_activation: AtomicBool,
+        pub corrupt_rollback_remaining: std::sync::atomic::AtomicU32,
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    impl Default for S5TestHooks {
+        fn default() -> Self {
+            Self {
+                skip_old_final_sample: AtomicBool::new(false),
+                fail_old_final_sample: AtomicBool::new(false),
+                unmatched_inbound_tag: StdMutex::new(None),
+                corrupt_candidate_config: AtomicBool::new(false),
+                remove_candidate_api: AtomicBool::new(false),
+                extra_expected_port: AtomicU16::new(0),
+                simulate_activation_uncertain: AtomicBool::new(false),
+                kill_candidate_on_activation: AtomicBool::new(false),
+                corrupt_rollback_remaining: std::sync::atomic::AtomicU32::new(0),
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    impl S5TestHooks {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+        pub fn set_skip_old_final_sample(&self, v: bool) {
+            self.skip_old_final_sample.store(v, Ordering::SeqCst);
+        }
+        pub fn set_fail_old_final_sample(&self, v: bool) {
+            self.fail_old_final_sample.store(v, Ordering::SeqCst);
+        }
+        pub fn set_unmatched_inbound_tag(&self, tag: Option<&str>) {
+            *self.unmatched_inbound_tag.lock().unwrap_or_else(|p| p.into_inner()) = tag.map(str::to_string);
+        }
+        pub fn set_corrupt_candidate_config(&self, v: bool) {
+            self.corrupt_candidate_config.store(v, Ordering::SeqCst);
+        }
+        pub fn set_remove_candidate_api(&self, v: bool) {
+            self.remove_candidate_api.store(v, Ordering::SeqCst);
+        }
+        pub fn set_extra_expected_port(&self, p: u16) {
+            self.extra_expected_port.store(p, Ordering::SeqCst);
+        }
+        pub fn set_simulate_activation_uncertain(&self, v: bool) {
+            self.simulate_activation_uncertain.store(v, Ordering::SeqCst);
+        }
+        pub fn set_kill_candidate_on_activation(&self, v: bool) {
+            self.kill_candidate_on_activation.store(v, Ordering::SeqCst);
+        }
+        pub fn set_corrupt_rollback_attempts(&self, n: u32) {
+            self.corrupt_rollback_remaining.store(n, Ordering::SeqCst);
+        }
+    }
+
+    /// Public test-utils construction options. Integration tests may supply shortened *real*
+    /// timings, a manual monotonic clock, deterministic full-jitter fraction, and labelled hooks.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[derive(Clone)]
+    pub struct S5TestOptions {
+        pub timings: S5Timings,
+        pub manual_clock: Option<Arc<s4_impl::ManualClock>>,
+        pub jitter_fraction: Option<f64>,
+        pub hooks: Option<Arc<S5TestHooks>>,
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    impl Default for S5TestOptions {
+        fn default() -> Self {
+            Self { timings: S5Timings::default(), manual_clock: None, jitter_fraction: None, hooks: None }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    impl S5TestOptions {
+        pub fn fast_real() -> Self {
+            let mut t = S5Timings::default();
+            t.s4.t_exit = Duration::from_millis(1500);
+            t.s4.t_ready = Duration::from_millis(2500);
+            t.s4.t_cleanup = Duration::from_millis(1500);
+            t.s4.t_live = Duration::from_millis(200);
+            t.s4.rpc_timeout = Duration::from_millis(250);
+            t.s4.poll_interval = Duration::from_millis(20);
+            t.t_rollback = Duration::from_millis(2500);
+            t.cooldown = Duration::from_millis(300);
+            t.backoff_upper_1 = Duration::from_millis(80);
+            t.backoff_upper_2 = Duration::from_millis(160);
+            Self { timings: t, manual_clock: None, jitter_fraction: Some(1.0), hooks: None }
+        }
+        pub fn with_hooks(mut self, hooks: Arc<S5TestHooks>) -> Self {
+            self.hooks = Some(hooks);
+            self
+        }
+        pub fn with_manual_clock(mut self, clock: Arc<s4_impl::ManualClock>) -> Self {
+            self.manual_clock = Some(clock);
+            self
+        }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn runtime_config_from_test(options: S5TestOptions) -> S5RuntimeConfig {
+        let jitter: Arc<dyn S5Jitter> = match options.jitter_fraction {
+            Some(f) => Arc::new(FixedJitter(f)),
+            None => Arc::new(RandomJitter),
+        };
+        let clock: Arc<dyn s4_impl::MonotonicClock> = match options.manual_clock {
+            Some(c) => c,
+            None => Arc::new(s4_impl::RealClock::new()),
+        };
+        S5RuntimeConfig { timings: options.timings, clock, jitter, hooks: options.hooks }
+    }
+
+    struct ManualRequest {
+        operator: String,
+        reason: String,
+    }
+
+    struct InputState {
+        tracker: ConfigReloadTracker,
+        inflight: Option<String>,
+        superseded: bool,
+        manual: VecDeque<ManualRequest>,
+    }
+
+    /// Shared input boundary between the real main ticker/API and the sole executor task. Tracker
+    /// observation is pure content tracking; this object never stops/starts/spawns anything.
+    pub(crate) struct S5Input {
+        state: StdMutex<InputState>,
+        epoch: watch::Sender<u64>,
+        abort: Arc<AtomicBool>,
+        status: StdMutex<S5Status>,
+    }
+
+    impl S5Input {
+        pub(crate) fn new(tracker: ConfigReloadTracker, abort: Arc<AtomicBool>) -> Arc<Self> {
+            let (epoch, _) = watch::channel(0u64);
+            Arc::new(Self { state: StdMutex::new(InputState { tracker, inflight: None, superseded: false, manual: VecDeque::new() }), epoch, abort, status: StdMutex::new(S5Status::default()) })
+        }
+
+        pub fn subscribe(&self) -> watch::Receiver<u64> {
+            self.epoch.subscribe()
+        }
+
+        fn bump(&self) {
+            self.epoch.send_modify(|v| *v = v.wrapping_add(1));
+        }
+
+        pub fn observe(&self, now_ms: u64, sample: Result<Vec<u8>, ObserveErrorKind>) {
+            {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.tracker.observe(now_ms, sample);
+                if let Some(inflight) = st.inflight.clone() {
+                    let ts = st.tracker.status();
+                    let no_longer_same = ts.state == ConfigTrackerState::ObserveError
+                        || ts.observed_digest.as_deref() != Some(inflight.as_str())
+                        || ts.state == ConfigTrackerState::Rejected
+                        || ts.state == ConfigTrackerState::Applied;
+                    if no_longer_same {
+                        st.superseded = true;
+                        self.abort.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            self.bump();
+        }
+
+        pub fn tracker_status(&self) -> ConfigTrackerStatus {
+            self.state.lock().unwrap_or_else(|p| p.into_inner()).tracker.status()
+        }
+
+        pub(crate) fn status_snapshot(&self) -> S5Status {
+            self.status.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+
+        fn set_status(&self, status: &S5Status) {
+            *self.status.lock().unwrap_or_else(|p| p.into_inner()) = status.clone();
+        }
+
+        fn set_inflight(&self, digest: Option<String>) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            match digest {
+                Some(d) => {
+                    st.inflight = Some(d);
+                    st.superseded = false;
+                    self.abort.store(false, Ordering::SeqCst);
+                }
+                None => {
+                    st.inflight = None;
+                    st.superseded = false;
+                }
+            }
+        }
+
+        fn superseded(&self) -> bool {
+            self.state.lock().unwrap_or_else(|p| p.into_inner()).superseded
+        }
+
+        fn track_snapshot(&self) -> ConfigTrackerStatus {
+            self.state.lock().unwrap_or_else(|p| p.into_inner()).tracker.status()
+        }
+
+        fn stable(&self) -> Option<(String, Vec<u8>)> {
+            self.state.lock().unwrap_or_else(|p| p.into_inner()).tracker.stable_candidate_bytes()
+        }
+
+        fn mark_applied(&self, digest: &str) {
+            self.state.lock().unwrap_or_else(|p| p.into_inner()).tracker.mark_applied(digest);
+            self.bump();
+        }
+
+        fn mark_permanent_rejected(&self, digest: &str, reason: &'static str) {
+            self.state.lock().unwrap_or_else(|p| p.into_inner()).tracker.mark_permanent_rejected(digest, reason);
+        }
+
+        fn request_manual_retry(&self, operator: &str, reason: &str) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.manual.push_back(ManualRequest {
+                operator: operator.chars().take(128).collect(),
+                reason: reason.chars().take(256).collect(),
+            });
+            drop(st);
+            self.bump();
+        }
+
+        fn take_manual(&self) -> Vec<ManualRequest> {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.manual.drain(..).collect()
+        }
+
+        fn reset_abort_if_running(&self, shutdown: &watch::Receiver<bool>) {
+            if !*shutdown.borrow() {
+                self.abort.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub(crate) struct S5Handle {
+        pub(crate) input: Arc<S5Input>,
+        pub(crate) abort: Arc<AtomicBool>,
+        pub(crate) task: StdMutex<Option<JoinHandle<()>>>,
+    }
+
+    impl S5Handle {
+        pub(crate) fn observe(&self, now_ms: u64, sample: Result<Vec<u8>, ObserveErrorKind>) {
+            self.input.observe(now_ms, sample);
+        }
+        pub(crate) fn tracker_status(&self) -> ConfigTrackerStatus {
+            self.input.tracker_status()
+        }
+        pub(crate) fn status(&self) -> S5Status {
+            self.input.status_snapshot()
+        }
+        pub(crate) fn manual_retry(&self, operator: &str, reason: &str) {
+            tracing::warn!(event = "s5_manual_retry_requested", operator = %operator.chars().take(128).collect::<String>(), reason = %reason.chars().take(256).collect::<String>(), "explicit audited human reload retry requested for the current stable candidate");
+            self.input.request_manual_retry(operator, reason);
+        }
+        pub(crate) fn cancel(&self) {
+            self.abort.store(true, Ordering::SeqCst);
+        }
+        pub(crate) fn take_task(&self) -> Option<JoinHandle<()>> {
+            self.task.lock().unwrap_or_else(|p| p.into_inner()).take()
+        }
+        pub(crate) fn install_task(&self, h: JoinHandle<()>) {
+            *self.task.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+        }
+    }
+
+    #[derive(Clone)]
+    struct ControllerTemplate {
+        panel_type: String,
+        api: Arc<dyn Api>,
+        config: ControllerConfig,
+        node: NodeInfo,
+        tag: String,
+        users: Vec<UserInfo>,
+    }
+
+    impl ControllerTemplate {
+        fn capture(c: &Controller) -> Self {
+            Self {
+                panel_type: c.panel_type.clone(),
+                api: c.api.clone(),
+                config: c.config.clone(),
+                node: c.node(),
+                tag: c.current_tag(),
+                users: c.current_users(),
+            }
+        }
+        fn fresh_controller(&self) -> Arc<Controller> {
+            let c = Controller::new(self.panel_type.clone(), self.api.clone(), self.config.clone());
+            *c.node_info.write().unwrap_or_else(|p| p.into_inner()) = self.node.clone();
+            *c.tag.write().unwrap_or_else(|p| p.into_inner()) = self.tag.clone();
+            *c.users.write().unwrap_or_else(|p| p.into_inner()) = self.users.clone();
+            c
+        }
+        fn fresh_probe(&self) -> S4UserProbe {
+            S4UserProbe::from_controller(&self.fresh_controller())
+        }
+    }
+
+    #[derive(Clone)]
+    struct LimiterInbound {
+        tag: String,
+        speed_limit: u64,
+        users: Vec<UserInfo>,
+        global_limit: GlobalDeviceLimitConfig,
+    }
+
+    #[derive(Clone)]
+    struct LimiterTemplate {
+        online_window: Duration,
+        inbounds: Vec<LimiterInbound>,
+    }
+
+    impl LimiterTemplate {
+        fn from_controllers(controllers: &[Arc<Controller>]) -> Self {
+            let seconds = controllers.iter().map(|c| c.config.update_periodic).max().unwrap_or(60).max(30) * 2;
+            Self {
+                online_window: Duration::from_secs(seconds),
+                inbounds: controllers
+                    .iter()
+                    .map(|c| LimiterInbound {
+                        tag: c.current_tag(),
+                        speed_limit: c.node().speed_limit,
+                        users: c.current_users(),
+                        global_limit: c.config.global_device_limit.clone(),
+                    })
+                    .collect(),
+            }
+        }
+        fn build(&self) -> Arc<Limiter> {
+            let limiter = Arc::new(Limiter::new(self.online_window));
+            for i in &self.inbounds {
+                if let Err(_e) = limiter.add_inbound_limiter(&i.tag, i.speed_limit, &i.users, &i.global_limit) {
+                    tracing::warn!(event = "s5_limiter_prepare_failed", reason = "limiter_inbound_add_failed", "failed to prepare limiter for a reload generation");
+                }
+            }
+            limiter
+        }
+    }
+
+    fn build_rules(lists: &[(String, Vec<DetectRule>)]) -> Arc<RuleManager> {
+        let rules = Arc::new(RuleManager::new());
+        for (tag, list) in lists {
+            if !list.is_empty() {
+                rules.update_rule(tag, list.clone());
+            }
+        }
+        rules
+    }
+
+    /// Immutable last-good snapshot used only to start an independent rollback generation.
+    #[derive(Clone)]
+    struct BaselineRuntime {
+        file_digest: String,
+        xray_bytes: Vec<u8>,
+        access_log: String,
+        controllers: Vec<ControllerTemplate>,
+        limiter: LimiterTemplate,
+        rule_lists: Vec<(String, Vec<DetectRule>)>,
+        fallback_rules: Option<Arc<RuleManager>>,
+    }
+
+    impl BaselineRuntime {
+        fn probes(&self) -> Vec<S4UserProbe> {
+            self.controllers.iter().map(ControllerTemplate::fresh_probe).collect()
+        }
+        fn rules(&self) -> Arc<RuleManager> {
+            match &self.fallback_rules {
+                Some(r) => r.clone(),
+                None => build_rules(&self.rule_lists),
+            }
+        }
+    }
+
+    struct PreparedCandidate {
+        digest: String,
+        xray_config: Value,
+        xray_bin: PathBuf,
+        work_dir: PathBuf,
+        api_port: u16,
+        access_log: String,
+        probes: Vec<S4UserProbe>,
+        rule_lists: Vec<(String, Vec<DetectRule>)>,
+        limiter: LimiterTemplate,
+    }
+
+    enum PrepareResult {
+        Ready(PreparedCandidate),
+        Permanent(&'static str),
+        Transient(&'static str),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FailureClass {
+        Transient,
+        Unknown,
+        Deterministic,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TerminalKind {
+        ExhaustedCandidate,
+        QuarantinedAfterRollback,
+        ExhaustedRollback,
+        DeterministicRollbackFailed,
+        PermanentRejected,
+        DeterministicBlocked,
+    }
+
+    #[derive(Default, Clone)]
+    struct VersionRecord {
+        attempts: u32,
+        rollback_attempts: u32,
+        terminal: Option<TerminalKind>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WaitResult {
+        Expired,
+        Cancelled,
+        Input,
+    }
+
+    enum CandidateOutcome {
+        Committed,
+        SupersededClosed,
+        FailedClosed { code: &'static str },
+        ShutdownClosed,
+        HaltedUnconfirmed,
+        RollbackRequired { code: &'static str },
+    }
+
+    enum RollbackOutcome {
+        Recovered,
+        Retryable { code: &'static str },
+        Exhausted,
+        InterruptedByNewInput,
+        Shutdown,
+        HaltedUnconfirmed,
+    }
+
+    enum VersionOutcome {
+        Committed,
+        OldPreserved { code: &'static str },
+        Exhausted,
+        Shutdown,
+        HaltedUnconfirmed,
+        ContinueDetached,
+    }
+
+    fn safe_s4_timings(t: &S5Timings) -> S4Timings {
+        t.s4.clone()
+    }
+
+    fn terminate_reason_for_not_ready(code: &str) -> TerminateReason {
+        if code.starts_with("candidate_exited") {
+            TerminateReason::EarlyExit
+        } else if code.starts_with("rpc_") || code.starts_with("api_") || code.starts_with("listener") || code.starts_with("p0_1") || code == "live_window_not_met" || code == "readiness_timeout" {
+            TerminateReason::ApiUnreadable
+        } else if code.starts_with("cancelled") {
+            TerminateReason::OperatorAbort
+        } else {
+            TerminateReason::RecoveryCleanup
+        }
+    }
+
+    fn classify_reserve_reason(reason: &'static str) -> FailureClass {
+        match reason {
+            "ledger_fail_closed" | "binding_degraded" | "reserve_binding_degraded" | "stale_generation_handle" | "predecessor_mismatch" | "invalid_evidence" | "recovery_review_required" | "activation_binding_degraded" | "activation_outcome_unknown_cleanup_only" | "cleanup_unconfirmed" => FailureClass::Deterministic,
+            _ => FailureClass::Unknown,
+        }
+    }
+
+    fn classify_seal_failure(reason: &'static str) -> FailureClass {
+        match reason {
+            "stat_read_transport_ambiguous" | "stat_read_other_error" | "seal_in_progress" | "seal_interrupted" | "seal_persistence_indeterminate" | "ledger_rollback_failed" => FailureClass::Unknown,
+            _ => FailureClass::Deterministic,
+        }
+    }
+
+    fn terminal_state(kind: TerminalKind) -> (S5State, &'static str, bool) {
+        match kind {
+            TerminalKind::ExhaustedCandidate => (S5State::Exhausted, "candidate_attempts_exhausted_manual_required", true),
+            TerminalKind::QuarantinedAfterRollback => (S5State::Manual, "failed_version_quarantined_after_rollback", true),
+            TerminalKind::ExhaustedRollback => (S5State::Exhausted, "rollback_attempts_exhausted_manual_required", true),
+            TerminalKind::DeterministicRollbackFailed => (S5State::Exhausted, "rollback_deterministic_failure_manual_required", true),
+            TerminalKind::PermanentRejected => (S5State::Blocked, "permanent_local_reject", false),
+            TerminalKind::DeterministicBlocked => (S5State::Blocked, "deterministic_seal_refusal_manual_required", true),
+        }
+    }
+
+    pub(crate) struct S5Engine {
+        app: Weak<App>,
+        reload: Arc<ReloadExecutor>,
+        input: Arc<S5Input>,
+        abort: Arc<AtomicBool>,
+        shutdown: watch::Receiver<bool>,
+        timings: S5Timings,
+        clock: Arc<dyn s4_impl::MonotonicClock+Sync>,
+        jitter: Arc<dyn S5Jitter>,
+        status: S5Status,
+        baseline: BaselineRuntime,
+        versions: HashMap<String, VersionRecord>,
+        cooldown_until: Option<Duration>,
+        tx: Option<S4Transaction>,
+        seq: u64,
+        halted_unconfirmed: bool,
+        frozen: bool,
+        #[cfg(any(test, feature = "test-utils"))]
+        hooks: Option<Arc<S5TestHooks>>,
+    }
+
+    fn clock_arc_matches_manual(c: &Arc<dyn s4_impl::MonotonicClock>) -> Arc<dyn s4_impl::MonotonicClock> {
+        c.clone()
+    }
+
+    impl S5Engine {
+        pub(crate) async fn new(
+            app: &Arc<App>,
+            reload: Arc<ReloadExecutor>,
+            input: Arc<S5Input>,
+            abort: Arc<AtomicBool>,
+            shutdown: watch::Receiver<bool>,
+            config: S5RuntimeConfig,
+            raw_file_digest: String,
+        ) -> Self {
+            let (bytes, xray_digest) = {
+                let inner = reload.inner.lock().await;
+                (inner.last_good.bytes.clone(), inner.last_good.digest.clone())
+            };
+            let plane = app.current_plane();
+            let mut rule_lists: Vec<(String, Vec<DetectRule>)> = Vec::new();
+            let mut rules_fetch_failed = false;
+            for c in &plane.controllers {
+                if c.config.disable_get_rule {
+                    continue;
+                }
+                match c.api.get_node_rule().await {
+                    Ok(list) if !list.is_empty() => rule_lists.push((c.current_tag(), list)),
+                    Ok(_) => {}
+                    Err(_) => rules_fetch_failed = true,
+                }
+            }
+            let fallback_rules = if rules_fetch_failed { Some(plane.rules.clone()) } else { None };
+            let limiter = LimiterTemplate::from_controllers(&plane.controllers);
+            let controllers = plane.controllers.iter().map(|c| ControllerTemplate::capture(c)).collect();
+            let access_log = plane.access_log.clone();
+            let baseline = BaselineRuntime { file_digest: raw_file_digest.clone(), xray_bytes: bytes, access_log, controllers, limiter, rule_lists, fallback_rules };
+            let timings = config.timings;
+            let mut status = S5Status::default();
+            status.applied_file_digest = Some(raw_file_digest);
+            status.applied_config_digest = Some(xray_digest);
+            status.generation = Some(plane.generation.clone());
+            status.active_generation = Some(plane.generation.clone());
+            status.active_pid = plane.pid;
+            let clock = clock_arc_matches_manual(&config.clock);
+            Self {
+                app: Arc::downgrade(app),
+                reload,
+                input,
+                abort,
+                shutdown,
+                timings,
+                clock,
+                jitter: config.jitter,
+                status,
+                baseline,
+                versions: HashMap::new(),
+                cooldown_until: None,
+                tx: None,
+                seq: 0,
+                halted_unconfirmed: false,
+                frozen: false,
+                #[cfg(any(test, feature = "test-utils"))]
+                hooks: config.hooks,
+            }
+        }
+
+        fn emit(&mut self, state: S5State, reason: &'static str) {
+            let changed = self.status.state != state || self.status.reason_code != reason;
+            self.status.state = state;
+            self.status.reason_code = reason;
+            if let Some(app) = self.app.upgrade() {
+                let plane = app.current_plane();
+                self.status.active_pid = plane.pid;
+                self.status.active_generation = Some(plane.generation.clone());
+            }
+            self.input.set_status(&self.status);
+            if !changed {
+                return;
+            }
+            let warn = matches!(state, S5State::Blocked | S5State::Exhausted | S5State::Manual | S5State::UnconfirmedDegraded);
+            if warn {
+                tracing::warn!(
+                    event = "s5_reload_state",
+                    stage = "S5",
+                    state = state.as_str(),
+                    reason = reason,
+                    candidate_digest = ?self.status.candidate_digest,
+                    applied_file_digest = ?self.status.applied_file_digest,
+                    applied_config_digest = ?self.status.applied_config_digest,
+                    generation = ?self.status.generation,
+                    candidate_pid = ?self.status.candidate_pid,
+                    active_pid = ?self.status.active_pid,
+                    attempts = self.status.attempts,
+                    rollback_attempts = self.status.rollback_attempts,
+                    max_candidate_attempts = self.status.max_candidate_attempts,
+                    max_rollback_attempts = self.status.max_rollback_attempts,
+                    next_retry_ms = ?self.status.next_retry_ms,
+                    manual_required = self.status.manual_required,
+                    unconfirmed = self.status.unconfirmed,
+                    p0_2_unresolved = self.status.p0_2_unresolved,
+                    last_seal_generation = ?self.status.last_seal_generation,
+                    sealed_fact = self.status.sealed_fact,
+                    "file reload state changed; only safe codes and SHA-256 identities are reported"
+                );
+            } else {
+                tracing::info!(
+                    event = "s5_reload_state",
+                    stage = "S5",
+                    state = state.as_str(),
+                    reason = reason,
+                    candidate_digest = ?self.status.candidate_digest,
+                    applied_file_digest = ?self.status.applied_file_digest,
+                    applied_config_digest = ?self.status.applied_config_digest,
+                    generation = ?self.status.generation,
+                    candidate_pid = ?self.status.candidate_pid,
+                    active_pid = ?self.status.active_pid,
+                    attempts = self.status.attempts,
+                    rollback_attempts = self.status.rollback_attempts,
+                    max_candidate_attempts = self.status.max_candidate_attempts,
+                    max_rollback_attempts = self.status.max_rollback_attempts,
+                    next_retry_ms = ?self.status.next_retry_ms,
+                    manual_required = self.status.manual_required,
+                    unconfirmed = self.status.unconfirmed,
+                    p0_2_unresolved = self.status.p0_2_unresolved,
+                    last_seal_generation = ?self.status.last_seal_generation,
+                    sealed_fact = self.status.sealed_fact,
+                    "file reload state changed; only safe codes and SHA-256 identities are reported"
+                );
+            }
+        }
+
+        fn set_candidate_status(&mut self, digest: &str) {
+            self.status.candidate_digest = Some(digest.to_string());
+            self.status.attempts = self.versions.get(digest).map(|v| v.attempts).unwrap_or(0);
+            self.status.rollback_attempts = self.versions.get(digest).map(|v| v.rollback_attempts).unwrap_or(0);
+            self.status.manual_required = false;
+            self.status.next_retry_ms = None;
+            self.status.candidate_pid = None;
+            self.status.sealed_fact = false;
+            self.status.last_seal_generation = None;
+        }
+
+        fn shutdown_requested(&self) -> bool {
+            *self.shutdown.borrow()
+        }
+
+        async fn wait_until(&mut self, target: Duration) -> WaitResult {
+            let mut input = self.input.subscribe();
+            let mut shutdown = self.shutdown.clone();
+            loop {
+                if *shutdown.borrow() {
+                    return WaitResult::Cancelled;
+                }
+                let now = self.clock.now();
+                if now >= target {
+                    return WaitResult::Expired;
+                }
+                let remaining = target.saturating_sub(now);
+                let sleep: Pin<Box<dyn Future<Output = ()> + Send + '_>> = self.clock.sleep(remaining);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    _ = &mut sleep => {}
+                    r = input.changed() => { if r.is_err() { return WaitResult::Input; } return WaitResult::Input; }
+                    r = shutdown.changed() => { if r.is_err() || *shutdown.borrow() { return WaitResult::Cancelled; } }
+                }
+            }
+        }
+
+        async fn wait_for_change(&mut self) -> WaitResult {
+            let mut input = self.input.subscribe();
+            let mut shutdown = self.shutdown.clone();
+            loop {
+                if *shutdown.borrow() {
+                    return WaitResult::Cancelled;
+                }
+                tokio::select! {
+                    r = input.changed() => { if r.is_err() { return WaitResult::Input; } return WaitResult::Input; }
+                    r = shutdown.changed() => { if r.is_err() || *shutdown.borrow() { return WaitResult::Cancelled; } }
+                }
+            }
+        }
+
+        fn backoff_upper(&self, k: u32) -> Duration {
+            match k {
+                0 | 1 => self.timings.backoff_upper_1,
+                _ => self.timings.backoff_upper_2,
+            }
+        }
+
+        fn backoff_delay(&self, k: u32) -> Duration {
+            let upper = self.backoff_upper(k);
+            let fraction = self.jitter.fraction().clamp(0.0, 1.0);
+            let nanos = (upper.as_nanos() as f64 * fraction) as u128;
+            Duration::from_nanos(nanos.min(upper.as_nanos()) as u64).min(upper)
+        }
+
+        async fn wait_backoff(&mut self, k: u32) -> WaitResult {
+            let delay = self.backoff_delay(k);
+            let target = self.clock.now().saturating_add(delay);
+            self.status.next_retry_ms = Some(target.as_millis() as u64);
+            self.input.set_status(&self.status);
+            let r = self.wait_until(target).await;
+            self.status.next_retry_ms = None;
+            self.input.set_status(&self.status);
+            r
+        }
+
+        fn note(&mut self, state: S5State, reason_code: &'static str) {
+            self.emit(state, reason_code);
+        }
+
+        fn observed_digest_changed(&self, expected: &str) -> bool {
+            let ts = self.input.track_snapshot();
+            ts.state == ConfigTrackerState::ObserveError || ts.observed_digest.as_deref() != Some(expected)
+        }
+
+        fn latest_desired(&self) -> Option<String> {
+            let ts = self.input.track_snapshot();
+            if ts.state == ConfigTrackerState::Pending {
+                if let Some(d) = ts.candidate_digest.as_ref() {
+                    if self.versions.get(d).and_then(|v| v.terminal).is_none() {
+                        return Some(d.clone());
+                    }
+                }
+                return None;
+            }
+            if ts.state == ConfigTrackerState::Applied && ts.applied_digest == self.baseline.file_digest {
+                return Some(self.baseline.file_digest.clone());
+            }
+            None
+        }
+
+        fn apply_manual_requests(&mut self) {
+            let reqs = self.input.take_manual();
+            if reqs.is_empty() {
+                return;
+            }
+            let ts = self.input.track_snapshot();
+            for req in reqs {
+                let eligible = ts.state == ConfigTrackerState::Pending
+                    && ts.candidate_digest.is_some()
+                    && !self.halted_unconfirmed;
+                if eligible {
+                    let d = ts.candidate_digest.clone().unwrap_or_default();
+                    self.versions.remove(&d);
+                    self.status.manual_required = false;
+                    self.status.attempts = 0;
+                    self.status.rollback_attempts = 0;
+                    tracing::warn!(
+                        event = "s5_manual_retry_audited",
+                        stage = "S5",
+                        operator = %req.operator,
+                        reason = %req.reason,
+                        candidate_digest = %d,
+                        "explicit audited human retry reset this version's automatic attempts and isolation"
+                    );
+                    self.set_candidate_status(&d);
+                    self.emit(S5State::Manual, "manual_retry_accepted");
+                } else {
+                    tracing::warn!(
+                        event = "s5_manual_retry_refused",
+                        stage = "S5",
+                        operator = %req.operator,
+                        reason_code = "manual_retry_not_eligible",
+                        "manual retry refused while no stable legal non-quarantined Pending candidate is eligible"
+                    );
+                }
+            }
+        }
+
+        async fn ensure_tx(&mut self) -> bool {
+            if self.tx.is_some() {
+                return true;
+            }
+            let Some(app) = self.app.upgrade() else { return false };
+            let facade = app.current_plane().traffic.clone();
+            let timings = safe_s4_timings(&self.timings);
+            let clock: Arc<dyn s4_impl::MonotonicClock> = self.clock.clone();
+            let tx = self.reload.s5_transaction(facade, timings, clock).await;
+            self.tx = Some(tx);
+            true
+        }
+
+        pub(crate) async fn run(mut self) {
+            self.emit(S5State::Idle, "executor_started");
+            loop {
+                if self.shutdown_requested() {
+                    break;
+                }
+                self.apply_manual_requests();
+                if self.halted_unconfirmed {
+                    if self.wait_for_change().await == WaitResult::Cancelled {
+                        break;
+                    }
+                    continue;
+                }
+                let plane_pid = self.app.upgrade().map(|a| a.current_plane().pid).flatten();
+                let _ = plane_pid;
+                let desired = self.input.stable();
+                let desired_digest = desired.as_ref().map(|(d, _)| d.clone());
+                if self.tx.is_some() {
+                    // The previously serving baseline was already stopped. A new fingerprint may be
+                    // tried directly; a terminal failed version waits without touching ports.
+                    match self.latest_desired() {
+                        Some(d) => {
+                            self.set_candidate_status(&d);
+                            match self.run_detached(d).await {
+                                VersionOutcome::ContinueDetached => continue,
+                                VersionOutcome::Committed => continue,
+                                VersionOutcome::Exhausted => {
+                                    if self.wait_for_change().await == WaitResult::Cancelled {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                VersionOutcome::Shutdown => break,
+                                _ => continue,
+                            }
+                        }
+                        None => {
+                            let ts = self.input.track_snapshot();
+                            if ts.state == ConfigTrackerState::Stabilizing || ts.state == ConfigTrackerState::ObserveError {
+                                let reason = if ts.state == ConfigTrackerState::ObserveError { "file_observe_error_waiting" } else { "file_stabilizing_waiting" };
+                                self.note(S5State::Pending, reason);
+                            }
+                            if self.wait_for_change().await == WaitResult::Cancelled {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let Some(digest) = desired_digest else {
+                    let ts = self.input.track_snapshot();
+                    match ts.state {
+                        ConfigTrackerState::Stabilizing => self.note(S5State::Pending, "debouncing_stable_candidate"),
+                        ConfigTrackerState::ObserveError => self.note(S5State::Pending, "file_observe_error_waiting"),
+                        ConfigTrackerState::Rejected => self.note(S5State::Blocked, ts.candidate_reason.unwrap_or("local_candidate_rejected")),
+                        _ => {}
+                    }
+                    if self.wait_for_change().await == WaitResult::Cancelled {
+                        break;
+                    }
+                    continue;
+                };
+                self.set_candidate_status(&digest);
+                if digest == self.baseline.file_digest {
+                    self.note(S5State::Idle, "latest_matches_live_applied");
+                    if self.wait_for_change().await == WaitResult::Cancelled {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(kind) = self.versions.get(&digest).and_then(|v| v.terminal) {
+                    if self.status.state == S5State::RecoveredLastGood && kind == TerminalKind::QuarantinedAfterRollback {
+                        // Keep the recovered-last-good fact visible. The failed digest remains
+                        // quarantined (failed_version_quarantined=true) and cannot retake ports;
+                        // a new fingerprint or manual retry starts the next transaction.
+                        if self.wait_for_change().await == WaitResult::Cancelled {
+                            break;
+                        }
+                        continue;
+                    }
+                    self.show_terminal(&digest, kind);
+                    if self.wait_for_change().await == WaitResult::Cancelled {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(until) = self.cooldown_until {
+                    let now = self.clock.now();
+                    if now < until {
+                        self.status.next_retry_ms = Some(until.as_millis() as u64);
+                        self.emit(S5State::Cooling, "success_cooldown_pending_input_preserved");
+                        match self.wait_until(until).await {
+                            WaitResult::Cancelled => break,
+                            _ => continue,
+                        }
+                    }
+                    self.cooldown_until = None;
+                    self.status.next_retry_ms = None;
+                }
+                match self.process_with_old(&digest).await {
+                    VersionOutcome::Shutdown => break,
+                    VersionOutcome::OldPreserved { code } => {
+                        let _safe_reason_code = code;
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+            self.final_shutdown().await;
+        }
+
+        fn show_terminal(&mut self, digest: &str, kind: TerminalKind) {
+            let (state, reason, manual) = terminal_state(kind);
+            self.status.candidate_digest = Some(digest.to_string());
+            self.status.attempts = self.versions.get(digest).map(|v| v.attempts).unwrap_or(0);
+            self.status.rollback_attempts = self.versions.get(digest).map(|v| v.rollback_attempts).unwrap_or(0);
+            self.status.manual_required = manual;
+            self.status.next_retry_ms = None;
+            let full_reason: &'static str = match kind {
+                TerminalKind::DeterministicBlocked => self.status.reason_code,
+                _ => reason,
+            };
+            self.emit(state, full_reason);
+        }
+
+        #[cfg(any(test, feature = "test-utils"))]
+        fn current_hooks(&self) -> Option<Arc<S5TestHooks>> {
+            self.hooks.clone()
+        }
+
+        async fn prepare_candidate_from_bytes(
+            app: &Arc<App>,
+            bytes: &[u8],
+            digest: String,
+            seq: u64,
+        ) -> PrepareResult {
+            let config_path = app.config_dir.join("config.yml");
+            let text = match std::str::from_utf8(bytes) {
+                Ok(t) => t,
+                Err(_) => return PrepareResult::Permanent("config_not_utf8"),
+            };
+            let panel = match PanelConfig::from_yaml_str(text, &config_path) {
+                Ok(p) => p,
+                Err(ConfigError::Parse(_, _)) => return PrepareResult::Permanent("yaml_or_schema_invalid"),
+                Err(ConfigError::Io(_, _)) => return PrepareResult::Permanent("config_io_invalid"),
+                Err(ConfigError::Invalid(_)) => return PrepareResult::Permanent("config_invalid"),
+            };
+            let mut controllers: Vec<Arc<Controller>> = Vec::new();
+            for node_cfg in &panel.nodes {
+                let api = match build_api(&node_cfg.panel_type, node_cfg.api_config.clone()) {
+                    Ok(a) => a,
+                    Err(_) => return PrepareResult::Permanent("unsupported_panel_type"),
+                };
+                let ctrl = Controller::new(node_cfg.panel_type.clone(), api, node_cfg.controller_config.clone());
+                if ctrl.initialize().await.is_err() {
+                    return PrepareResult::Transient("candidate_controller_init_failed");
+                }
+                controllers.push(ctrl);
+            }
+            let mut specs: Vec<NodeSpec> = Vec::new();
+            for ctrl in &controllers {
+                let node = ctrl.node();
+                let cert_files = if node_needs_cert(&ctrl.config, &node) {
+                    match app.cert_manager.ensure_cert(&ctrl.config.cert_config).await {
+                        Ok(v) => Some(v),
+                        Err(_) => return PrepareResult::Transient("candidate_certificate_prepare_failed"),
+                    }
+                } else {
+                    None
+                };
+                specs.push(NodeSpec { tag: ctrl.current_tag(), node, controller: ctrl.config.clone(), cert_files });
+            }
+            let mut xray_config = match build_config(&panel, &specs, app.api_port, &app.access_log) {
+                Ok(v) => v,
+                Err(_) => return PrepareResult::Permanent("xray_config_build_rejected"),
+            };
+            #[cfg(any(test, feature = "test-utils"))]
+            if let Some(hooks) = app.s5_hooks.as_ref() {
+                if hooks.corrupt_candidate_config.load(Ordering::SeqCst) {
+                    if let Some(arr) = xray_config.get_mut("inbounds").and_then(Value::as_array_mut) {
+                        for ib in arr {
+                            if ib.get("tag").and_then(Value::as_str) != Some("api") {
+                                ib["protocol"] = Value::String("definitely_invalid_protocol_s5_test".into());
+                            }
+                        }
+                    }
+                }
+                if hooks.remove_candidate_api.load(Ordering::SeqCst) {
+                    if let Some(arr) = xray_config.get_mut("inbounds").and_then(Value::as_array_mut) {
+                        arr.retain(|ib| ib.get("tag").and_then(Value::as_str) != Some("api"));
+                    }
+                }
+            }
+            let mut rule_lists: Vec<(String, Vec<DetectRule>)> = Vec::new();
+            for ctrl in &controllers {
+                if ctrl.config.disable_get_rule {
+                    continue;
+                }
+                match ctrl.api.get_node_rule().await {
+                    Ok(list) if !list.is_empty() => rule_lists.push((ctrl.current_tag(), list)),
+                    Ok(_) => {}
+                    Err(_) => {
+                        tracing::warn!(event = "s5_rules_prepare_unavailable", stage = "S5", reason = "panel_rule_fetch_failed", "rule list could not be prepared for candidate; startup-compatible empty rules retained");
+                    }
+                }
+            }
+            let limiter = LimiterTemplate::from_controllers(&controllers);
+            let mut probes = Vec::new();
+            for (idx, ctrl) in controllers.iter().enumerate() {
+                let mut probe = S4UserProbe::from_controller(ctrl);
+                #[cfg(any(test, feature = "test-utils"))]
+                if idx == 0 {
+                    if let Some(hooks) = app.s5_hooks.as_ref() {
+                        if let Some(tag) = hooks.unmatched_inbound_tag.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                            probe = probe.with_unmatched_inbound_tag_for_test(&tag);
+                        }
+                    }
+                }
+                let _ = idx;
+                probes.push(probe);
+            }
+            let work_dir = app.config_dir.join(".xrayr-reload").join(format!("candidate-{}-{}", std::process::id(), seq));
+            if std::fs::create_dir_all(work_dir.join("runtime")).is_err() {
+                return PrepareResult::Transient("candidate_staging_dir_failed");
+            }
+            PrepareResult::Ready(PreparedCandidate {
+                digest,
+                xray_config,
+                xray_bin: app.xray_bin.clone(),
+                work_dir,
+                api_port: app.api_port,
+                access_log: app.access_log.clone(),
+                probes,
+                rule_lists,
+                limiter,
+            })
+        }
+
+        /// One real non-destructive final read/sample of the old active generation on the already
+        /// sealed maintenance gate. It uses S3's `sample` primitive directly (not the convenience
+        /// `collect_and_report`, whose old-control dispatch could report before the durable seal).
+        /// This trains/uses S3 policy and durably records the genuine final delta as old-generation
+        /// Pending obligations/counters. Nothing is sent by the old control here: the sealed old
+        /// obligations remain in the single ledger and are continued once, under their original
+        /// identities, by the newly committed generation's current-control
+        /// `dispatch_retired_pending` after the atomic publish.
+        async fn final_sample_old(app: &Arc<App>) -> Result<(), &'static str> {
+            let plane = app.current_plane();
+            if plane.controllers.is_empty() {
+                return Err("old_generation_has_no_controller");
+            }
+            for c in &plane.controllers {
+                let target = target_key(&c.panel_type, &c.client_info.api_host, c.client_info.node_id);
+                let tag = c.current_tag();
+                let users = c.current_users();
+                let mut sampled = Vec::with_capacity(users.len());
+                for user in &users {
+                    let user_tag = build_user_tag(&tag, user);
+                    let up_name = format!("user>>>{}>>>traffic>>>uplink", user_tag);
+                    let down_name = format!("user>>>{}>>>traffic>>>downlink", user_tag);
+                    let up: StatRead = plane.xray_client.read_stat(&up_name).await;
+                    let down: StatRead = plane.xray_client.read_stat(&down_name).await;
+                    sampled.push(SampledUser { uid: user.uid, user_tag, up, down });
+                }
+                let outcome = plane.traffic.sample(&target, &sampled, c.config.disable_upload_traffic);
+                if outcome.ledger_error.is_some() {
+                    return Err("old_final_sample_ledger_error");
+                }
+                if outcome.skipped.is_some() {
+                    return Err("old_final_sample_skipped");
+                }
+            }
+            Ok(())
+        }
+
+        /// One bounded continuation of retired sealed/terminated generations' pending or
+        /// ResendApproved obligations through the newly current-control facade. Original record
+        /// identities are used; G1's own zero baseline is never offset or credited. Local-only
+        /// panels simply report skipped(local_only). No raw ids/errors are logged.
+        async fn dispatch_retired_once(app: &Arc<App>, committed_digest: &str) {
+            let plane = app.current_plane();
+            for c in &plane.controllers {
+                let target = target_key(&c.panel_type, &c.client_info.api_host, c.client_info.node_id);
+                let users = c.current_users();
+                let out = plane
+                    .traffic
+                    .dispatch_retired_pending(
+                        &c.api,
+                        &target,
+                        &c.panel_type,
+                        &users,
+                        c.config.disable_upload_traffic,
+                    )
+                    .await;
+                let outcome = if out.skipped.is_some() {
+                    "skipped"
+                } else if out.error.is_some() {
+                    "error_retained"
+                } else if !out.ambiguous_ids.is_empty() {
+                    "ambiguous_quarantined"
+                } else if !out.acked_ids.is_empty() {
+                    "acked"
+                } else if !out.attempted_ids.is_empty() {
+                    "attempted"
+                } else {
+                    "none"
+                };
+                tracing::info!(
+                    event = "s5_retired_pending_driven_once",
+                    stage = "S5",
+                    committed_digest = %committed_digest,
+                    new_generation = %plane.generation,
+                    outcome = outcome,
+                    skipped_code = out.skipped.as_deref().unwrap_or("none"),
+                    "old sealed/terminated pending obligations continued once through current-control dispatch; new generation baseline remains zero"
+                );
+            }
+        }
+
+        async fn charge_candidate_failure(&mut self, digest: &str, code: &'static str, class: FailureClass) -> Result<(), VersionOutcome> {
+            if class == FailureClass::Deterministic {
+                let rec = self.versions.entry(digest.to_string()).or_default();
+                rec.terminal = Some(TerminalKind::DeterministicBlocked);
+                self.status.attempts = rec.attempts;
+                self.status.manual_required = true;
+                self.status.next_retry_ms = None;
+                self.emit(S5State::Blocked, code);
+                return Err(VersionOutcome::OldPreserved { code });
+            }
+            let k = {
+                let rec = self.versions.entry(digest.to_string()).or_default();
+                rec.attempts = rec.attempts.saturating_add(1);
+                rec.attempts
+            };
+            self.status.attempts = k;
+            if k >= S5_MAX_CANDIDATE_ATTEMPTS {
+                self.versions.entry(digest.to_string()).or_default().terminal = Some(TerminalKind::ExhaustedCandidate);
+                self.status.manual_required = true;
+                self.status.next_retry_ms = None;
+                self.emit(S5State::Exhausted, code);
+                return Err(VersionOutcome::Exhausted);
+            }
+            self.emit(S5State::BackingOff, code);
+            match self.wait_backoff(k).await {
+                WaitResult::Expired => Ok(()),
+                WaitResult::Cancelled => Err(VersionOutcome::Shutdown),
+                WaitResult::Input => {
+                    if self.input.stable().map(|(d, _)| d).as_deref() != Some(digest) {
+                        Err(VersionOutcome::OldPreserved { code: "superseded_during_backoff" })
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        async fn process_with_old(&mut self, digest: &str) -> VersionOutcome {
+            let d = digest.to_string();
+            loop {
+                if self.shutdown_requested() {
+                    return VersionOutcome::Shutdown;
+                }
+                let Some((stable_d, bytes)) = self.input.stable() else {
+                    return VersionOutcome::OldPreserved { code: "candidate_no_longer_stable" };
+                };
+                if stable_d != d {
+                    return VersionOutcome::OldPreserved { code: "superseded_before_prepare" };
+                }
+                let Some(app) = self.app.upgrade() else { return VersionOutcome::Shutdown };
+                self.set_candidate_status(&d);
+                self.status.failed_version_quarantined = false;
+                self.emit(S5State::Preparing, "preparing_candidate_immutably");
+                let seq = self.seq;
+                self.seq = self.seq.wrapping_add(1);
+                let prep = Self::prepare_candidate_from_bytes(&app, &bytes, d.clone(), seq).await;
+                if self.shutdown_requested() {
+                    return VersionOutcome::Shutdown;
+                }
+                let prepared = match prep {
+                    PrepareResult::Permanent(code) => {
+                        self.input.mark_permanent_rejected(&d, code);
+                        self.versions.entry(d.clone()).or_default().terminal = Some(TerminalKind::PermanentRejected);
+                        self.status.attempts = 0;
+                        self.status.manual_required = false;
+                        self.emit(S5State::Blocked, code);
+                        return VersionOutcome::OldPreserved { code };
+                    }
+                    PrepareResult::Transient(code) => {
+                        if let Err(out) = self.charge_candidate_failure(&d, code, FailureClass::Transient).await {
+                            return out;
+                        }
+                        continue;
+                    }
+                    PrepareResult::Ready(p) => p,
+                };
+                if self.input.stable().map(|(x, _)| x).as_deref() != Some(d.as_str()) {
+                    return VersionOutcome::OldPreserved { code: "superseded_before_stop_gate" };
+                }
+                let gate = app.reload_gate.write().await;
+                if self.shutdown_requested() {
+                    drop(gate);
+                    return VersionOutcome::Shutdown;
+                }
+                if self.input.stable().map(|(x, _)| x).as_deref() != Some(d.as_str()) {
+                    drop(gate);
+                    return VersionOutcome::OldPreserved { code: "superseded_at_stop_gate" };
+                }
+                let old_plane = app.current_plane();
+                let old_probes: Vec<S4UserProbe> = old_plane.controllers.iter().map(|c| S4UserProbe::from_controller(c)).collect();
+                let mut skip_sample = false;
+                let mut fail_sample = false;
+                #[cfg(any(test, feature = "test-utils"))]
+                if let Some(hooks) = app.s5_hooks.as_ref() {
+                    skip_sample = hooks.skip_old_final_sample.load(Ordering::SeqCst);
+                    fail_sample = hooks.fail_old_final_sample.load(Ordering::SeqCst);
+                }
+                let sample_result = if fail_sample {
+                    Err("old_final_sample_injected_failure")
+                } else if skip_sample {
+                    Ok(())
+                } else {
+                    Self::final_sample_old(&app).await
+                };
+                if sample_result.is_err() {
+                    let code = sample_result.err().unwrap_or("old_final_sample_failed");
+                    drop(gate);
+                    if let Err(out) = self.charge_candidate_failure(&d, code, FailureClass::Unknown).await {
+                        return out;
+                    }
+                    continue;
+                }
+                if !self.ensure_tx().await {
+                    drop(gate);
+                    return VersionOutcome::Shutdown;
+                }
+                let seal = match self.tx.as_ref() {
+                    Some(tx) => tx.seal_current_generation(&old_probes).await,
+                    None => S4SealReport::NotSealed { reason: "no_transaction" },
+                };
+                match seal {
+                    S4SealReport::Sealed { generation, already_sealed } => {
+                        self.status.last_seal_generation = Some(generation.clone());
+                        self.status.sealed_fact = true;
+                        self.status.generation = Some(generation.clone());
+                        tracing::info!(event = "s5_old_generation_seal_fact", stage = "S5", generation = %generation, already_sealed = already_sealed, candidate_digest = %d, "old active generation has a real durable Sealed fact; stop is now permitted");
+                        self.emit(S5State::Sealed, "old_generation_durably_sealed");
+                        if self.shutdown_requested() {
+                            self.tx = None;
+                            drop(gate);
+                            return VersionOutcome::Shutdown;
+                        }
+                        self.emit(S5State::Stopping, "stopping_sealed_old_generation");
+                        let stop = match self.tx.as_mut() {
+                            Some(tx) => tx.stop_current_confirmed().await,
+                            None => return VersionOutcome::HaltedUnconfirmed,
+                        };
+                        tracing::info!(event = "s5_old_stop_report", stage = "S5", pid = ?stop.pid, confirmed = stop.confirmed, pid_exit_confirmed = stop.pid_exit_confirmed, ports_released = stop.ports_released, elapsed_ms = stop.elapsed_ms, code = stop.code, "old generation stop confirmation facts");
+                        if !stop.confirmed {
+                            app.s5_frozen.store(true, Ordering::SeqCst);
+                            self.frozen = true;
+                            self.halted_unconfirmed = true;
+                            self.status.unconfirmed = true;
+                            self.status.manual_required = true;
+                            self.status.generation = Some(generation);
+                            self.emit(S5State::UnconfirmedDegraded, stop.code);
+                            self.tx = None;
+                            drop(gate);
+                            return VersionOutcome::HaltedUnconfirmed;
+                        }
+                        app.s5_frozen.store(true, Ordering::SeqCst);
+                        self.frozen = true;
+                        self.emit(S5State::Starting, "old_generation_stop_confirmed_starting_candidate");
+                        return self.run_after_old_stopped(&app, d, Some(prepared), gate).await;
+                    }
+                    S4SealReport::NotSealed { reason } => {
+                        self.tx = None;
+                        drop(gate);
+                        let class = classify_seal_failure(reason);
+                        tracing::warn!(event = "s5_old_seal_not_durable", stage = "S5", outcome = "NotSealedDefinite", reason = reason, candidate_digest = %d, "old generation is not durably sealed; old process/ledger stay untouched and no stop/rollback is attempted");
+                        if let Err(out) = self.charge_candidate_failure(&d, reason, class).await {
+                            return out;
+                        }
+                        continue;
+                    }
+                    S4SealReport::Indeterminate { reason } => {
+                        self.tx = None;
+                        drop(gate);
+                        tracing::warn!(event = "s5_old_seal_not_durable", stage = "S5", outcome = "IndeterminatePersistence", reason = reason, candidate_digest = %d, "old generation seal persistence is indeterminate; no stop/rollback is attempted");
+                        if let Err(out) = self.charge_candidate_failure(&d, reason, FailureClass::Unknown).await {
+                            return out;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        async fn run_detached(&mut self, digest: String) -> VersionOutcome {
+            let Some(app) = self.app.upgrade() else { return VersionOutcome::Shutdown };
+            let gate = app.reload_gate.write().await;
+            if self.shutdown_requested() {
+                drop(gate);
+                return VersionOutcome::Shutdown;
+            }
+            self.run_after_old_stopped(&app, digest, None, gate).await
+        }
+
+        async fn close_candidate(tx: &mut S4Transaction, probes: &[S4UserProbe], reason: TerminateReason, digest: &str) -> S4CleanupReport {
+            let cleanup = tx.cleanup_failed(probes, reason).await;
+            let seal_code = match &cleanup.final_seal {
+                Some(S4SealReport::Sealed { .. }) => "sealed",
+                Some(S4SealReport::NotSealed { .. }) => "not_sealed",
+                Some(S4SealReport::Indeterminate { .. }) => "seal_indeterminate",
+                None => "final_seal_not_attempted",
+            };
+            let termination_code = cleanup.termination.as_ref().map(|t| match t {
+                crate::service::traffic::TerminateOutcome::TerminatedUnsealed { .. } => "terminated_unsealed_risk_possible",
+                crate::service::traffic::TerminateOutcome::AlreadyApplied { .. } => "already_terminated_risk_possible",
+                crate::service::traffic::TerminateOutcome::Rejected { .. } => "termination_rejected",
+                crate::service::traffic::TerminateOutcome::IndeterminatePersistence { .. } => "termination_persistence_indeterminate",
+            }).unwrap_or("no_termination_frame");
+            tracing::warn!(
+                event = "s5_candidate_cleanup_report",
+                stage = "S5",
+                candidate_digest = %digest,
+                generation = %cleanup.generation,
+                candidate_pid = ?cleanup.candidate_pid,
+                pid_exit_confirmed = cleanup.pid_exit_confirmed,
+                ports_released = cleanup.ports_released,
+                cleanup_confirmed = cleanup.cleanup_confirmed,
+                final_seal = seal_code,
+                termination = termination_code,
+                p0_2_closed = cleanup.p0_2_closed,
+                code = cleanup.code,
+                "failure closure facts for a real candidate; never reports an unsealed generation as sealed"
+            );
+            cleanup
+        }
+
+        fn finish_unconfirmed_cleanup(&mut self, app: &Arc<App>, cleanup: &S4CleanupReport, default_state: S5State) -> CandidateOutcome {
+            self.status.unconfirmed = true;
+            self.status.manual_required = true;
+            self.status.p0_2_unresolved = !cleanup.p0_2_closed;
+            if matches!(cleanup.final_seal, Some(S4SealReport::Sealed { .. })) {
+                self.status.sealed_fact = true;
+                self.status.last_seal_generation = Some(cleanup.generation.clone());
+            }
+            if cleanup.pid_exit_confirmed {
+                // The owned child is confirmed reaped; only foreign occupants/P0-2 records remain.
+                self.tx = None;
+            }
+            self.halted_unconfirmed = true;
+            app.s5_frozen.store(true, Ordering::SeqCst);
+            self.frozen = true;
+            self.emit(default_state, cleanup.code);
+            CandidateOutcome::HaltedUnconfirmed
+        }
+
+        async fn candidate_attempt(&mut self, app: &Arc<App>, digest: &str, prepared: PreparedCandidate) -> CandidateOutcome {
+            let PreparedCandidate { digest: _pd, xray_config, xray_bin, work_dir, api_port, access_log, mut probes, rule_lists, limiter } = prepared;
+            let mut spec = S4CandidateSpec {
+                xray_bin,
+                work_dir,
+                api_port,
+                access_log,
+                config: xray_config,
+                expected_tcp_ports: Vec::new(),
+            };
+            #[cfg(any(test, feature = "test-utils"))]
+            if let Some(hooks) = self.current_hooks() {
+                let extra = hooks.extra_expected_port.load(Ordering::SeqCst);
+                if extra != 0 && !spec.expected_tcp_ports.contains(&extra) {
+                    spec.expected_tcp_ports.push(extra);
+                }
+            }
+            let cancel = self.abort.clone();
+            if let Some(tx) = self.tx.as_mut() {
+                tx.set_cancel_flag(cancel);
+            }
+            let reserve = match self.tx.as_mut() {
+                Some(tx) => tx.reserve_next_generation().await,
+                None => return CandidateOutcome::RollbackRequired { code: "no_transaction_for_reserve" },
+            };
+            let generation = match reserve {
+                S4ReserveReport::Reserved { generation } => generation,
+                S4ReserveReport::Rejected { reason } => {
+                    tracing::warn!(event = "s5_candidate_reserve_rejected", stage = "S5", candidate_digest = %digest, reason = reason, "S3 refused a new generation reservation; no process was spawned");
+                    return CandidateOutcome::FailedClosed { code: reason };
+                }
+                S4ReserveReport::Indeterminate { reason: _, attempted_generation, rollback_succeeded } => {
+                    tracing::warn!(event = "s5_candidate_reserve_indeterminate", stage = "S5", candidate_digest = %digest, attempted_generation = %attempted_generation, rollback_succeeded = rollback_succeeded, reason = "reserve_persistence_indeterminate", "S3 reservation persistence is indeterminate; no process is spawned");
+                    return CandidateOutcome::FailedClosed { code: "reserve_persistence_indeterminate" };
+                }
+            };
+            self.status.generation = Some(generation.clone());
+            tracing::info!(event = "s5_candidate_generation_reserved", stage = "S5", candidate_digest = %digest, generation = %generation, "fresh random S3 generation reserved for the official candidate");
+            if self.shutdown_requested() {
+                let cleanup = match self.tx.as_mut() {
+                    Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::SpawnFailed, digest).await,
+                    None => return CandidateOutcome::ShutdownClosed,
+                };
+                if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                    return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                }
+                return CandidateOutcome::ShutdownClosed;
+            }
+            self.emit(S5State::Starting, "spawning_official_candidate_in_isolated_staging");
+            let spawn = match self.tx.as_mut() {
+                Some(tx) => tx.spawn_with_token(spec).await,
+                None => return CandidateOutcome::RollbackRequired { code: "no_transaction_for_spawn" },
+            };
+            match spawn {
+                S4SpawnReport::Spawned { pid, generation: gen2, candidate_kind } => {
+                    self.status.candidate_pid = Some(pid);
+                    self.status.generation = Some(gen2.clone());
+                    tracing::info!(event = "s5_candidate_spawned", stage = "S5", candidate_digest = %digest, generation = %gen2, pid = pid, candidate_kind = candidate_kind, "official candidate process spawned under reserved generation");
+                }
+                S4SpawnReport::Failed { .. } | S4SpawnReport::RefusedNoToken | S4SpawnReport::RefusedUnsafeLayout => {
+                    let code: &'static str = match &spawn {
+                        S4SpawnReport::Failed { code } => code,
+                        S4SpawnReport::RefusedNoToken => "refused_no_reserved_token",
+                        S4SpawnReport::RefusedUnsafeLayout => "refused_unsafe_layout",
+                        _ => "spawn_failed",
+                    };
+                    let cleanup = match self.tx.as_mut() {
+                        Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::SpawnFailed, digest).await,
+                        None => return CandidateOutcome::RollbackRequired { code },
+                    };
+                    if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                        return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                    }
+                    if self.shutdown_requested() {
+                        return CandidateOutcome::ShutdownClosed;
+                    }
+                    return CandidateOutcome::FailedClosed { code };
+                }
+            }
+            if self.shutdown_requested() {
+                let cleanup = match self.tx.as_mut() {
+                    Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::OperatorAbort, digest).await,
+                    None => return CandidateOutcome::ShutdownClosed,
+                };
+                if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                    return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                }
+                return CandidateOutcome::ShutdownClosed;
+            }
+            #[cfg(any(test, feature = "test-utils"))]
+            if let Some(hooks) = self.current_hooks() {
+                if hooks.simulate_activation_uncertain.load(Ordering::SeqCst) {
+                    if let Some(tx) = self.tx.as_mut() {
+                        let _ = tx.simulate_activation_outcome_uncertain_for_test();
+                    }
+                }
+            }
+            self.emit(S5State::Binding, "waiting_for_candidate_api_readability_before_s3_activation");
+            let activate = match self.tx.as_mut() {
+                Some(tx) => tx.activate_if_readable().await,
+                None => return CandidateOutcome::RollbackRequired { code: "no_transaction_for_activation" },
+            };
+            match activate {
+                S4ActivateReport::Activated { generation: gen3, pid } => {
+                    self.status.candidate_pid = Some(pid);
+                    self.status.generation = Some(gen3.clone());
+                    tracing::info!(event = "s5_candidate_activated", stage = "S5", candidate_digest = %digest, generation = %gen3, pid = pid, "real candidate PID and readable API bound by S3; new generation is Activated, not yet published");
+                }
+                other => {
+                    let code: &'static str = match &other {
+                        S4ActivateReport::Rejected { reason } => reason,
+                        S4ActivateReport::Indeterminate { .. } => "activation_persistence_indeterminate",
+                        S4ActivateReport::NotReadable { code } => code,
+                        S4ActivateReport::Activated { .. } => "unreachable",
+                    };
+                    let tr = match &other {
+                        S4ActivateReport::NotReadable { code } if code.starts_with("cancelled") => TerminateReason::OperatorAbort,
+                        S4ActivateReport::NotReadable { code } if *code == "candidate_exited_before_api" => TerminateReason::EarlyExit,
+                        _ => TerminateReason::ApiUnreadable,
+                    };
+                    let cleanup = match self.tx.as_mut() {
+                        Some(tx) => Self::close_candidate(tx, &probes, tr, digest).await,
+                        None => return CandidateOutcome::RollbackRequired { code },
+                    };
+                    if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                        return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                    }
+                    if self.shutdown_requested() {
+                        return CandidateOutcome::ShutdownClosed;
+                    }
+                    return CandidateOutcome::FailedClosed { code };
+                }
+            }
+            #[cfg(any(test, feature = "test-utils"))]
+            if let Some(hooks) = self.current_hooks() {
+                if hooks.kill_candidate_on_activation.load(Ordering::SeqCst) {
+                    if let Some(pid) = self.status.candidate_pid {
+                        // Deliberately real OS termination of the labelled official candidate in the
+                        // live window; this branch exists only in test/test-utils builds.
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/PID", &pid.to_string(), "/F"])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                }
+            }
+            self.emit(S5State::Binding, "confirming_pid_liveness_ownership_rpc_and_p0_1_users");
+            let ready = match self.tx.as_mut() {
+                Some(tx) => tx.confirm_users_and_readiness(&mut probes).await,
+                None => return CandidateOutcome::RollbackRequired { code: "no_transaction_for_readiness" },
+            };
+            match ready {
+                S4ReadyReport::Ready { generation: gens, pid, stable_ms, users, tcp_rpc_valid } => {
+                    let desired_sum: u32 = users.iter().map(|u| u.desired).sum();
+                    let applied_sum: u32 = users.iter().map(|u| u.applied).sum();
+                    let pending_sum: u32 = users.iter().map(|u| u.pending).sum();
+                    tracing::info!(event = "s5_candidate_ready", stage = "S5", candidate_digest = %digest, generation = %gens, pid = pid, stable_ms = stable_ms, desired = desired_sum, applied = applied_sum, pending = pending_sum, tcp_rpc_valid = tcp_rpc_valid, "narrow control-plane readiness confirmed by real PID/liveness, exclusive listener ownership, version-valid RPC and converged P0-1");
+                    self.status.candidate_pid = Some(pid);
+                    self.emit(S5State::Ready, "candidate_narrow_ready_checking_linearization");
+                    if self.shutdown_requested() {
+                        let cleanup = match self.tx.as_mut() {
+                            Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::OperatorAbort, digest).await,
+                            None => return CandidateOutcome::ShutdownClosed,
+                        };
+                        if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                            return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                        }
+                        return CandidateOutcome::ShutdownClosed;
+                    }
+                    if self.input.superseded() {
+                        let cleanup = match self.tx.as_mut() {
+                            Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::OperatorAbort, digest).await,
+                            None => return CandidateOutcome::RollbackRequired { code: "superseded_no_transaction" },
+                        };
+                        if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                            return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                        }
+                        return CandidateOutcome::SupersededClosed;
+                    }
+                    let recheck = match self.tx.as_mut() {
+                        Some(tx) => tx.recheck_ready_for_commit(&probes).await,
+                        None => Err("no_transaction_for_recheck"),
+                    };
+                    if let Err(code) = recheck {
+                        let superseded = self.input.superseded() || code == "cancelled";
+                        let tr = if superseded && !self.shutdown_requested() { TerminateReason::OperatorAbort } else { terminate_reason_for_not_ready(code) };
+                        let cleanup = match self.tx.as_mut() {
+                            Some(tx) => Self::close_candidate(tx, &probes, tr, digest).await,
+                            None => return CandidateOutcome::RollbackRequired { code },
+                        };
+                        if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                            return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                        }
+                        if self.shutdown_requested() {
+                            return CandidateOutcome::ShutdownClosed;
+                        }
+                        if self.input.superseded() {
+                            return CandidateOutcome::SupersededClosed;
+                        }
+                        return CandidateOutcome::FailedClosed { code };
+                    }
+                    // Linearization point: at this instant the stable latest content must still be
+                    // exactly the bytes this candidate ran. Inputs arriving after this check are
+                    // queued for the next transaction and never retroactively invalidate commit.
+                    let still_latest = self.input.stable().map(|(x, _)| x).as_deref() == Some(digest) && !self.input.superseded();
+                    if !still_latest && !self.shutdown_requested() {
+                        let cleanup = match self.tx.as_mut() {
+                            Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::OperatorAbort, digest).await,
+                            None => return CandidateOutcome::RollbackRequired { code: "superseded_at_linearization" },
+                        };
+                        if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                            return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                        }
+                        return CandidateOutcome::SupersededClosed;
+                    }
+                    if self.shutdown_requested() {
+                        let cleanup = match self.tx.as_mut() {
+                            Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::OperatorAbort, digest).await,
+                            None => return CandidateOutcome::ShutdownClosed,
+                        };
+                        if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                            return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                        }
+                        return CandidateOutcome::ShutdownClosed;
+                    }
+                    let (facade, client, tx_generation) = match self.tx.as_ref() {
+                        Some(tx) => match (tx.active_facade(), tx.active_client()) {
+                            (Some(f), Some(c)) => (f, c, tx.current_generation().to_string()),
+                            _ => return CandidateOutcome::FailedClosed { code: "active_handles_unavailable_before_adopt" },
+                        },
+                        None => return CandidateOutcome::RollbackRequired { code: "no_transaction_for_adopt" },
+                    };
+                    if tx_generation != gens {
+                        return CandidateOutcome::FailedClosed { code: "generation_changed_before_adopt" };
+                    }
+                    let adopted = match self.tx.as_mut() {
+                        Some(tx) => tx.adopt_committed_into_owner().await,
+                        None => Err("no_transaction_for_adopt"),
+                    };
+                    let adopted = match adopted {
+                        Ok(a) => a,
+                        Err(code) => return CandidateOutcome::FailedClosed { code },
+                    };
+                    let controllers: Vec<Arc<Controller>> = probes.iter().map(S4UserProbe::controller_arc).collect();
+                    let templates: Vec<ControllerTemplate> = controllers.iter().map(|c| ControllerTemplate::capture(c)).collect();
+                    let controller_views = templates
+                        .iter()
+                        .map(|t| EffectiveControllerView { node: t.node.clone(), tag: t.tag.clone(), users: t.users.clone() })
+                        .collect();
+                    let rules = build_rules(&rule_lists);
+                    let limiter_arc = limiter.build();
+                    let plane = ActivePlane {
+                        generation: adopted.generation.clone(),
+                        traffic: facade,
+                        xray_client: client,
+                        pid: Some(adopted.pid),
+                        api_port: app.api_port,
+                        access_log: app.access_log.clone(),
+                        applied_digest: adopted.digest.clone(),
+                        controllers,
+                        controller_views,
+                        rules,
+                        limiter: limiter_arc,
+                    };
+                    app.publish_active_plane(plane);
+                    app.s5_frozen.store(false, Ordering::SeqCst);
+                    self.frozen = false;
+                    self.input.mark_applied(digest);
+                    self.baseline = BaselineRuntime {
+                        file_digest: digest.to_string(),
+                        xray_bytes: adopted.bytes,
+                        access_log: app.access_log.clone(),
+                        controllers: templates,
+                        limiter,
+                        rule_lists,
+                        fallback_rules: None,
+                    };
+                    self.versions.clear();
+                    self.cooldown_until = Some(self.clock.now().saturating_add(self.timings.cooldown));
+                    self.status.applied_file_digest = Some(digest.to_string());
+                    self.status.applied_config_digest = Some(adopted.digest.clone());
+                    self.status.generation = Some(adopted.generation.clone());
+                    self.status.candidate_pid = Some(adopted.pid);
+                    self.status.attempts = 0;
+                    self.status.rollback_attempts = 0;
+                    self.status.manual_required = false;
+                    self.status.next_retry_ms = None;
+                    self.emit(S5State::Committed, "new_active_plane_atomically_committed");
+                    tracing::info!(event = "s5_reload_committed", stage = "S5", committed_file_digest = %digest, committed_config_digest = %adopted.digest, generation = %adopted.generation, pid = adopted.pid, "S5 linearization complete: new ActivePlane published; cooldown starts without consuming later inputs");
+                    // Linearization is complete and visible above. Continue the retired sealed
+                    // obligations once through the new current-control facade; this never affects
+                    // the already committed generation's zero baseline or its commit fact.
+                    Self::dispatch_retired_once(app, digest).await;
+                    self.tx = None;
+                    return CandidateOutcome::Committed;
+                }
+                S4ReadyReport::NotReady { code, users: _ } => {
+                    let superseded = self.input.superseded() || code == "cancelled";
+                    let tr = if superseded && !self.shutdown_requested() { TerminateReason::OperatorAbort } else { terminate_reason_for_not_ready(code) };
+                    let cleanup = match self.tx.as_mut() {
+                        Some(tx) => Self::close_candidate(tx, &probes, tr, digest).await,
+                        None => return CandidateOutcome::RollbackRequired { code },
+                    };
+                    if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                        return self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                    }
+                    if self.shutdown_requested() {
+                        return CandidateOutcome::ShutdownClosed;
+                    }
+                    if self.input.superseded() {
+                        return CandidateOutcome::SupersededClosed;
+                    }
+                    return CandidateOutcome::FailedClosed { code };
+                }
+            }
+        }
+
+        async fn run_after_old_stopped(
+            &mut self,
+            app: &Arc<App>,
+            mut current_digest: String,
+            mut prepared: Option<PreparedCandidate>,
+            _gate: RwLockWriteGuard<'_, ()>,
+        ) -> VersionOutcome {
+            loop {
+                if self.shutdown_requested() {
+                    return VersionOutcome::Shutdown;
+                }
+                let desired = self.latest_desired();
+                if desired.as_deref() != Some(current_digest.as_str()) {
+                    // No process was started from the replaced preparation; dropping prepared
+                    // controllers/values touches neither ports nor the ledger.
+                    prepared = None;
+                    match desired {
+                        Some(next) => {
+                            current_digest = next;
+                            self.set_candidate_status(&current_digest);
+                            if current_digest == self.baseline.file_digest {
+                                self.input.set_inflight(None);
+                                self.input.reset_abort_if_running(&self.shutdown);
+                                return match self.run_rollback(app, &current_digest).await {
+                                    RollbackOutcome::Recovered => VersionOutcome::Committed,
+                                    RollbackOutcome::Retryable { .. } | RollbackOutcome::InterruptedByNewInput => VersionOutcome::ContinueDetached,
+                                    RollbackOutcome::Exhausted => VersionOutcome::Exhausted,
+                                    RollbackOutcome::Shutdown => VersionOutcome::Shutdown,
+                                    RollbackOutcome::HaltedUnconfirmed => VersionOutcome::HaltedUnconfirmed,
+                                };
+                            }
+                        }
+                        None => {
+                            let ts = self.input.track_snapshot();
+                            if ts.state == ConfigTrackerState::Stabilizing {
+                                self.note(S5State::Pending, "old_stopped_waiting_latest_stable_input");
+                            } else if ts.state == ConfigTrackerState::ObserveError {
+                                self.note(S5State::Pending, "old_stopped_file_observe_error_waiting");
+                            }
+                            if self.wait_for_change().await == WaitResult::Cancelled {
+                                return VersionOutcome::Shutdown;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if current_digest == self.baseline.file_digest {
+                    self.input.set_inflight(None);
+                    self.input.reset_abort_if_running(&self.shutdown);
+                    return match self.run_rollback(app, &current_digest).await {
+                        RollbackOutcome::Recovered => VersionOutcome::Committed,
+                        RollbackOutcome::Retryable { .. } | RollbackOutcome::InterruptedByNewInput => VersionOutcome::ContinueDetached,
+                        RollbackOutcome::Exhausted => VersionOutcome::Exhausted,
+                        RollbackOutcome::Shutdown => VersionOutcome::Shutdown,
+                        RollbackOutcome::HaltedUnconfirmed => VersionOutcome::HaltedUnconfirmed,
+                    };
+                }
+                if prepared.is_none() {
+                    let Some((stable_d, bytes)) = self.input.stable() else {
+                        if self.wait_for_change().await == WaitResult::Cancelled {
+                            return VersionOutcome::Shutdown;
+                        }
+                        continue;
+                    };
+                    if stable_d != current_digest {
+                        continue;
+                    }
+                    self.status.candidate_digest = Some(current_digest.clone());
+                    self.status.failed_version_quarantined = false;
+                    self.emit(S5State::Preparing, "preparing_latest_candidate_after_old_stopped");
+                    let seq = self.seq;
+                    self.seq = self.seq.wrapping_add(1);
+                    let prep = Self::prepare_candidate_from_bytes(app, &bytes, current_digest.clone(), seq).await;
+                    if self.shutdown_requested() {
+                        return VersionOutcome::Shutdown;
+                    }
+                    match prep {
+                        PrepareResult::Ready(p) => prepared = Some(p),
+                        PrepareResult::Permanent(code) => {
+                            self.input.mark_permanent_rejected(&current_digest, code);
+                            self.versions.entry(current_digest.clone()).or_default().terminal = Some(TerminalKind::PermanentRejected);
+                            self.status.attempts = 0;
+                            self.emit(S5State::Blocked, code);
+                            self.input.set_inflight(None);
+                            self.input.reset_abort_if_running(&self.shutdown);
+                            return match self.run_rollback(app, &current_digest).await {
+                                RollbackOutcome::Recovered => VersionOutcome::Committed,
+                                RollbackOutcome::Retryable { .. } | RollbackOutcome::InterruptedByNewInput => VersionOutcome::ContinueDetached,
+                                RollbackOutcome::Exhausted => VersionOutcome::Exhausted,
+                                RollbackOutcome::Shutdown => VersionOutcome::Shutdown,
+                                RollbackOutcome::HaltedUnconfirmed => VersionOutcome::HaltedUnconfirmed,
+                            };
+                        }
+                        PrepareResult::Transient(code) => {
+                            tracing::warn!(event = "s5_candidate_prepare_failed_after_old_stopped", stage = "S5", candidate_digest = %current_digest, reason = code, "latest candidate could not be prepared after old stop; initial candidate is not retried post-stop, rollback follows");
+                            self.versions.entry(current_digest.clone()).or_default().attempts = 1;
+                            return match self.run_rollback(app, &current_digest).await {
+                                RollbackOutcome::Recovered => VersionOutcome::Committed,
+                                RollbackOutcome::Retryable { .. } | RollbackOutcome::InterruptedByNewInput => VersionOutcome::ContinueDetached,
+                                RollbackOutcome::Exhausted => VersionOutcome::Exhausted,
+                                RollbackOutcome::Shutdown => VersionOutcome::Shutdown,
+                                RollbackOutcome::HaltedUnconfirmed => VersionOutcome::HaltedUnconfirmed,
+                            };
+                        }
+                    }
+                }
+                let prep = match prepared.take() {
+                    Some(p) => p,
+                    None => continue,
+                };
+                self.input.set_inflight(Some(current_digest.clone()));
+                if self.shutdown_requested() {
+                    self.abort.store(true, Ordering::SeqCst);
+                    self.input.set_inflight(None);
+                    return VersionOutcome::Shutdown;
+                }
+                let outcome = self.candidate_attempt(app, &current_digest, prep).await;
+                self.input.set_inflight(None);
+                match outcome {
+                    CandidateOutcome::Committed => return VersionOutcome::Committed,
+                    CandidateOutcome::SupersededClosed => {
+                        self.status.candidate_pid = None;
+                        self.note(S5State::Pending, "superseded_candidate_safely_closed_processing_latest");
+                        continue;
+                    }
+                    CandidateOutcome::ShutdownClosed => return VersionOutcome::Shutdown,
+                    CandidateOutcome::HaltedUnconfirmed => return VersionOutcome::HaltedUnconfirmed,
+                    CandidateOutcome::FailedClosed { code } => {
+                        self.status.rollback_attempts = 0;
+                        self.input.reset_abort_if_running(&self.shutdown);
+                        match self.run_rollback(app, &current_digest).await {
+                            RollbackOutcome::Recovered => return VersionOutcome::Committed,
+                            RollbackOutcome::Retryable { code: rc } => {
+                                let _ = (code, rc);
+                                return VersionOutcome::ContinueDetached;
+                            }
+                            RollbackOutcome::InterruptedByNewInput => {
+                                self.note(S5State::Pending, "new_input_interrupts_rollback_backoff");
+                                prepared = None;
+                                if self.latest_desired().is_none() {
+                                    if self.wait_for_change().await == WaitResult::Cancelled {
+                                        return VersionOutcome::Shutdown;
+                                    }
+                                }
+                                continue;
+                            }
+                            RollbackOutcome::Exhausted => return VersionOutcome::Exhausted,
+                            RollbackOutcome::Shutdown => return VersionOutcome::Shutdown,
+                            RollbackOutcome::HaltedUnconfirmed => return VersionOutcome::HaltedUnconfirmed,
+                        }
+                    }
+                    CandidateOutcome::RollbackRequired { code } => {
+                        tracing::warn!(event = "s5_candidate_failure_requires_rollback", stage = "S5", candidate_digest = %current_digest, reason = code, "candidate could not proceed; rollback to immutable last-good is required");
+                        self.status.rollback_attempts = 0;
+                        self.input.reset_abort_if_running(&self.shutdown);
+                        match self.run_rollback(app, &current_digest).await {
+                            RollbackOutcome::Recovered => return VersionOutcome::Committed,
+                            RollbackOutcome::Retryable { .. } | RollbackOutcome::InterruptedByNewInput => {
+                                prepared = None;
+                                continue;
+                            }
+                            RollbackOutcome::Exhausted => return VersionOutcome::Exhausted,
+                            RollbackOutcome::Shutdown => return VersionOutcome::Shutdown,
+                            RollbackOutcome::HaltedUnconfirmed => return VersionOutcome::HaltedUnconfirmed,
+                        }
+                    }
+                }
+            }
+        }
+
+        async fn rollback_failed(
+            &mut self,
+            _app: &Arc<App>,
+            failed_digest: &str,
+            used: u32,
+            class: FailureClass,
+            code: &'static str,
+        ) -> RollbackOutcome {
+            self.status.rollback_attempts = used;
+            if class == FailureClass::Deterministic {
+                self.versions.entry(failed_digest.to_string()).or_default().terminal = Some(TerminalKind::DeterministicRollbackFailed);
+                self.status.manual_required = true;
+                self.status.next_retry_ms = None;
+                self.emit(S5State::Exhausted, code);
+                tracing::warn!(event = "s5_rollback_stopped_deterministic", stage = "S5", failed_digest = %failed_digest, rollback_attempts = used, reason = code, "deterministic rollback failure; no hot retry loop, manual intervention required");
+                return RollbackOutcome::Exhausted;
+            }
+            if used >= S5_MAX_ROLLBACK_ATTEMPTS {
+                self.versions.entry(failed_digest.to_string()).or_default().terminal = Some(TerminalKind::ExhaustedRollback);
+                self.status.manual_required = true;
+                self.status.next_retry_ms = None;
+                self.emit(S5State::Exhausted, code);
+                tracing::warn!(event = "s5_rollback_exhausted", stage = "S5", failed_digest = %failed_digest, rollback_attempts = used, max_rollback_attempts = S5_MAX_ROLLBACK_ATTEMPTS, reason = code, "all independent rollback attempts failed transiently/unknown; automatic attempts stop and manual intervention is visible");
+                return RollbackOutcome::Exhausted;
+            }
+            self.emit(S5State::BackingOff, code);
+            match self.wait_backoff(used).await {
+                WaitResult::Expired => {
+                    if self.shutdown_requested() {
+                        RollbackOutcome::Shutdown
+                    } else if self.observed_digest_changed(failed_digest) {
+                        self.versions.entry(failed_digest.to_string()).or_default().terminal = Some(TerminalKind::QuarantinedAfterRollback);
+                        RollbackOutcome::InterruptedByNewInput
+                    } else {
+                        RollbackOutcome::Retryable { code }
+                    }
+                }
+                WaitResult::Cancelled => RollbackOutcome::Shutdown,
+                WaitResult::Input => {
+                    if self.shutdown_requested() {
+                        RollbackOutcome::Shutdown
+                    } else if self.observed_digest_changed(failed_digest) {
+                        self.versions.entry(failed_digest.to_string()).or_default().terminal = Some(TerminalKind::QuarantinedAfterRollback);
+                        RollbackOutcome::InterruptedByNewInput
+                    } else {
+                        // Same-content samples do not cancel the remaining backoff.
+                        if matches!(self.wait_backoff(used).await, WaitResult::Cancelled) {
+                            RollbackOutcome::Shutdown
+                        } else {
+                            RollbackOutcome::Retryable { code }
+                        }
+                    }
+                }
+            }
+        }
+
+        async fn run_rollback(&mut self, app: &Arc<App>, failed_digest: &str) -> RollbackOutcome {
+            let baseline = self.baseline.clone();
+            let failed = failed_digest.to_string();
+            loop {
+                if self.shutdown_requested() {
+                    return RollbackOutcome::Shutdown;
+                }
+                let used = {
+                    let rec = self.versions.entry(failed.clone()).or_default();
+                    rec.rollback_attempts = rec.rollback_attempts.saturating_add(1);
+                    rec.rollback_attempts
+                };
+                self.status.rollback_attempts = used;
+                self.emit(S5State::Rollback, "starting_independent_last_good_generation");
+                if let Some(tx) = self.tx.as_mut() {
+                    tx.set_ready_budget(self.timings.t_rollback);
+                    tx.set_cancel_flag(self.abort.clone());
+                }
+                let reserve = match self.tx.as_mut() {
+                    Some(tx) => tx.reserve_next_generation().await,
+                    None => return RollbackOutcome::HaltedUnconfirmed,
+                };
+                let generation = match reserve {
+                    S4ReserveReport::Reserved { generation } => generation,
+                    S4ReserveReport::Rejected { reason } => {
+                        let class = classify_reserve_reason(reason);
+                        match self.rollback_failed(app, &failed, used, class, reason).await {
+                            RollbackOutcome::Retryable { .. } => continue,
+                            other => return other,
+                        }
+                    }
+                    S4ReserveReport::Indeterminate { attempted_generation, rollback_succeeded, .. } => {
+                        tracing::warn!(event = "s5_rollback_reserve_indeterminate", stage = "S5", failed_digest = %failed, attempted_generation = %attempted_generation, rollback_succeeded = rollback_succeeded, rollback_attempts = used, reason = "rollback_reserve_persistence_indeterminate", "rollback reservation persistence indeterminate");
+                        match self.rollback_failed(app, &failed, used, FailureClass::Unknown, "rollback_reserve_persistence_indeterminate").await {
+                            RollbackOutcome::Retryable { .. } => continue,
+                            other => return other,
+                        }
+                    }
+                };
+                self.status.generation = Some(generation.clone());
+                self.status.candidate_pid = None;
+                tracing::info!(event = "s5_rollback_generation_reserved", stage = "S5", failed_digest = %failed, generation = %generation, rollback_attempts = used, "fresh independent random S3 generation reserved for rollback attempt");
+                let mut probes = baseline.probes();
+                if self.shutdown_requested() {
+                    let cleanup = match self.tx.as_mut() {
+                        Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::SpawnFailed, &failed).await,
+                        None => return RollbackOutcome::Shutdown,
+                    };
+                    if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                        let _ = self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                    }
+                    return RollbackOutcome::Shutdown;
+                }
+                let config: Value = serde_json::from_slice(&baseline.xray_bytes).unwrap_or(Value::Null);
+                let seq = self.seq;
+                self.seq = self.seq.wrapping_add(1);
+                let work_dir = app.config_dir.join(".xrayr-reload").join(format!("rollback-{}-{}", std::process::id(), seq));
+                if std::fs::create_dir_all(work_dir.join("runtime")).is_err() {
+                    match self.rollback_failed(app, &failed, used, FailureClass::Unknown, "rollback_staging_dir_failed").await {
+                        RollbackOutcome::Retryable { .. } => continue,
+                        other => return other,
+                    }
+                }
+                let mut spec = S4CandidateSpec {
+                    xray_bin: app.xray_bin.clone(),
+                    work_dir,
+                    api_port: app.api_port,
+                    access_log: baseline.access_log.clone(),
+                    config,
+                    expected_tcp_ports: Vec::new(),
+                };
+                #[cfg(any(test, feature = "test-utils"))]
+                if let Some(hooks) = self.current_hooks() {
+                    let remaining = hooks.corrupt_rollback_remaining.load(Ordering::SeqCst);
+                    if remaining > 0 {
+                        let _ = hooks.corrupt_rollback_remaining.compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst);
+                        if let Some(arr) = spec.config.get_mut("inbounds").and_then(Value::as_array_mut) {
+                            for ib in arr {
+                                if ib.get("tag").and_then(Value::as_str) != Some("api") {
+                                    ib["protocol"] = Value::String("definitely_invalid_protocol_s5_rollback_test".into());
+                                }
+                            }
+                        }
+                    }
+                }
+                self.emit(S5State::Rollback, "rollback_spawning_official_last_good_instance");
+                let spawn = match self.tx.as_mut() {
+                    Some(tx) => tx.spawn_with_token(spec).await,
+                    None => return RollbackOutcome::HaltedUnconfirmed,
+                };
+                match spawn {
+                    S4SpawnReport::Spawned { pid, generation: gen2, candidate_kind } => {
+                        self.status.candidate_pid = Some(pid);
+                        self.status.generation = Some(gen2.clone());
+                        tracing::info!(event = "s5_rollback_spawned", stage = "S5", failed_digest = %failed, generation = %gen2, pid = pid, candidate_kind = candidate_kind, rollback_attempts = used, "rollback official instance spawned from immutable last-good bytes under a distinct generation");
+                    }
+                    S4SpawnReport::Failed { code } => {
+                        let cleanup = match self.tx.as_mut() {
+                            Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::SpawnFailed, &failed).await,
+                            None => return RollbackOutcome::HaltedUnconfirmed,
+                        };
+                        if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                            let _ = self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                            return RollbackOutcome::HaltedUnconfirmed;
+                        }
+                        if self.shutdown_requested() {
+                            return RollbackOutcome::Shutdown;
+                        }
+                        match self.rollback_failed(app, &failed, used, FailureClass::Unknown, code).await {
+                            RollbackOutcome::Retryable { .. } => continue,
+                            other => return other,
+                        }
+                    }
+                    _ => {
+                        let cleanup = match self.tx.as_mut() {
+                            Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::SpawnFailed, &failed).await,
+                            None => return RollbackOutcome::HaltedUnconfirmed,
+                        };
+                        if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                            let _ = self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                            return RollbackOutcome::HaltedUnconfirmed;
+                        }
+                        match self.rollback_failed(app, &failed, used, FailureClass::Unknown, "rollback_spawn_refused").await {
+                            RollbackOutcome::Retryable { .. } => continue,
+                            other => return other,
+                        }
+                    }
+                }
+                if self.shutdown_requested() {
+                    let cleanup = match self.tx.as_mut() {
+                        Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::OperatorAbort, &failed).await,
+                        None => return RollbackOutcome::Shutdown,
+                    };
+                    if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                        let _ = self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                    }
+                    return RollbackOutcome::Shutdown;
+                }
+                self.emit(S5State::Rollback, "rollback_waiting_api_readability_before_activation");
+                let activate = match self.tx.as_mut() {
+                    Some(tx) => tx.activate_if_readable().await,
+                    None => return RollbackOutcome::HaltedUnconfirmed,
+                };
+                let activated = match activate {
+                    S4ActivateReport::Activated { generation: gen3, pid } => {
+                        self.status.candidate_pid = Some(pid);
+                        self.status.generation = Some(gen3.clone());
+                        tracing::info!(event = "s5_rollback_activated", stage = "S5", failed_digest = %failed, generation = %gen3, pid = pid, rollback_attempts = used, "rollback instance bound by S3; reinstalling users before recovered report");
+                        true
+                    }
+                    other => {
+                        let code: &'static str = match &other {
+                            S4ActivateReport::Rejected { reason } => reason,
+                            S4ActivateReport::Indeterminate { .. } => "rollback_activation_persistence_indeterminate",
+                            S4ActivateReport::NotReadable { code } => code,
+                            S4ActivateReport::Activated { .. } => "unreachable",
+                        };
+                        let tr = match &other {
+                            S4ActivateReport::NotReadable { code } if code.starts_with("candidate_exited") => TerminateReason::EarlyExit,
+                            S4ActivateReport::NotReadable { code } if code.starts_with("cancelled") => TerminateReason::OperatorAbort,
+                            _ => TerminateReason::ApiUnreadable,
+                        };
+                        let cleanup = match self.tx.as_mut() {
+                            Some(tx) => Self::close_candidate(tx, &probes, tr, &failed).await,
+                            None => return RollbackOutcome::HaltedUnconfirmed,
+                        };
+                        if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                            let _ = self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                            return RollbackOutcome::HaltedUnconfirmed;
+                        }
+                        if self.shutdown_requested() {
+                            return RollbackOutcome::Shutdown;
+                        }
+                        let class = if matches!(other, S4ActivateReport::Rejected { .. }) { FailureClass::Deterministic } else { FailureClass::Unknown };
+                        match self.rollback_failed(app, &failed, used, class, code).await {
+                            RollbackOutcome::Retryable { .. } => continue,
+                            other => return other,
+                        }
+                    }
+                };
+                if !activated {
+                    continue;
+                }
+                self.emit(S5State::Rollback, "rollback_reinstalling_users_confirming_narrow_readiness");
+                let ready = match self.tx.as_mut() {
+                    Some(tx) => tx.confirm_users_and_readiness(&mut probes).await,
+                    None => return RollbackOutcome::HaltedUnconfirmed,
+                };
+                match ready {
+                    S4ReadyReport::Ready { generation: gens, pid, stable_ms, users, tcp_rpc_valid } => {
+                        let desired_sum: u32 = users.iter().map(|u| u.desired).sum();
+                        let applied_sum: u32 = users.iter().map(|u| u.applied).sum();
+                        let pending_sum: u32 = users.iter().map(|u| u.pending).sum();
+                        tracing::info!(event = "s5_rollback_ready", stage = "S5", failed_digest = %failed, generation = %gens, pid = pid, stable_ms = stable_ms, desired = desired_sum, applied = applied_sum, pending = pending_sum, tcp_rpc_valid = tcp_rpc_valid, rollback_attempts = used, "rollback instance passed narrow readiness with fresh P0-1 confirmations");
+                        self.emit(S5State::Rollback, "rollback_ready_checking_final_linearization");
+                        if self.shutdown_requested() {
+                            let cleanup = match self.tx.as_mut() {
+                                Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::OperatorAbort, &failed).await,
+                                None => return RollbackOutcome::Shutdown,
+                            };
+                            if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                                let _ = self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                                return RollbackOutcome::HaltedUnconfirmed;
+                            }
+                            return RollbackOutcome::Shutdown;
+                        }
+                        let recheck = match self.tx.as_mut() {
+                            Some(tx) => tx.recheck_ready_for_commit(&probes).await,
+                            None => Err("no_transaction_for_rollback_recheck"),
+                        };
+                        if let Err(code) = recheck {
+                            let cleanup = match self.tx.as_mut() {
+                                Some(tx) => Self::close_candidate(tx, &probes, terminate_reason_for_not_ready(code), &failed).await,
+                                None => return RollbackOutcome::HaltedUnconfirmed,
+                            };
+                            if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                                let _ = self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                                return RollbackOutcome::HaltedUnconfirmed;
+                            }
+                            if self.shutdown_requested() {
+                                return RollbackOutcome::Shutdown;
+                            }
+                            match self.rollback_failed(app, &failed, used, FailureClass::Unknown, code).await {
+                                RollbackOutcome::Retryable { .. } => continue,
+                                other => return other,
+                            }
+                        }
+                        let (facade, client, tx_generation) = match self.tx.as_ref() {
+                            Some(tx) => match (tx.active_facade(), tx.active_client()) {
+                                (Some(f), Some(c)) => (f, c, tx.current_generation().to_string()),
+                                _ => {
+                                    match self.rollback_failed(app, &failed, used, FailureClass::Unknown, "rollback_active_handles_unavailable").await {
+                                        RollbackOutcome::Retryable { .. } => continue,
+                                        other => return other,
+                                    }
+                                }
+                            },
+                            None => return RollbackOutcome::HaltedUnconfirmed,
+                        };
+                        if tx_generation != gens {
+                            match self.rollback_failed(app, &failed, used, FailureClass::Unknown, "rollback_generation_changed_before_adopt").await {
+                                RollbackOutcome::Retryable { .. } => continue,
+                                other => return other,
+                            }
+                        }
+                        let adopted = match self.tx.as_mut() {
+                            Some(tx) => tx.adopt_committed_into_owner().await,
+                            None => Err("no_transaction_for_rollback_adopt"),
+                        };
+                        let adopted = match adopted {
+                            Ok(a) => a,
+                            Err(code) => {
+                                match self.rollback_failed(app, &failed, used, FailureClass::Unknown, code).await {
+                                    RollbackOutcome::Retryable { .. } => continue,
+                                    other => return other,
+                                }
+                            }
+                        };
+                        let controllers: Vec<Arc<Controller>> = probes.iter().map(S4UserProbe::controller_arc).collect();
+                        let templates: Vec<ControllerTemplate> = controllers.iter().map(|c| ControllerTemplate::capture(c)).collect();
+                        let controller_views = templates
+                            .iter()
+                            .map(|t| EffectiveControllerView { node: t.node.clone(), tag: t.tag.clone(), users: t.users.clone() })
+                            .collect();
+                        let rules_active = baseline.rules();
+                        let limiter_active = baseline.limiter.build();
+                        let plane = ActivePlane {
+                            generation: adopted.generation.clone(),
+                            traffic: facade,
+                            xray_client: client,
+                            pid: Some(adopted.pid),
+                            api_port: app.api_port,
+                            access_log: baseline.access_log.clone(),
+                            applied_digest: adopted.digest.clone(),
+                            controllers,
+                            controller_views,
+                            rules: rules_active,
+                            limiter: limiter_active,
+                        };
+                        app.publish_active_plane(plane);
+                        app.s5_frozen.store(false, Ordering::SeqCst);
+                        self.frozen = false;
+                        self.baseline = BaselineRuntime {
+                            file_digest: baseline.file_digest.clone(),
+                            xray_bytes: adopted.bytes,
+                            access_log: baseline.access_log.clone(),
+                            controllers: templates,
+                            limiter: baseline.limiter.clone(),
+                            rule_lists: baseline.rule_lists.clone(),
+                            fallback_rules: baseline.fallback_rules.clone(),
+                        };
+                        self.versions.entry(failed.clone()).or_default().terminal = Some(TerminalKind::QuarantinedAfterRollback);
+                        self.versions.entry(failed.clone()).or_default().rollback_attempts = used;
+                        self.status.applied_file_digest = Some(baseline.file_digest.clone());
+                        self.status.applied_config_digest = Some(adopted.digest.clone());
+                        self.status.generation = Some(adopted.generation.clone());
+                        self.status.candidate_pid = Some(adopted.pid);
+                        self.status.rollback_attempts = used;
+                        self.status.manual_required = false;
+                        self.status.failed_version_quarantined = true;
+                        self.status.next_retry_ms = None;
+                        self.status.unconfirmed = false;
+                        self.status.p0_2_unresolved = false;
+                        self.status.sealed_fact = false;
+                        self.input.mark_applied(&baseline.file_digest);
+                        self.tx = None;
+                        self.emit(S5State::RecoveredLastGood, "last_good_generation_recovered_new_instance");
+                        tracing::warn!(event = "s5_rollback_recovered", stage = "S5", failed_digest = %failed, recovered_generation = %adopted.generation, recovered_pid = adopted.pid, recovered_applied_file_digest = %baseline.file_digest, rollback_attempts = used, "last-good recovered as a new independent generation; failed version is quarantined and will not automatically retake ports");
+                        // Rollback recovery is a real new current-control generation too. Continue
+                        // any old Sealed/Terminated pending or approved-resend obligations (including
+                        // the old G0 final delta left Pending by the failed replacement) through this
+                        // recovered G2 facade, under their original identities, exactly once. This
+                        // happens after the recovered plane is visible/RecoveredLastGood and never
+                        // blocks or rolls back the already committed recovery on a reporting error.
+                        Self::dispatch_retired_once(app, &baseline.file_digest).await;
+                        return RollbackOutcome::Recovered;
+                    }
+                    S4ReadyReport::NotReady { code, users: _ } => {
+                        let cleanup = match self.tx.as_mut() {
+                            Some(tx) => Self::close_candidate(tx, &probes, terminate_reason_for_not_ready(code), &failed).await,
+                            None => return RollbackOutcome::HaltedUnconfirmed,
+                        };
+                        if !(cleanup.cleanup_confirmed && cleanup.p0_2_closed) {
+                            let _ = self.finish_unconfirmed_cleanup(app, &cleanup, S5State::UnconfirmedDegraded);
+                            return RollbackOutcome::HaltedUnconfirmed;
+                        }
+                        if self.shutdown_requested() {
+                            return RollbackOutcome::Shutdown;
+                        }
+                        match self.rollback_failed(app, &failed, used, FailureClass::Unknown, code).await {
+                            RollbackOutcome::Retryable { .. } => continue,
+                            other => return other,
+                        }
+                    }
+                }
+            }
+        }
+
+        async fn final_shutdown(&mut self) {
+            if let Some(tx) = self.tx.as_mut() {
+                if tx.unresolved_owned_candidate() {
+                    tracing::warn!(event = "s5_shutdown_closing_owned_candidate", stage = "S5", "normal shutdown closes only the actual owned candidate still held by the executor transaction");
+                    let cleanup = Self::close_candidate(tx, &[], TerminateReason::OperatorAbort, "shutdown").await;
+                    let closed = cleanup.cleanup_confirmed && cleanup.p0_2_closed;
+                    if matches!(cleanup.final_seal, Some(S4SealReport::Sealed { .. })) {
+                        self.status.sealed_fact = true;
+                    }
+                    if matches!(cleanup.final_seal, Some(S4SealReport::Sealed { .. })) {
+                        self.status.last_seal_generation = Some(cleanup.generation.clone());
+                    }
+                    self.status.p0_2_unresolved = !cleanup.p0_2_closed;
+                    if closed {
+                        self.status.unconfirmed = false;
+                        self.halted_unconfirmed = false;
+                    } else {
+                        self.status.unconfirmed = true;
+                        self.status.manual_required = true;
+                        self.status.reason_code = cleanup.code;
+                        tracing::warn!(event = "s5_shutdown_cleanup_unconfirmed", stage = "S5", code = cleanup.code, pid_exit_confirmed = cleanup.pid_exit_confirmed, ports_released = cleanup.ports_released, p0_2_closed = cleanup.p0_2_closed, "normal shutdown could not confirm candidate/P0-2 closure; warning retained and exit must not claim clean recovery");
+                    }
+                }
+                self.tx = None;
+            }
+            if !self.status.unconfirmed && !self.status.p0_2_unresolved {
+                let prior = self.status.state;
+                if !matches!(prior, S5State::Exhausted | S5State::Manual | S5State::Blocked) {
+                    self.status.state = S5State::Stopped;
+                    self.status.reason_code = "normal_shutdown_no_owned_candidate_left";
+                    self.status.next_retry_ms = None;
+                }
+            }
+            self.input.set_status(&self.status);
+            tracing::info!(event = "s5_executor_stopped", stage = "S5", state = self.status.state.as_str(), reason = self.status.reason_code, unconfirmed = self.status.unconfirmed, p0_2_unresolved = self.status.p0_2_unresolved, manual_required = self.status.manual_required, "S5 executor stopped after observing normal shutdown; no new candidate, rollback or retry was spawned");
+        }
+    }
+}
+
+pub use s5_impl::{S5State, S5Status};
+
+/// S5 test construction surface. Present only for cfg(test) or the explicit test-utils feature;
+/// the default production binary exposes no arbitrary start or injected controls.
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod s5 {
+    pub use super::s5_impl::{S5TestHooks, S5TestOptions, S5Timings};
+    pub use super::s4_impl::{ManualClock, S4Timings};
+}
+
+pub(crate) use s5_impl::S5Handle;
+
+pub(crate) fn start_s5_engine(app: &Arc<crate::runtime::App>, initial_bytes: &[u8], config_path: &Path, runtime: s5_impl::S5RuntimeConfig) -> Arc<S5Handle> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let tracker = ConfigReloadTracker::new(initial_bytes, config_path);
+    let input = s5_impl::S5Input::new(tracker, abort.clone());
+    let handle = Arc::new(S5Handle { input: input.clone(), abort: abort.clone(), task: std::sync::Mutex::new(None) });
+    let weak = Arc::downgrade(app);
+    let reload = app.reload.clone();
+    let shutdown = app.shutdown_tx.subscribe();
+    let raw_digest = s5_impl::initial_raw_digest(initial_bytes);
+    let input_for_task = input.clone();
+    let task = tokio::spawn(async move {
+        let Some(app) = weak.upgrade() else { return };
+        let engine = s5_impl::S5Engine::new(&app, reload, input_for_task, abort, shutdown, runtime, raw_digest).await;
+        drop(app);
+        engine.run().await;
+    });
+    handle.install_task(task);
+    handle
+}
+
+/// Public test-utils facade of the S4 primitives; default production exports only the crate-private
+/// module above for the sole ReloadExecutor/S5 bridge.
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod s4 {
+    pub use super::s4_impl::*;
 }
 
 #[cfg(test)]

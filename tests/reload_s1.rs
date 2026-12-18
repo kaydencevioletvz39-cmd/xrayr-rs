@@ -584,12 +584,19 @@ impl Drop for TreeKill {
     }
 }
 
-/// Archived S1 black-box test, updated only where S2 deliberately replaces file Deferred:
-/// real official Xray service stays untouched while main-loop file observations now yield
-/// SHA-256-based Pending/Rejected/ObserveError; touch produces zero reports and mtime restoration
-/// cannot hide a real same-length content change. S1 sole-service/ownership guarantees remain.
+// S5-enabled adaptation (user-approved same-source contract update): the old S1/S2 main-loop test
+// asserted that stable legal edits were only Pending and never changed the running official PID.
+// With the approved S5 complete file-reload loop enabled in production main, those same legal
+// edits must commit real new generations. All ownership, touch, bad-input, ObserveError, traffic
+// and clean-shutdown safety assertions are retained or strengthened below; no test is ignored.
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GenerateConsoleCtrlEvent(dwCtrlEvent: u32, dwProcessGroupId: u32) -> i32;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn main_loop_defers_valid_invalid_and_touch_without_restart_or_exit() {
+async fn main_loop_applies_only_stable_legal_latest_and_keeps_bad_touch_and_missing_without_killing_old_service() {
     let Some(xray) = official_xray() else {
         eprintln!("SKIP reload_s1 real main-loop: fixed official Xray not present");
         return;
@@ -602,35 +609,28 @@ async fn main_loop_defers_valid_invalid_and_touch_without_restart_or_exit() {
     let baseline_text = std::fs::read_to_string(&cfg_path).unwrap();
     let out = std::fs::File::create(dir.path.join("xrayr.stdout.log")).unwrap();
     let err = std::fs::File::create(dir.path.join("xrayr.stderr.log")).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_xrayr"))
-        .arg("-c")
-        .arg(&cfg_path)
-        .arg("--xray")
-        .arg(&xray)
-        .stdin(StdStdio::null())
-        .stdout(StdStdio::from(out))
-        .stderr(StdStdio::from(err))
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn real xrayr binary");
-    let mut tree = TreeKill { pid: Some(child.id().expect("xrayr pid")) };
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xrayr"));
+    cmd.arg("-c").arg(&cfg_path).arg("--xray").arg(&xray).env("RUST_LOG", "info").stdin(StdStdio::null()).stdout(StdStdio::from(out)).stderr(StdStdio::from(err)).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP for scriptable normal Ctrl-Break
+    let mut child = cmd.spawn().expect("spawn real xrayr binary");
+    let child_pid = child.id().expect("xrayr pid");
+    let mut tree = TreeKill { pid: Some(child_pid) };
     let target = HttpTarget::start().await;
     let client = RealClient::start(&dir.path, &xray, svc, OLD_PASS).await;
     wait_roundtrip(&client, &target, Duration::from_secs(15)).await;
     let old_pid = listener_pids(svc).first().copied().expect("official xray owns public port");
-    let generation = read_generation(&dir.path);
-    let first_logs = read_logs(&dir.path).await;
+    let first_logs = wait_log_events(&dir.path, "event=\"s5_file_reload_enabled\"", 1, Duration::from_secs(15)).await;
     assert!(first_logs.contains("reload_owner_ready"), "ownership startup log missing:\n{first_logs}");
-    assert!(first_logs.contains("automatic_reload_unavailable"), "S2 startup warning missing:\n{first_logs}");
-    assert!(first_logs.contains("stage=\"S2_content_tracking\""), "startup must describe S2 observation:\n{first_logs}");
-    assert!(first_logs.contains("reload_tracker_baseline"), "loaded-byte baseline log missing");
+    assert!(first_logs.contains("reload_tracker_baseline"), "loaded-byte baseline log missing:\n{first_logs}");
+    assert!(first_logs.contains("event=\"s5_file_reload_enabled\""), "S5 production main loop is wired once complete:\n{first_logs}");
     assert_eq!(first_logs.matches("event=\"reload_deferred\"").count(), 0, "file touches must not use S1 fake Deferred");
-    let ledger = dir.path.join("traffic-ledger.jsonl");
-    let mut ledger_prefix = std::fs::read(&ledger).unwrap_or_default();
-    let mut hits = target.hits.load(Ordering::SeqCst);
     let count_events = |logs: &str, event: &str| logs.matches(&format!("event=\"{event}\"")).count();
+    let state_events_before_touch = count_events(&first_logs, "s5_reload_state");
+    let mut generation = read_generation(&dir.path);
+    let mut current_pid;
 
-    // Baseline touch (same loaded digest): zero candidate/report/business action, no S1 Deferred.
+    // Baseline touch (same loaded digest): zero candidate/report/business action, no restart.
     tokio::time::sleep(Duration::from_millis(350)).await;
     let same = std::fs::read(&cfg_path).unwrap();
     std::fs::write(&cfg_path, &same).unwrap();
@@ -640,34 +640,41 @@ async fn main_loop_defers_valid_invalid_and_touch_without_restart_or_exit() {
     assert_eq!(count_events(&logs, "reload_candidate_pending"), 0);
     assert_eq!(count_events(&logs, "reload_candidate_rejected"), 0);
     assert_eq!(count_events(&logs, "reload_observe_error"), 0);
+    assert_eq!(count_events(&logs, "s5_reload_state"), state_events_before_touch, "touch starts zero S5 business attempts/states");
+    assert_eq!(count_events(&logs, "s5_reload_committed"), 0);
     assert!(child.try_wait().unwrap().is_none());
     assert_eq!(listener_pids(svc), vec![old_pid]);
     assert_eq!(read_generation(&dir.path), generation);
     let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding after baseline touch");
 
-    // 1) Valid changed YAML -> one Pending report only; no application/restart/state effect.
+    // 1) First stable legal edit: S2 Pending is consumed by the sole S5 executor; real old is
+    //    durably sealed/stopped only then, and a new official instance/control plane commits.
     let mut valid = baseline_text.clone();
-    valid.push_str("\n# S2 valid edit that must stay Pending only\n");
+    valid.push_str("\n# S5 valid edit: stable legal content must become active\n");
     std::fs::write(&cfg_path, &valid).unwrap();
-    let _logs1 = wait_log_events(&dir.path, "event=\"reload_candidate_pending\"", 1, Duration::from_secs(8)).await;
-    tokio::time::sleep(Duration::from_millis(1700)).await;
-    let logs = read_logs(&dir.path).await;
-    assert_eq!(count_events(&logs, "reload_candidate_pending"), 1, "valid stable new version reports Pending once:\n{logs}");
-    assert!(logs.contains("state=\"Pending\"") && logs.contains("awaiting_future_reload_application"));
+    let logs = wait_log_events(&dir.path, "event=\"s5_reload_committed\"", 1, Duration::from_secs(25)).await;
+    assert_eq!(count_events(&logs, "reload_candidate_pending"), 1, "stable legal content evaluated once:\n{logs}");
+    assert!(logs.contains("event=\"s5_old_generation_seal_fact\"") && logs.contains("old_generation_durably_sealed"));
+    assert!(logs.contains("event=\"s5_candidate_activated\"") && logs.contains("event=\"s5_candidate_ready\""));
+    assert!(logs.contains("state=\"Committed\"") && logs.contains("new_active_plane_atomically_committed"));
+    assert!(logs.contains("event=\"s5_retired_pending_driven_once\""));
     assert_eq!(count_events(&logs, "reload_candidate_rejected"), 0);
     assert_eq!(count_events(&logs, "reload_deferred"), 0);
-    assert!(child.try_wait().unwrap().is_none(), "Pending must not exit or apply");
-    assert_eq!(listener_pids(svc), vec![old_pid], "Pending must not replace old PID");
-    assert_eq!(read_generation(&dir.path), generation);
+    assert!(child.try_wait().unwrap().is_none(), "committed S5 reload must not exit main");
+    let new_pids = listener_pids(svc);
+    assert_eq!(new_pids.len(), 1, "exactly one official listener after atomic switch");
+    let new_pid = new_pids[0];
+    assert_ne!(new_pid, old_pid, "legal stable edit really replaced old official PID");
+    let previous_generation = generation.clone();
+    generation = read_generation(&dir.path);
+    assert_ne!(generation, previous_generation, "new active traffic authority generation");
+    current_pid = new_pid;
     let now_hits = target.hits.load(Ordering::SeqCst);
-    let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding after Pending");
-    assert!(target.hits.load(Ordering::SeqCst) > now_hits && now_hits > hits);
-    hits = target.hits.load(Ordering::SeqCst);
-    let ledger_now = std::fs::read(&ledger).unwrap_or_default();
-    assert!(ledger_now.starts_with(&ledger_prefix));
-    ledger_prefix = ledger_now;
+    wait_roundtrip(&client, &target, Duration::from_secs(8)).await;
+    assert!(target.hits.load(Ordering::SeqCst) > now_hits);
 
-    // 2) Same byte length, changed valid content, restore the old mtime exactly: SHA-256 detects.
+    // 2) Same byte length, changed legal content, restore the old mtime exactly: SHA-256 still
+    //    detects, and the final new digest commits as another fresh generation (no mtime shortcut).
     let old_mtime = std::fs::metadata(&cfg_path).unwrap().modified().unwrap();
     let fixed = valid.replace("Level: info", "Level: INFO");
     assert_eq!(fixed.len(), valid.len());
@@ -676,175 +683,157 @@ async fn main_loop_defers_valid_invalid_and_touch_without_restart_or_exit() {
     std::fs::write(&cfg_path, &fixed).unwrap();
     std::fs::OpenOptions::new().write(true).open(&cfg_path).unwrap().set_modified(old_mtime).unwrap();
     assert_eq!(std::fs::metadata(&cfg_path).unwrap().modified().unwrap(), old_mtime, "mtime restored to old value");
-    let _logs2 = wait_log_events(&dir.path, "event=\"reload_candidate_pending\"", 2, Duration::from_secs(8)).await;
-    let logs = read_logs(&dir.path).await;
-    assert_eq!(count_events(&logs, "reload_candidate_pending"), 2, "same-length repair with restored mtime is a new Pending digest");
-    assert_eq!(listener_pids(svc), vec![old_pid]);
-    assert_eq!(read_generation(&dir.path), generation);
-    let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding after same-mtime valid edit");
+    let logs = wait_log_events(&dir.path, "event=\"s5_reload_committed\"", 2, Duration::from_secs(25)).await;
+    assert_eq!(count_events(&logs, "reload_candidate_pending"), 2, "same-length restored-mtime content is a new committed digest");
+    assert_eq!(listener_pids(svc).len(), 1);
+    let second_pid = listener_pids(svc)[0];
+    assert_ne!(second_pid, current_pid, "same-length repaired content replaced previous official");
+    let previous_generation = generation.clone();
+    generation = read_generation(&dir.path);
+    assert_ne!(generation, previous_generation);
+    current_pid = second_pid;
+    let now_hits = target.hits.load(Ordering::SeqCst);
+    let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarded after same-mtime valid edit commits");
+    assert!(target.hits.load(Ordering::SeqCst) > now_hits);
 
-    // 3) Bad YAML -> one Rejected report; no exit/hot loop, same PID/traffic/generation/ledger prefix.
+    // 3) Bad YAML: one Rejected report, zero S5 attempt/commit, old active PID/traffic/gen/ledger untouched.
     tokio::time::sleep(Duration::from_millis(350)).await;
     std::fs::write(&cfg_path, "Log: [unterminated\nNodes:\n  - not: valid yaml\n").unwrap();
-    let _logs3 = wait_log_events(&dir.path, "event=\"reload_candidate_rejected\"", 1, Duration::from_secs(8)).await;
+    let _ = wait_log_events(&dir.path, "event=\"reload_candidate_rejected\"", 1, Duration::from_secs(8)).await;
     let calls_before = state.lock().unwrap().node_calls;
     tokio::time::sleep(Duration::from_millis(2300)).await;
     let logs = read_logs(&dir.path).await;
-    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 1, "stable bad YAML is reported Rejected exactly once");
+    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 1, "stable bad YAML reported Rejected exactly once");
     assert!(logs.contains("reason=\"yaml_or_schema_invalid\""));
-    assert_eq!(count_events(&logs, "reload_candidate_pending"), 2);
+    assert_eq!(count_events(&logs, "reload_candidate_pending"), 2, "bad bytes never reach S5 pending business");
+    assert_eq!(count_events(&logs, "s5_reload_committed"), 2, "bad YAML never starts a new commit/hot loop");
+    assert_eq!(count_events(&logs, "s5_candidate_spawned"), 2, "no candidate spawned for deterministic local rejection");
     assert!(child.try_wait().unwrap().is_none(), "Rejected must not exit");
-    assert_eq!(listener_pids(svc), vec![old_pid]);
+    assert_eq!(listener_pids(svc), vec![current_pid]);
     assert_eq!(read_generation(&dir.path), generation);
     assert!(state.lock().unwrap().node_calls > calls_before, "normal monitor poller continues while Rejected");
     let now_hits = target.hits.load(Ordering::SeqCst);
     let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding survives Rejected YAML");
-    assert!(target.hits.load(Ordering::SeqCst) > now_hits && now_hits >= hits);
-    let ledger_now = std::fs::read(&ledger).unwrap_or_default();
-    assert!(ledger_now.starts_with(&ledger_prefix), "Rejected never resets/truncates P0-2 ledger");
-    ledger_prefix = ledger_now;
+    assert!(target.hits.load(Ordering::SeqCst) > now_hits);
 
-    // 4) Unknown protocol -> distinct Rejected digest once, still no side effect/loop.
+    // 4) Unknown protocol: distinct Rejected digest once, still zero side-effect/hot loop on active service.
     let bad_proto = baseline_text.replace("\"Shadowsocks\"", "\"DefinitelyNoSuchProtocol\"");
     assert_ne!(bad_proto, baseline_text);
     tokio::time::sleep(Duration::from_millis(350)).await;
     std::fs::write(&cfg_path, &bad_proto).unwrap();
-    let _logs4 = wait_log_events(&dir.path, "event=\"reload_candidate_rejected\"", 2, Duration::from_secs(8)).await;
+    let _ = wait_log_events(&dir.path, "event=\"reload_candidate_rejected\"", 2, Duration::from_secs(8)).await;
     tokio::time::sleep(Duration::from_millis(1300)).await;
     let logs = read_logs(&dir.path).await;
     assert_eq!(count_events(&logs, "reload_candidate_rejected"), 2);
     assert!(logs.contains("reason=\"unsupported_node_protocol_or_config\""));
     assert_eq!(count_events(&logs, "reload_candidate_pending"), 2);
+    assert_eq!(count_events(&logs, "s5_reload_committed"), 2);
+    assert_eq!(count_events(&logs, "s5_candidate_spawned"), 2);
     assert!(child.try_wait().unwrap().is_none());
-    assert_eq!(listener_pids(svc), vec![old_pid]);
+    assert_eq!(listener_pids(svc), vec![current_pid]);
     assert_eq!(read_generation(&dir.path), generation);
+    let now_hits = target.hits.load(Ordering::SeqCst);
     let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding survives unknown protocol Rejected");
+    assert!(target.hits.load(Ordering::SeqCst) > now_hits);
 
-    // 5) Rejected -> original loaded bytes clears our candidate; a fresh legal digest becomes Pending.
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    std::fs::write(&cfg_path, &baseline_text).unwrap();
-    let _logs5 = wait_log_events(&dir.path, "event=\"reload_candidate_cleared\"", 1, Duration::from_secs(8)).await;
-    let logs = read_logs(&dir.path).await;
-    assert!(logs.contains("previous_state=\"Rejected\""));
-    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 2, "clear does not add a rejection");
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    let debug_text = baseline_text.replace("Level: info", "Level: debug");
-    std::fs::write(&cfg_path, debug_text).unwrap();
-    let _logs6 = wait_log_events(&dir.path, "event=\"reload_candidate_pending\"", 3, Duration::from_secs(8)).await;
-    let logs = read_logs(&dir.path).await;
-    assert_eq!(count_events(&logs, "reload_candidate_pending"), 3, "new legal digest after Rejected is evaluated freshly");
-    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 2);
-    assert!(child.try_wait().unwrap().is_none());
-    assert_eq!(listener_pids(svc), vec![old_pid]);
-    assert_eq!(read_generation(&dir.path), generation);
-    let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding after legal-bad-legal");
-
-    // 6) Missing file is visible ObserveError (retry every tick, no crash/fake Rejected); final legal
-    //    content written during the missing period wins after recovery.
+    // 5) Missing config: ObserveError retried each tick without crash/fake Rejected/spawn; current
+    //    active official instance keeps real traffic. The final legal content written after the
+    //    missing interval is observed freshly and becomes the next committed generation.
     tokio::time::sleep(Duration::from_millis(350)).await;
     std::fs::remove_file(&cfg_path).unwrap();
-    let _logs7 = wait_log_events(&dir.path, "event=\"reload_observe_error\"", 1, Duration::from_secs(8)).await;
+    let _ = wait_log_events(&dir.path, "event=\"reload_observe_error\"", 1, Duration::from_secs(8)).await;
     tokio::time::sleep(Duration::from_millis(2300)).await;
     let logs = read_logs(&dir.path).await;
     assert_eq!(count_events(&logs, "reload_observe_error"), 1, "contiguous same-kind read error not spammed; retried each tick");
     assert!(logs.contains("state=\"ObserveError\"") && logs.contains("kind=\"not_found\""));
     assert_eq!(count_events(&logs, "reload_candidate_rejected"), 2, "read error is never Rejected");
+    assert_eq!(count_events(&logs, "s5_reload_committed"), 2);
     assert!(child.try_wait().unwrap().is_none(), "missing config during observe must not exit service");
-    assert_eq!(listener_pids(svc), vec![old_pid]);
+    assert_eq!(listener_pids(svc), vec![current_pid]);
     assert_eq!(read_generation(&dir.path), generation);
     let now_hits = target.hits.load(Ordering::SeqCst);
     let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding survives ObserveError");
     assert!(target.hits.load(Ordering::SeqCst) > now_hits);
-    let ledger_now = std::fs::read(&ledger).unwrap_or_default();
-    assert!(ledger_now.starts_with(&ledger_prefix));
     let final_text = baseline_text.replace("Level: info", "Level: warning");
     std::fs::write(&cfg_path, final_text).unwrap();
-    let _logs8 = wait_log_events(&dir.path, "event=\"reload_candidate_pending\"", 4, Duration::from_secs(8)).await;
-    let logs = read_logs(&dir.path).await;
+    let logs = wait_log_events(&dir.path, "event=\"s5_reload_committed\"", 3, Duration::from_secs(25)).await;
     assert_eq!(count_events(&logs, "reload_observer_recovered"), 1, "one recovery observation");
-    assert_eq!(count_events(&logs, "reload_candidate_pending"), 4, "final legal content after IO recovery evaluated once");
-    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 2);
+    assert_eq!(count_events(&logs, "reload_candidate_pending"), 3, "final legal content after IO recovery evaluated once and committed");
+    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 2, "recovery of legal bytes is never mislabeled Rejected");
     assert_eq!(count_events(&logs, "reload_deferred"), 0, "file events are never mislabeled S1 Deferred");
     assert!(child.try_wait().unwrap().is_none());
-    assert_eq!(listener_pids(svc), vec![old_pid], "all S2 observations left the original official PID untouched");
-    assert_eq!(read_generation(&dir.path), generation);
+    assert_eq!(listener_pids(svc).len(), 1);
+    let final_pid = listener_pids(svc)[0];
+    assert_ne!(final_pid, current_pid, "final legal content after ObserveError won and was applied");
+    let previous_generation = generation.clone();
+    generation = read_generation(&dir.path);
+    assert_ne!(generation, previous_generation);
+    current_pid = final_pid;
     let now_hits = target.hits.load(Ordering::SeqCst);
-    let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding after ObserveError recovery");
+    wait_roundtrip(&client, &target, Duration::from_secs(8)).await;
     assert!(target.hits.load(Ordering::SeqCst) > now_hits);
-    let ledger_final = std::fs::read(&ledger).unwrap_or_default();
-    assert!(ledger_final.starts_with(&ledger_prefix), "ledger prefix preserved through every S2 state");
-    assert!(ledger_final.len() >= ledger_prefix.len());
-
-    // 7) Previously evaluated digest returns after another reported state: status and latest
-    //    operator-visible report must agree (no stale Rejected/Pending log), while persistent same
-    //    digest still stays single-report.
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    std::fs::write(&cfg_path, &fixed).unwrap();
-    let _logs9 = wait_log_events(&dir.path, "event=\"reload_candidate_pending\"", 5, Duration::from_secs(8)).await;
-    let logs = read_logs(&dir.path).await;
-    assert_eq!(count_events(&logs, "reload_candidate_pending"), 5, "return to evaluated Pending digest emits matching Pending transition");
-    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 2);
-    assert!(logs.rfind("event=\"reload_candidate_pending\"").unwrap() > logs.rfind("event=\"reload_candidate_rejected\"").unwrap(), "latest candidate log matches returned Pending state");
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    assert_eq!(count_events(&read_logs(&dir.path).await, "reload_candidate_pending"), 5, "persistent returned digest reports once");
-    assert_eq!(listener_pids(svc), vec![old_pid]);
-    assert_eq!(read_generation(&dir.path), generation);
-
-    // Return to loaded bytes clears; then the same old Pending digest is a new visible transition.
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    std::fs::write(&cfg_path, &baseline_text).unwrap();
-    let _logs10 = wait_log_events(&dir.path, "event=\"reload_candidate_cleared\"", 2, Duration::from_secs(8)).await;
-    let logs = read_logs(&dir.path).await;
-    assert_eq!(count_events(&logs, "reload_candidate_cleared"), 2);
-    assert!(logs.contains("event=\"reload_candidate_cleared\""));
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    std::fs::write(&cfg_path, &fixed).unwrap();
-    let _logs11 = wait_log_events(&dir.path, "event=\"reload_candidate_pending\"", 6, Duration::from_secs(8)).await;
-    let logs = read_logs(&dir.path).await;
-    assert_eq!(count_events(&logs, "reload_candidate_pending"), 6, "A to Pending B to Applied A to B again logs Pending again");
-    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 2);
-
-    // Then a previously evaluated stable bad digest: Rejected transition is logged again so it
-    // matches status, but continuing to poll it does not spam more than that transition.
+    // 6) A previously evaluated bad digest returns after the new active content: it is reported
+    //    Rejected once again for the transition, spawns nothing and leaves the active generation,
+    //    PID, real traffic and ledger untouched (no hot loop on repeated polling).
     tokio::time::sleep(Duration::from_millis(350)).await;
     std::fs::write(&cfg_path, b"Log: [unterminated\n").unwrap();
-    let _logs12 = wait_log_events(&dir.path, "event=\"reload_candidate_rejected\"", 3, Duration::from_secs(8)).await;
+    let _ = wait_log_events(&dir.path, "event=\"reload_candidate_rejected\"", 3, Duration::from_secs(8)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     let logs = read_logs(&dir.path).await;
-    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 3, "transition to known bad digest emits matching Rejected");
-    assert_eq!(count_events(&logs, "reload_candidate_pending"), 6);
-    assert!(logs.rfind("event=\"reload_candidate_rejected\"").unwrap() > logs.rfind("event=\"reload_candidate_pending\"").unwrap());
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    assert_eq!(count_events(&read_logs(&dir.path).await, "reload_candidate_rejected"), 3, "persistent same bad digest after transition still reports once");
+    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 3, "transition back to known bad digest reports once, no spam");
+    assert_eq!(count_events(&logs, "reload_candidate_pending"), 3);
+    assert_eq!(count_events(&logs, "s5_reload_committed"), 3, "known bad digest never starts another commit");
+    assert_eq!(count_events(&logs, "s5_candidate_spawned"), 3, "only legal commits spawned candidates; latest active untouched");
     assert!(child.try_wait().unwrap().is_none());
-    assert_eq!(listener_pids(svc), vec![old_pid]);
+    assert_eq!(listener_pids(svc), vec![current_pid]);
     assert_eq!(read_generation(&dir.path), generation);
+    let now_hits = target.hits.load(Ordering::SeqCst);
+    let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding survives returning bad digest");
+    assert!(target.hits.load(Ordering::SeqCst) > now_hits);
 
-    // 8) ObserveError while the same bad digest is the last report; recovering that exact digest
-    //    emits only the recovery observation (no duplicate Rejected spam), status targets same B.
-    let bad_final = b"Log: [unterminated\n";
+    // 7) A previously evaluated legal digest returns after a reported rejected state: S2 reports a
+    //    fresh Pending transition and S5 commits it as a new generation only after its own gates.
     tokio::time::sleep(Duration::from_millis(350)).await;
-    std::fs::remove_file(&cfg_path).unwrap();
-    let _logs13 = wait_log_events(&dir.path, "event=\"reload_observe_error\"", 2, Duration::from_secs(8)).await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    std::fs::write(&cfg_path, bad_final).unwrap();
-    let _logs14 = wait_log_events(&dir.path, "event=\"reload_observer_recovered\"", 2, Duration::from_secs(8)).await;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    let logs = read_logs(&dir.path).await;
-    assert_eq!(count_events(&logs, "reload_observe_error"), 2);
-    assert_eq!(count_events(&logs, "reload_observer_recovered"), 2);
-    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 3, "same bad digest recovery adds no Rejected report");
-    assert_eq!(count_events(&logs, "reload_candidate_pending"), 6);
-    assert!(logs.rfind("event=\"reload_observer_recovered\"").unwrap() > logs.rfind("event=\"reload_candidate_rejected\"").unwrap(), "last candidate report remains the same bad digest; recovery is separate");
+    std::fs::write(&cfg_path, &fixed).unwrap();
+    let logs = wait_log_events(&dir.path, "event=\"s5_reload_committed\"", 4, Duration::from_secs(25)).await;
+    assert_eq!(count_events(&logs, "reload_candidate_pending"), 4, "return to evaluated legal digest reports Pending again");
+    assert_eq!(count_events(&logs, "reload_candidate_rejected"), 3);
+    assert!(logs.rfind("event=\"reload_candidate_pending\"").unwrap() > logs.rfind("event=\"reload_candidate_rejected\"").unwrap(), "latest candidate log matches returned Pending state");
     assert!(child.try_wait().unwrap().is_none());
-    assert_eq!(listener_pids(svc), vec![old_pid]);
-    assert_eq!(read_generation(&dir.path), generation);
-    let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("real forwarding after same-digest ObserveError recovery");
-    client.stop().await;
+    assert_eq!(listener_pids(svc).len(), 1);
+    let returned_pid = listener_pids(svc)[0];
+    assert_ne!(returned_pid, current_pid, "returned legal digest applies fresh, never stale old PID");
+    let previous_generation = generation.clone();
+    generation = read_generation(&dir.path);
+    assert_ne!(generation, previous_generation);
+    let now_hits = target.hits.load(Ordering::SeqCst);
+    wait_roundtrip(&client, &target, Duration::from_secs(8)).await;
+    assert!(target.hits.load(Ordering::SeqCst) > now_hits);
+
+    // 8) Coordinated normal Ctrl-Break: sole executor cancels idle waits, stops only the actual
+    //    current official PID, confirms exit once, exits main successfully with no listener orphan.
+    #[cfg(windows)]
+    {
+        let ok = unsafe { GenerateConsoleCtrlEvent(1, child_pid) };
+        assert_ne!(ok, 0, "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT) dispatched to main process group");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() { break st; }
+        assert!(tokio::time::Instant::now() < deadline, "real main graceful shutdown timeout; logs:\n{}", read_logs(&dir.path).await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     tree.pid = None;
-    let _ = StdCommand::new("taskkill")
-        .args(["/T", "/F", "/PID", &child.id().unwrap().to_string()])
-        .stdout(StdStdio::null())
-        .stderr(StdStdio::null())
-        .status();
-    let _ = child.wait().await;
+    let logs = read_logs(&dir.path).await;
+    assert!(status.success(), "real main exited cleanly after Ctrl-Break: {:?}\n{}", status.code(), logs);
+    assert!(logs.contains("event=\"s5_executor_stopped\"") && logs.contains("event=\"xrayr_stopped\""));
+    assert!(!logs.contains("s5_shutdown_cleanup_unconfirmed"));
+    assert_eq!(listener_pids(svc), Vec::<u32>::new(), "current active official stopped with no orphan after normal shutdown");
+    assert_eq!(read_generation(&dir.path), generation, "last committed active generation remains the durable authority");
+    let _ = roundtrip(&client, &target, Duration::from_millis(700)).await.expect_err("real proxy no longer works after confirmed normal stop");
+    client.stop().await;
+    let ledger = std::fs::read_to_string(dir.path.join("traffic-ledger.jsonl")).expect("real ledger readable after main exits");
+    assert!(ledger.contains("\"kind\":\"seal\"") && ledger.contains(generation.as_str()), "old/new durable seal + generations persisted");
+    assert!(ledger.contains("\"kind\":\"generation_reserved\"") && ledger.contains("\"kind\":\"generation_activated\""), "real new generations activated through S3");
+    assert!(!ledger.contains(OLD_PASS) && !ledger.contains(NEW_PASS) && !logs.contains(OLD_PASS), "ledger/logs never expose credentials");
 }

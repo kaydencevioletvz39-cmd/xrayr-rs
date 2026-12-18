@@ -9,7 +9,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 use xrayr::config::PanelConfig;
-use xrayr::reload::{read_config_sample, ConfigReloadTracker};
+use xrayr::reload::read_config_sample;
 use xrayr::runtime::App;
 use xrayr::service::traffic::{traffic_disposition_json, traffic_status_json, DispositionRequest};
 
@@ -230,22 +230,22 @@ async fn run_app(cli_config: Option<String>, xray_opt: Option<String>, log_handl
     let tracker_clock = tokio::time::Instant::now();
     let initial_text = read_initial_config_text(&config_path)?;
     let config = PanelConfig::from_yaml_str(&initial_text, &config_path).map_err(|e| e.to_string())?;
-    let mut tracker = ConfigReloadTracker::new(initial_text.as_bytes(), &config_path);
+    let initial_bytes = initial_text.as_bytes().to_vec();
     drop(initial_text);
     apply_log_level(log_handle, &config);
-    let app = App::start(config, xray_bin.clone()).await?;
-    tracing::warn!(
-        event = "automatic_reload_unavailable",
-        stage = "S2_content_tracking",
-        reason = "automatic_apply_not_enabled_in_S2",
-        applied_digest = %tracker.status().applied_digest,
-        "S2 safety state: automatic application is still unavailable. Stable changed files are observed by SHA-256 content only as Pending or Rejected; node changes stay Deferred. Effective config/users and running xray stay unchanged; restart xrayr to apply edits."
+    let app = App::start_with_reload(config, xray_bin.clone(), &initial_bytes, &config_path).await?;
+    let applied_digest = app.reload_tracker_status().map(|s| s.applied_digest).unwrap_or_default();
+    tracing::info!(
+        event = "s5_file_reload_enabled",
+        stage = "S5",
+        applied_file_digest = %applied_digest,
+        "S5 complete file-config loop enabled: stable legal changes use S2 content digest/debounce, S3 durable seal/generation authority, S4 official candidate/rollback primitives, and atomic ActivePlane commit. Node-only panel changes remain Deferred."
     );
     // Unconditional first post-start observation. A file changed while App::start was running is
     // compared against the pre-start loaded digest, never adopted as the new baseline.
     let now_ms = tracker_clock.elapsed().as_millis() as u64;
     let post_start = read_config_sample(&config_path);
-    tracker.observe(now_ms, post_start);
+    app.observe_reload_sample(now_ms, post_start);
 
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -264,15 +264,24 @@ async fn run_app(cli_config: Option<String>, xray_opt: Option<String>, log_handl
                         report.pid
                     ));
                 }
+                if let Some(st) = app.s5_status() {
+                    if st.unconfirmed || st.p0_2_unresolved {
+                        return Err(format!(
+                            "reload shutdown retained unconfirmed facts: state={} reason={}",
+                            st.state.as_str(),
+                            st.reason_code
+                        ));
+                    }
+                }
                 return Ok(());
             }
             _ = ticker.tick() => {
-                // Every tick reads the real complete bytes and hashes them. mtime/size/identity are
-                // never a shortcut. This tracker only records Pending/Rejected/ObserveError; it
-                // cannot stop/start xray, seal/dispatch/collect, or mutate effective state.
+                // Every tick reads the real complete bytes; the sole S5 executor's S2 tracker
+                // hashes/debounces them. This main loop is only an input source and shutdown
+                // intent sender; it never stops/starts/seals/spawns directly.
                 let now_ms = tracker_clock.elapsed().as_millis() as u64;
                 let sample = read_config_sample(&config_path);
-                tracker.observe(now_ms, sample);
+                app.observe_reload_sample(now_ms, sample);
             }
         }
     }

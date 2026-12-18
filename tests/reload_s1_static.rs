@@ -17,17 +17,24 @@ fn s1_only_reload_executor_can_reach_raw_xray_lifecycle() {
     assert!(!controller.contains("app.reload_with_node_change"), "controller may not directly restart xray");
     assert!(controller.contains("app.reload.defer_node_change"), "node desire must be a deferred report");
 
-    // Main only observes mtime and reports; only one initial App::start remains.
-    assert_eq!(main.matches("App::start(").count(), 1, "only the initial App::start may remain in main");
+    // S5-enabled production main (user-approved same-source contract update): main is still only
+    // an input source and shutdown-intent sender. Its one startup entry now also hands the exact
+    // initial bytes/path to the sole executor's S5 loop; there is no second App construction and
+    // no raw tracker/process operation in main.
+    assert_eq!(main.matches("App::start_with_reload(").count(), 1, "exactly one production startup entry with the complete S5 loop");
+    assert_eq!(main.matches("App::start(").count(), 0, "old disabled-trigger startup must not remain in production main");
+    assert!(!main.contains("App::start(new_config"), "main must not rebuild App on edits");
     assert_eq!(main.matches("PanelConfig::load(").count(), 0, "S2 must parse the captured stable bytes, not load a second time");
     assert_eq!(main.matches("PanelConfig::from_yaml_str(").count(), 1, "main parses exactly one initial captured text");
     assert!(main.contains("read_initial_config_text(&config_path)?"), "initial bytes must come from a bounded stable same-sample read");
-    assert!(main.contains("ConfigReloadTracker::new(initial_text.as_bytes()"), "loaded digest must be the exact parsed bytes");
+    assert!(main.contains("let initial_bytes = initial_text.as_bytes().to_vec();"), "loaded digest must be captured from the exact parsed bytes before text is dropped");
+    assert!(main.contains("App::start_with_reload(config, xray_bin.clone(), &initial_bytes, &config_path)"), "sole S5 startup receives that exact captured byte identity");
     assert!(!main.contains("app.shutdown"), "main must not use the old direct stop path");
-    assert!(!main.contains("App::start(new_config"), "main must not rebuild App on edits");
     assert!(main.contains("app.request_shutdown().await"), "Ctrl-C must submit intent to the executor");
-    assert!(main.contains("ConfigReloadTracker::new"), "S2 file baseline must be the parsed configured bytes");
-    assert!(main.contains("tracker.observe(now_ms,"), "production ticker must feed the pure S2 tracker");
+    assert!(main.contains("app.observe_reload_sample(now_ms,"), "production ticker must feed S5 executor input boundary");
+    assert!(reload.contains("ConfigReloadTracker::new(initial_bytes"), "S5 executor owns the S2 file baseline of the parsed configured bytes");
+    assert!(!main.contains("ConfigReloadTracker::new"), "main must not own a second tracker or apply path");
+    assert!(main.contains("app.s5_status()"), "main reports S5 unconfirmed facts with nonzero exit");
     assert!(!main.contains("defer_file_change"), "old S1 file Deferred must be replaced by S2 Pending/Rejected/ObserveError");
     assert!(main.contains("read_config_sample"), "S2 must read real content, never stop at mtime hints");
 

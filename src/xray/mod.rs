@@ -159,14 +159,12 @@ impl XrayInstance {
 
     /// S4 only: spawn a fresh token-owned candidate without the legacy API wait. Readiness,
     /// activation, P0-1 and cleanup are performed explicitly by the S4 transaction primitives.
-    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn s4_spawn_with_token(&mut self, token: &LifecycleToken, config: &serde_json::Value) -> Result<u32, String> {
         self.spawn_managed(token, config)
     }
 
     /// S4 read-only exit observation: never signals/kills or reaps into a new action.
     /// `Ok(None)` means still running; `Ok(Some(code))` means already exited; Err is unknown.
-    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn s4_poll_exit(&mut self) -> Result<Option<Option<i32>>, ()> {
         let Some(child) = self.child.as_mut() else {
             return Ok(Some(None));
