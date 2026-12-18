@@ -351,6 +351,16 @@ impl App {
         Ok(())
     }
 
+    /// Controller monitor -> sole reload executor desire boundary for a fully validated panel
+    /// node/user snapshot. It never mutates the effective plane/process; it only replaces the
+    /// latest pending node version or cancels it when the panel returned the effective node.
+    pub fn submit_node_desire(&self, key: &str, node: &NodeInfo, users: &[UserInfo]) -> bool {
+        match self.s5.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            Some(h) => h.submit_node_desire(key, node, users),
+            None => false,
+        }
+    }
+
     pub fn xray_client(&self) -> XrayClient {
         self.current_plane().xray_client.clone()
     }

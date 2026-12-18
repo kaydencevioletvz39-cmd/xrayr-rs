@@ -107,8 +107,6 @@ pub struct Controller {
     pub started_at: Instant,
     pub auto_limit: Mutex<AutoLimitState>,
     pub last_cert_check: Mutex<Instant>,
-    /// Reporting-only memo for S1 Deferred node intent. It is never read as effective node state.
-    deferred_node: Mutex<Option<NodeInfo>>,
 }
 
 pub fn node_tag(node: &NodeInfo, config: &ControllerConfig) -> String {
@@ -432,7 +430,6 @@ impl Controller {
             started_at: Instant::now(),
             auto_limit: Mutex::new(AutoLimitState::default()),
             last_cert_check: Mutex::new(Instant::now()),
-            deferred_node: Mutex::new(None),
         })
     }
 
@@ -760,110 +757,148 @@ impl Controller {
             return;
         }
         if app.s5_frozen.load(std::sync::atomic::Ordering::SeqCst) {
+            // Planned maintenance has stopped old sampling. Keep only the pure panel expectation
+            // observation alive so newer node/user desires can supersede an in-flight candidate.
+            self.observe_node_only(app).await;
             return;
         }
-        let _reload_gate = app.reload_gate.read().await;
+        let Ok(_reload_gate) = app.reload_gate.try_read() else {
+            // Writer-held maintenance window: no sampling/effective mutation; pure observation
+            // only. This is how A->B->A or newer users can safely supersede an in-flight B.
+            self.observe_node_only(app).await;
+            return;
+        };
         if app.s5_frozen.load(std::sync::atomic::Ordering::SeqCst) {
+            self.observe_node_only(app).await;
             return;
         }
         let plane = app.current_plane();
         if !plane.captures(self) {
             return; // stale controller task from a retired generation
         }
-        self.node_monitor(app).await;
-        self.user_monitor(app).await;
+        if !self.node_monitor(app).await {
+            self.user_monitor(app).await;
+        }
         self.cert_monitor(app).await;
     }
 
-    async fn node_monitor(self: &Arc<Self>, app: &Arc<App>) {
+    /// Pure expectation observation allowed while the maintenance writer holds the gate or old
+    /// service has been frozen. It never mutates controller node/tag/users/limiter/rules, never
+    /// reconciles against any kernel and never stops/starts a process. It only submits a fully
+    /// validated panel node/user snapshot to the sole executor's serial input boundary.
+    async fn observe_node_only(self: &Arc<Self>, app: &Arc<App>) {
+        let effective_node = self.node();
+        let effective_users = self.current_users();
+        let (observed_node, node_ok) = match self.api.get_node_info().await {
+            Ok(n) if n.port == 0 => (effective_node.clone(), false),
+            Ok(n) => (n, true),
+            Err(e) if e.is_not_modified() => (effective_node.clone(), false),
+            Err(_) => (effective_node.clone(), false),
+        };
+        let (observed_users, users_known) = match self.api.get_user_list().await {
+            Ok(u) => (u, true),
+            Err(e) if e.is_not_modified() => (effective_users.clone(), true),
+            Err(_) => (effective_users.clone(), false),
+        };
+        if node_ok && users_known {
+            let key = crate::service::traffic::target_key(&self.panel_type, &self.client_info.api_host, self.client_info.node_id);
+            if app.submit_node_desire(&key, &observed_node, &observed_users) {
+                tracing::info!(
+                    event = "s6_node_desire_submitted",
+                    stage = "S6",
+                    node_id = self.client_info.node_id,
+                    old_port = effective_node.port,
+                    desired_port = observed_node.port,
+                    desired_type = %observed_node.node_type,
+                    users = observed_users.len(),
+                    observation_only = true,
+                    "validated panel node/user expectation submitted during maintenance without touching effective state"
+                );
+            }
+        }
+    }
+
+    /// Returns true when a validated node-field change is pending in the sole executor. In that
+    /// case the current cycle must skip old-kernel user sampling/reconciliation: the old final
+    /// delta is settled only by S5's sealed-generation final read and retired after commit.
+    async fn node_monitor(self: &Arc<Self>, app: &Arc<App>) -> bool {
         let _guard = app.op_lock.lock().await;
         let plane = app.current_plane();
         if !plane.captures(self) {
-            return;
+            return false;
         }
+        let effective_node = self.node();
+        let effective_users = self.current_users();
 
-        // 1. Node info
-        let old_node = self.node();
-        let (new_node, node_changed) = match self.api.get_node_info().await {
+        // 1. Node info. Only a complete, validated Ok response is a new observation. A zero port,
+        // 304, transport error or bad envelope never fabricates a node desire. 2. User list: only
+        // validated Ok replaces desired users; 304 keeps the known desired set; any error leaves
+        // the known set intact for this observation (no deletion/fabrication).
+        let (observed_node, node_ok) = match self.api.get_node_info().await {
             Ok(n) if n.port == 0 => {
                 tracing::error!("node {} server port must > 0", self.client_info.node_id);
-                (old_node.clone(), false)
+                (effective_node.clone(), false)
             }
             Ok(n) => (n, true),
-            Err(e) if e.is_not_modified() => (old_node.clone(), false),
+            Err(e) if e.is_not_modified() => (effective_node.clone(), false),
             Err(e) => {
-                // Keep the last known-good node info. Do not return: outstanding user operations still need
-                // their periodic retry even while one panel read is failing.
                 tracing::warn!("node {} get node info failed: {}", self.client_info.node_id, e);
-                (old_node.clone(), false)
+                (effective_node.clone(), false)
             }
         };
-
-        // 2. User list. Only a validated Ok payload defines new desire. 304 and any error (including a rejected
-        // bad envelope/incomplete list from the API layer) keep desired/applied/pending exactly as they were,
-        // while reconciliation below still retries work that was already pending from earlier cycles.
-        let (new_users, users_changed) = match self.api.get_user_list().await {
+        let (observed_users, users_known) = match self.api.get_user_list().await {
             Ok(u) => (u, true),
-            Err(e) if e.is_not_modified() => {
-                (self.current_users(), false)
-            }
+            Err(e) if e.is_not_modified() => (effective_users.clone(), true),
             Err(e) => {
                 tracing::warn!("node {} get user list failed: {}", self.client_info.node_id, e);
-                (self.current_users(), false)
+                (effective_users.clone(), false)
             }
         };
-        // 3. S1: a changed node desire is report-only. It must not overwrite effective node/tag/users
-        // or the panel-desired user set, directly restart xray, or be silently lost. Report once per
-        // distinct deferred desire; normal P0-1/P0-2 work continues only when the node is unchanged.
-        if node_changed && old_node != new_node {
-            let newly_reported = {
-                let mut memo = self.deferred_node.lock().unwrap();
-                if memo.as_ref() == Some(&new_node) {
-                    false
-                } else {
-                    *memo = Some(new_node.clone());
-                    true
-                }
-            };
-            if newly_reported {
-                let _report = app.reload.defer_node_change(
-                    self.client_info.node_id,
-                    old_node.port,
-                    new_node.port,
-                    &new_node.node_type,
+
+        // S6: controller only SUBMITS a validated expectation to the sole executor. It never
+        // writes effective node/tag/users, limiter, rules or process state here. If the node
+        // fields equal the effective node, ordinary P0-1 user reconciliation below is unchanged.
+        // If they differ, submission is possible only when users are known (Ok or 304); network
+        // error/bad user envelope neither fabricates nor deletes an expectation.
+        if node_ok && users_known {
+            let key = crate::service::traffic::target_key(&self.panel_type, &self.client_info.api_host, self.client_info.node_id);
+            if app.submit_node_desire(&key, &observed_node, &observed_users) {
+                tracing::info!(
+                    event = "s6_node_desire_submitted",
+                    stage = "S6",
+                    node_id = self.client_info.node_id,
+                    old_port = effective_node.port,
+                    desired_port = observed_node.port,
+                    desired_type = %observed_node.node_type,
+                    users = observed_users.len(),
+                    "validated panel node/user expectation submitted to the sole reload executor; effective state unchanged until atomic commit"
                 );
             }
-            return;
         }
-        if node_changed {
-            // Panel again reports the already-effective node: clear the reporting memo so a later
-            // distinct desire is observable again. No effective state was changed while deferred.
-            *self.deferred_node.lock().unwrap() = None;
+        if node_ok && effective_node != observed_node {
+            // New node fields are pending in the executor. Keep old effective node/tag/users and
+            // normal old service monitoring; do not partially apply users or restart directly.
+            return true;
         }
 
-        // Only a fully validated Ok list (the API layer rejects bad envelopes/items) may replace the
-        // authoritative panel-desired set. 304 and errors keep the previous desired/applied/pending state.
-        // A deferred node-change cycle returned above, so its users are not written either.
-        if users_changed {
-            *self.users.write().unwrap() = new_users.clone();
+        // Only a fully validated Ok list may replace the ordinary same-node desired user set.
+        if users_known {
+            *self.users.write().unwrap_or_else(|p| p.into_inner()) = observed_users.clone();
         }
 
         // 4. Rules (every cycle)
         self.sync_rules(app).await;
 
-        // 5. Reconcile desired users against kernel-confirmed state. This runs every cycle, including
-        // panel 304s and lists identical to the previous snapshot, so pending work is always retried.
+        // 5. Ordinary P0-1 reconciliation for the unchanged effective node.
         let tag = self.current_tag();
         let report = self.reconcile_users(&plane.xray_client).await;
         if !report.newly_applied.is_empty() {
-            // Limiter bookkeeping only follows users the kernel has actually accepted this pass. Removal of
-            // old limiter entries is outside P0-1 and intentionally unchanged.
             if let Err(e) = plane.limiter.update_inbound_limiter(&tag, &report.newly_applied) {
                 tracing::warn!("update limiter failed: {}", e);
             }
         }
         if report.converged {
-            if users_changed || report.added > 0 || report.removed > 0 {
+            if users_known || report.added > 0 || report.removed > 0 {
                 tracing::info!(node_id = self.client_info.node_id, "user sync: {}", report.summary());
             }
         } else {
@@ -876,8 +911,8 @@ impl Controller {
                 report.summary()
             );
         }
+        false
     }
-
     async fn sync_rules(&self, app: &Arc<App>) {
         if self.config.disable_get_rule {
             return;

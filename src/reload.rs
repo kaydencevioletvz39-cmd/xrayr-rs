@@ -2169,7 +2169,7 @@ pub(crate) mod s5_impl {
     use crate::common::rule::RuleManager;
     use crate::config::{ControllerConfig, GlobalDeviceLimitConfig};
     use crate::runtime::{ActivePlane, App, EffectiveControllerView};
-    use crate::service::controller::{node_needs_cert, Controller};
+    use crate::service::controller::{node_needs_cert, node_tag, Controller};
     use crate::service::traffic::{target_key, SampledUser, TerminateReason};
     use crate::xray::config_gen::{build_config, NodeSpec};
     use crate::xray::grpc::StatRead;
@@ -2178,7 +2178,7 @@ pub(crate) mod s5_impl {
         S4ActivateReport, S4CandidateSpec, S4CleanupReport, S4ReadyReport, S4ReserveReport, S4SealReport, S4SpawnReport,
         S4Timings, S4Transaction, S4UserProbe,
     };
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::future::Future;
     use std::pin::Pin;
     #[cfg(any(test, feature = "test-utils"))]
@@ -2251,8 +2251,10 @@ pub(crate) mod s5_impl {
         pub state: S5State,
         pub reason_code: &'static str,
         pub candidate_digest: Option<String>,
+        pub candidate_kind: &'static str,
         pub applied_file_digest: Option<String>,
         pub applied_config_digest: Option<String>,
+        pub applied_node_fingerprint: Option<String>,
         pub generation: Option<String>,
         pub active_generation: Option<String>,
         pub candidate_pid: Option<u32>,
@@ -2276,8 +2278,10 @@ pub(crate) mod s5_impl {
                 state: S5State::Idle,
                 reason_code: "initial",
                 candidate_digest: None,
+                candidate_kind: "none",
                 applied_file_digest: None,
                 applied_config_digest: None,
+                applied_node_fingerprint: None,
                 generation: None,
                 active_generation: None,
                 candidate_pid: None,
@@ -2488,11 +2492,77 @@ pub(crate) mod s5_impl {
         reason: String,
     }
 
+    /// Canonical, non-reversible identity of all effective node fields. `NodeInfo.headers` is a
+    /// HashMap, so it is sorted explicitly; all other fields have deterministic Debug output.
+    pub(crate) fn node_only_fingerprint(node: &NodeInfo) -> String {
+        let mut normalized = node.clone();
+        let sorted: BTreeMap<String, String> = normalized.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        normalized.headers.clear();
+        sha256_digest(format!("{:?}|headers={:?}", normalized, sorted).as_bytes())
+    }
+
+    /// Version identity of a node desire covers every effective node field AND the full effective
+    /// user set. Users are sorted by all visible fields so panel list order alone is not a version.
+    fn node_full_fingerprint(node: &NodeInfo, users: &[UserInfo]) -> String {
+        let nfp = node_only_fingerprint(node);
+        let mut sorted = users.to_vec();
+        sorted.sort_by(|a, b| {
+            (a.uid, &a.email, &a.uuid, &a.passwd, a.port, a.alter_id, &a.method, a.speed_limit, a.device_limit)
+                .cmp(&(b.uid, &b.email, &b.uuid, &b.passwd, b.port, b.alter_id, &b.method, b.speed_limit, b.device_limit))
+        });
+        sha256_digest(format!("node={}|users={:?}", nfp, sorted).as_bytes())
+    }
+
+    #[derive(Clone)]
+    struct NodeDesire {
+        key: String,
+        node_fp: String,
+        fingerprint: String,
+        node: NodeInfo,
+        users: Vec<UserInfo>,
+    }
+
+    #[derive(Clone)]
+    enum Inflight {
+        File(String),
+        Node { version: String, file_digest: String },
+    }
+
     struct InputState {
         tracker: ConfigReloadTracker,
-        inflight: Option<String>,
+        inflight: Option<Inflight>,
         superseded: bool,
         manual: VecDeque<ManualRequest>,
+        applied_file_digest: String,
+        /// key -> canonical fingerprint of the EFFECTIVE committed node for that controller.
+        applied_node: HashMap<String, String>,
+        /// Latest valid panel node desire that differs from the effective committed node.
+        pending_nodes: HashMap<String, NodeDesire>,
+    }
+
+    fn pending_node_combined(state: &InputState) -> Option<String> {
+        if state.pending_nodes.is_empty() {
+            return None;
+        }
+        let mut entries: Vec<(&String, &NodeDesire)> = state.pending_nodes.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let text = entries.iter().map(|(k, d)| format!("{}={}", k, d.fingerprint)).collect::<Vec<_>>().join(";");
+        Some(sha256_digest(text.as_bytes()))
+    }
+
+    fn pending_node_version(state: &InputState, file_digest: &str) -> Option<String> {
+        pending_node_combined(state).map(|fp| format!("node:{}:{}", file_digest, fp))
+    }
+
+    pub(crate) fn initial_applied_nodes(app: &App) -> HashMap<String, String> {
+        app.current_plane()
+            .controllers
+            .iter()
+            .map(|c| {
+                let key = target_key(&c.panel_type, &c.client_info.api_host, c.client_info.node_id);
+                (key, node_only_fingerprint(&c.node()))
+            })
+            .collect()
     }
 
     /// Shared input boundary between the real main ticker/API and the sole executor task. Tracker
@@ -2505,9 +2575,22 @@ pub(crate) mod s5_impl {
     }
 
     impl S5Input {
-        pub(crate) fn new(tracker: ConfigReloadTracker, abort: Arc<AtomicBool>) -> Arc<Self> {
+        pub(crate) fn new(tracker: ConfigReloadTracker, abort: Arc<AtomicBool>, file_digest: String, applied_node: HashMap<String, String>) -> Arc<Self> {
             let (epoch, _) = watch::channel(0u64);
-            Arc::new(Self { state: StdMutex::new(InputState { tracker, inflight: None, superseded: false, manual: VecDeque::new() }), epoch, abort, status: StdMutex::new(S5Status::default()) })
+            Arc::new(Self {
+                state: StdMutex::new(InputState {
+                    tracker,
+                    inflight: None,
+                    superseded: false,
+                    manual: VecDeque::new(),
+                    applied_file_digest: file_digest,
+                    applied_node,
+                    pending_nodes: HashMap::new(),
+                }),
+                epoch,
+                abort,
+                status: StdMutex::new(S5Status::default()),
+            })
         }
 
         pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -2524,10 +2607,21 @@ pub(crate) mod s5_impl {
                 st.tracker.observe(now_ms, sample);
                 if let Some(inflight) = st.inflight.clone() {
                     let ts = st.tracker.status();
-                    let no_longer_same = ts.state == ConfigTrackerState::ObserveError
-                        || ts.observed_digest.as_deref() != Some(inflight.as_str())
-                        || ts.state == ConfigTrackerState::Rejected
-                        || ts.state == ConfigTrackerState::Applied;
+                    let no_longer_same = match inflight {
+                        Inflight::File(d) => {
+                            ts.state == ConfigTrackerState::ObserveError
+                                || ts.observed_digest.as_deref() != Some(d.as_str())
+                                || ts.state == ConfigTrackerState::Rejected
+                                || ts.state == ConfigTrackerState::Applied
+                        }
+                        Inflight::Node { version, file_digest } => {
+                            let file_changed = ts.state == ConfigTrackerState::ObserveError
+                                || ts.observed_digest.as_deref() != Some(file_digest.as_str())
+                                || ts.state == ConfigTrackerState::Rejected;
+                            let node_changed = pending_node_version(&st, &file_digest).as_deref() != Some(version.as_str());
+                            file_changed || node_changed
+                        }
+                    };
                     if no_longer_same {
                         st.superseded = true;
                         self.abort.store(true, Ordering::SeqCst);
@@ -2553,7 +2647,22 @@ pub(crate) mod s5_impl {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             match digest {
                 Some(d) => {
-                    st.inflight = Some(d);
+                    st.inflight = Some(Inflight::File(d));
+                    st.superseded = false;
+                    self.abort.store(false, Ordering::SeqCst);
+                }
+                None => {
+                    st.inflight = None;
+                    st.superseded = false;
+                }
+            }
+        }
+
+        fn set_inflight_node(&self, version: Option<(String, String)>) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            match version {
+                Some((version, file_digest)) => {
+                    st.inflight = Some(Inflight::Node { version, file_digest });
                     st.superseded = false;
                     self.abort.store(false, Ordering::SeqCst);
                 }
@@ -2576,8 +2685,86 @@ pub(crate) mod s5_impl {
             self.state.lock().unwrap_or_else(|p| p.into_inner()).tracker.stable_candidate_bytes()
         }
 
+        fn pending_nodes(&self) -> Vec<NodeDesire> {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut v: Vec<NodeDesire> = st.pending_nodes.values().cloned().collect();
+            v.sort_by(|a, b| a.key.cmp(&b.key));
+            v
+        }
+
+        fn node_request_identity(&self, file_digest: &str) -> Option<(String, String)> {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let combined = pending_node_combined(&st)?;
+            let version = pending_node_version(&st, file_digest)?;
+            Some((combined, version))
+        }
+
+        /// Controller monitor boundary for a fully validated panel node+user snapshot. Only a
+        /// node whose canonical effective fields differ from the committed effective node creates
+        /// a pending node version. Same node with ordinary user edits stays normal P0-1. A valid
+        /// return to the already-effective node cancels an uncommitted desire (A->B->A).
+        pub(crate) fn submit_node_desire(&self, key: &str, node: &NodeInfo, users: &[UserInfo]) -> bool {
+            let nfp = node_only_fingerprint(node);
+            let full = node_full_fingerprint(node, users);
+            let mut changed = false;
+            {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let effective = st.applied_node.get(key).cloned();
+                if effective.as_deref() == Some(nfp.as_str()) {
+                    changed = st.pending_nodes.remove(key).is_some();
+                } else {
+                    let same = st.pending_nodes.get(key).map(|d| d.fingerprint == full).unwrap_or(false);
+                    if !same {
+                        st.pending_nodes.insert(
+                            key.to_string(),
+                            NodeDesire { key: key.to_string(), node_fp: nfp, fingerprint: full, node: node.clone(), users: users.to_vec() },
+                        );
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Some(Inflight::Node { version, file_digest }) = st.inflight.clone() {
+                        if pending_node_version(&st, &file_digest).as_deref() != Some(version.as_str()) {
+                            st.superseded = true;
+                            self.abort.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+            if changed {
+                self.bump();
+            }
+            changed
+        }
+
+        /// Record the committed effective nodes for all controllers. A newer pending observation
+        /// that arrived during commit remains pending for the next serial version.
+        fn mark_node_committed(&self, templates: &[ControllerTemplate]) {
+            let mut changed = false;
+            {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                for t in templates {
+                    let nfp = node_only_fingerprint(&t.node);
+                    st.applied_node.insert(t.key.clone(), nfp.clone());
+                    if let Some(p) = st.pending_nodes.get(&t.key) {
+                        if p.node_fp == nfp && p.fingerprint == node_full_fingerprint(&t.node, &t.users) {
+                            st.pending_nodes.remove(&t.key);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                self.bump();
+            }
+        }
+
         fn mark_applied(&self, digest: &str) {
-            self.state.lock().unwrap_or_else(|p| p.into_inner()).tracker.mark_applied(digest);
+            {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.tracker.mark_applied(digest);
+                st.applied_file_digest = digest.to_string();
+            }
             self.bump();
         }
 
@@ -2620,6 +2807,9 @@ pub(crate) mod s5_impl {
         pub(crate) fn tracker_status(&self) -> ConfigTrackerStatus {
             self.input.tracker_status()
         }
+        pub(crate) fn submit_node_desire(&self, key: &str, node: &NodeInfo, users: &[UserInfo]) -> bool {
+            self.input.submit_node_desire(key, node, users)
+        }
         pub(crate) fn status(&self) -> S5Status {
             self.input.status_snapshot()
         }
@@ -2640,6 +2830,7 @@ pub(crate) mod s5_impl {
 
     #[derive(Clone)]
     struct ControllerTemplate {
+        key: String,
         panel_type: String,
         api: Arc<dyn Api>,
         config: ControllerConfig,
@@ -2651,6 +2842,7 @@ pub(crate) mod s5_impl {
     impl ControllerTemplate {
         fn capture(c: &Controller) -> Self {
             Self {
+                key: target_key(&c.panel_type, &c.client_info.api_host, c.client_info.node_id),
                 panel_type: c.panel_type.clone(),
                 api: c.api.clone(),
                 config: c.config.clone(),
@@ -2726,6 +2918,7 @@ pub(crate) mod s5_impl {
     #[derive(Clone)]
     struct BaselineRuntime {
         file_digest: String,
+        raw_file_bytes: Vec<u8>,
         xray_bytes: Vec<u8>,
         access_log: String,
         controllers: Vec<ControllerTemplate>,
@@ -2746,8 +2939,39 @@ pub(crate) mod s5_impl {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CandidateKind {
+        File,
+        Node,
+    }
+
+    impl CandidateKind {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::File => "file",
+                Self::Node => "node",
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct CandidateRequest {
+        /// Version identity used in the per-version retry ledger. File-only versions are the raw
+        /// file SHA-256; node versions are `node:<raw-file-digest>:<combined-node-fingerprint>`.
+        version: String,
+        kind: CandidateKind,
+        raw_file_digest: String,
+        raw_file_bytes: Vec<u8>,
+        node_overrides: Vec<NodeDesire>,
+        combined_node_fingerprint: Option<String>,
+    }
+
     struct PreparedCandidate {
         digest: String,
+        kind: CandidateKind,
+        raw_file_digest: String,
+        raw_file_bytes: Vec<u8>,
+        combined_node_fingerprint: Option<String>,
         xray_config: Value,
         xray_bin: PathBuf,
         work_dir: PathBuf,
@@ -2896,8 +3120,9 @@ pub(crate) mod s5_impl {
             abort: Arc<AtomicBool>,
             shutdown: watch::Receiver<bool>,
             config: S5RuntimeConfig,
-            raw_file_digest: String,
+            raw_file_bytes: Vec<u8>,
         ) -> Self {
+            let raw_file_digest = sha256_digest(&raw_file_bytes);
             let (bytes, xray_digest) = {
                 let inner = reload.inner.lock().await;
                 (inner.last_good.bytes.clone(), inner.last_good.digest.clone())
@@ -2919,13 +3144,14 @@ pub(crate) mod s5_impl {
             let limiter = LimiterTemplate::from_controllers(&plane.controllers);
             let controllers = plane.controllers.iter().map(|c| ControllerTemplate::capture(c)).collect();
             let access_log = plane.access_log.clone();
-            let baseline = BaselineRuntime { file_digest: raw_file_digest.clone(), xray_bytes: bytes, access_log, controllers, limiter, rule_lists, fallback_rules };
+            let baseline = BaselineRuntime { file_digest: raw_file_digest.clone(), raw_file_bytes, xray_bytes: bytes, access_log, controllers, limiter, rule_lists, fallback_rules };
             let timings = config.timings;
             let mut status = S5Status::default();
             status.applied_file_digest = Some(raw_file_digest);
             status.applied_config_digest = Some(xray_digest);
             status.generation = Some(plane.generation.clone());
             status.active_generation = Some(plane.generation.clone());
+            status.applied_node_fingerprint = plane.controllers.first().map(|c| node_only_fingerprint(&c.node()));
             status.active_pid = plane.pid;
             let clock = clock_arc_matches_manual(&config.clock);
             Self {
@@ -2971,8 +3197,10 @@ pub(crate) mod s5_impl {
                     state = state.as_str(),
                     reason = reason,
                     candidate_digest = ?self.status.candidate_digest,
+                    candidate_kind = self.status.candidate_kind,
                     applied_file_digest = ?self.status.applied_file_digest,
                     applied_config_digest = ?self.status.applied_config_digest,
+                    applied_node_fingerprint = ?self.status.applied_node_fingerprint,
                     generation = ?self.status.generation,
                     candidate_pid = ?self.status.candidate_pid,
                     active_pid = ?self.status.active_pid,
@@ -2995,8 +3223,10 @@ pub(crate) mod s5_impl {
                     state = state.as_str(),
                     reason = reason,
                     candidate_digest = ?self.status.candidate_digest,
+                    candidate_kind = self.status.candidate_kind,
                     applied_file_digest = ?self.status.applied_file_digest,
                     applied_config_digest = ?self.status.applied_config_digest,
+                    applied_node_fingerprint = ?self.status.applied_node_fingerprint,
                     generation = ?self.status.generation,
                     candidate_pid = ?self.status.candidate_pid,
                     active_pid = ?self.status.active_pid,
@@ -3095,21 +3325,14 @@ pub(crate) mod s5_impl {
             self.emit(state, reason_code);
         }
 
-        fn observed_digest_changed(&self, expected: &str) -> bool {
-            let ts = self.input.track_snapshot();
-            ts.state == ConfigTrackerState::ObserveError || ts.observed_digest.as_deref() != Some(expected)
-        }
-
         fn latest_desired(&self) -> Option<String> {
-            let ts = self.input.track_snapshot();
-            if ts.state == ConfigTrackerState::Pending {
-                if let Some(d) = ts.candidate_digest.as_ref() {
-                    if self.versions.get(d).and_then(|v| v.terminal).is_none() {
-                        return Some(d.clone());
-                    }
+            if let Some(r) = self.resolve_request() {
+                if self.versions.get(&r.version).and_then(|v| v.terminal).is_none() {
+                    return Some(r.version);
                 }
                 return None;
             }
+            let ts = self.input.track_snapshot();
             if ts.state == ConfigTrackerState::Applied && ts.applied_digest == self.baseline.file_digest {
                 return Some(self.baseline.file_digest.clone());
             }
@@ -3121,13 +3344,10 @@ pub(crate) mod s5_impl {
             if reqs.is_empty() {
                 return;
             }
-            let ts = self.input.track_snapshot();
             for req in reqs {
-                let eligible = ts.state == ConfigTrackerState::Pending
-                    && ts.candidate_digest.is_some()
-                    && !self.halted_unconfirmed;
-                if eligible {
-                    let d = ts.candidate_digest.clone().unwrap_or_default();
+                let current = self.resolve_request();
+                if let Some(current) = current.filter(|_| !self.halted_unconfirmed) {
+                    let d = current.version;
                     self.versions.remove(&d);
                     self.status.manual_required = false;
                     self.status.attempts = 0;
@@ -3141,6 +3361,7 @@ pub(crate) mod s5_impl {
                         "explicit audited human retry reset this version's automatic attempts and isolation"
                     );
                     self.set_candidate_status(&d);
+                    self.status.candidate_kind = current.kind.as_str();
                     self.emit(S5State::Manual, "manual_retry_accepted");
                 } else {
                     tracing::warn!(
@@ -3180,43 +3401,8 @@ pub(crate) mod s5_impl {
                     }
                     continue;
                 }
-                let plane_pid = self.app.upgrade().map(|a| a.current_plane().pid).flatten();
-                let _ = plane_pid;
-                let desired = self.input.stable();
-                let desired_digest = desired.as_ref().map(|(d, _)| d.clone());
-                if self.tx.is_some() {
-                    // The previously serving baseline was already stopped. A new fingerprint may be
-                    // tried directly; a terminal failed version waits without touching ports.
-                    match self.latest_desired() {
-                        Some(d) => {
-                            self.set_candidate_status(&d);
-                            match self.run_detached(d).await {
-                                VersionOutcome::ContinueDetached => continue,
-                                VersionOutcome::Committed => continue,
-                                VersionOutcome::Exhausted => {
-                                    if self.wait_for_change().await == WaitResult::Cancelled {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                VersionOutcome::Shutdown => break,
-                                _ => continue,
-                            }
-                        }
-                        None => {
-                            let ts = self.input.track_snapshot();
-                            if ts.state == ConfigTrackerState::Stabilizing || ts.state == ConfigTrackerState::ObserveError {
-                                let reason = if ts.state == ConfigTrackerState::ObserveError { "file_observe_error_waiting" } else { "file_stabilizing_waiting" };
-                                self.note(S5State::Pending, reason);
-                            }
-                            if self.wait_for_change().await == WaitResult::Cancelled {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                let Some(digest) = desired_digest else {
+                let request = self.resolve_request();
+                let Some(request) = request else {
                     let ts = self.input.track_snapshot();
                     match ts.state {
                         ConfigTrackerState::Stabilizing => self.note(S5State::Pending, "debouncing_stable_candidate"),
@@ -3229,19 +3415,14 @@ pub(crate) mod s5_impl {
                     }
                     continue;
                 };
+                let digest = request.version.clone();
                 self.set_candidate_status(&digest);
-                if digest == self.baseline.file_digest {
-                    self.note(S5State::Idle, "latest_matches_live_applied");
-                    if self.wait_for_change().await == WaitResult::Cancelled {
-                        break;
-                    }
-                    continue;
-                }
+                self.status.candidate_kind = request.kind.as_str();
                 if let Some(kind) = self.versions.get(&digest).and_then(|v| v.terminal) {
                     if self.status.state == S5State::RecoveredLastGood && kind == TerminalKind::QuarantinedAfterRollback {
-                        // Keep the recovered-last-good fact visible. The failed digest remains
-                        // quarantined (failed_version_quarantined=true) and cannot retake ports;
-                        // a new fingerprint or manual retry starts the next transaction.
+                        // Keep recovered-last-good visible; the same failed node/file version is
+                        // quarantined and cannot automatically retake ports. A different valid
+                        // fingerprint or audited manual retry starts the next transaction.
                         if self.wait_for_change().await == WaitResult::Cancelled {
                             break;
                         }
@@ -3266,18 +3447,37 @@ pub(crate) mod s5_impl {
                     self.cooldown_until = None;
                     self.status.next_retry_ms = None;
                 }
-                match self.process_with_old(&digest).await {
+                let outcome = if self.tx.is_some() {
+                    // The previously serving baseline was already stopped. A new fingerprint may be
+                    // tried directly; a terminal failed version was handled above.
+                    match self.run_detached(digest.clone()).await {
+                        VersionOutcome::Exhausted => {
+                            if self.wait_for_change().await == WaitResult::Cancelled {
+                                break;
+                            }
+                            continue;
+                        }
+                        VersionOutcome::Shutdown => break,
+                        other => other,
+                    }
+                } else {
+                    self.process_with_old(&digest).await
+                };
+                match outcome {
                     VersionOutcome::Shutdown => break,
+                    VersionOutcome::HaltedUnconfirmed => {
+                        if self.wait_for_change().await == WaitResult::Cancelled {
+                            break;
+                        }
+                    }
                     VersionOutcome::OldPreserved { code } => {
                         let _safe_reason_code = code;
-                        continue;
                     }
-                    _ => continue,
+                    _ => {}
                 }
             }
             self.final_shutdown().await;
         }
-
         fn show_terminal(&mut self, digest: &str, kind: TerminalKind) {
             let (state, reason, manual) = terminal_state(kind);
             self.status.candidate_digest = Some(digest.to_string());
@@ -3297,12 +3497,69 @@ pub(crate) mod s5_impl {
             self.hooks.clone()
         }
 
+        /// Resolve the single latest serial input for the one executor. A file change is only a
+        /// candidate once S2's stable legal bytes exist. A node desire is combined with those bytes
+        /// (or with the immutable applied raw file bytes when no file change is pending). Raw file
+        /// writes still inside their quiet window or read errors never let an old-version node
+        /// candidate commit.
+        fn resolve_request(&self) -> Option<CandidateRequest> {
+            let ts = self.input.track_snapshot();
+            let pending_nodes = self.input.pending_nodes();
+            match ts.state {
+                ConfigTrackerState::Stabilizing | ConfigTrackerState::ObserveError | ConfigTrackerState::Rejected => None,
+                ConfigTrackerState::Pending => {
+                    let (file_digest, raw_bytes) = self.input.stable()?;
+                    if pending_nodes.is_empty() {
+                        if file_digest == self.baseline.file_digest {
+                            return None;
+                        }
+                        Some(CandidateRequest {
+                            version: file_digest.clone(),
+                            kind: CandidateKind::File,
+                            raw_file_digest: file_digest,
+                            raw_file_bytes: raw_bytes,
+                            node_overrides: Vec::new(),
+                            combined_node_fingerprint: None,
+                        })
+                    } else {
+                        let (combined, version) = self.input.node_request_identity(&file_digest)?;
+                        Some(CandidateRequest {
+                            version,
+                            kind: CandidateKind::Node,
+                            raw_file_digest: file_digest,
+                            raw_file_bytes: raw_bytes,
+                            node_overrides: pending_nodes,
+                            combined_node_fingerprint: Some(combined),
+                        })
+                    }
+                }
+                ConfigTrackerState::Applied => {
+                    if pending_nodes.is_empty() {
+                        return None;
+                    }
+                    let file_digest = self.baseline.file_digest.clone();
+                    let (combined, version) = self.input.node_request_identity(&file_digest)?;
+                    Some(CandidateRequest {
+                        version,
+                        kind: CandidateKind::Node,
+                        raw_file_digest: file_digest,
+                        raw_file_bytes: self.baseline.raw_file_bytes.clone(),
+                        node_overrides: pending_nodes,
+                        combined_node_fingerprint: Some(combined),
+                    })
+                }
+            }
+        }
+
         async fn prepare_candidate_from_bytes(
             app: &Arc<App>,
-            bytes: &[u8],
-            digest: String,
+            request: &CandidateRequest,
             seq: u64,
+            baseline_for_node: Option<&BaselineRuntime>,
         ) -> PrepareResult {
+            let bytes = &request.raw_file_bytes;
+            let digest = request.version.clone();
+            let node_mode = request.kind == CandidateKind::Node && !request.node_overrides.is_empty();
             let config_path = app.config_dir.join("config.yml");
             let text = match std::str::from_utf8(bytes) {
                 Ok(t) => t,
@@ -3314,18 +3571,39 @@ pub(crate) mod s5_impl {
                 Err(ConfigError::Io(_, _)) => return PrepareResult::Permanent("config_io_invalid"),
                 Err(ConfigError::Invalid(_)) => return PrepareResult::Permanent("config_invalid"),
             };
-            let mut controllers: Vec<Arc<Controller>> = Vec::new();
-            for node_cfg in &panel.nodes {
-                let api = match build_api(&node_cfg.panel_type, node_cfg.api_config.clone()) {
-                    Ok(a) => a,
-                    Err(_) => return PrepareResult::Permanent("unsupported_panel_type"),
-                };
-                let ctrl = Controller::new(node_cfg.panel_type.clone(), api, node_cfg.controller_config.clone());
-                if ctrl.initialize().await.is_err() {
-                    return PrepareResult::Transient("candidate_controller_init_failed");
+            let controllers: Vec<Arc<Controller>> = if node_mode {
+                let Some(base) = baseline_for_node else { return PrepareResult::Permanent("node_baseline_unavailable") };
+                let mut templates = base.controllers.clone();
+                for d in &request.node_overrides {
+                    let Some(t) = templates.iter_mut().find(|t| t.key == d.key) else {
+                        return PrepareResult::Permanent("node_desire_unknown_controller");
+                    };
+                    if d.node.node_type.trim().is_empty()
+                        || d.node.cypher_method.trim().is_empty()
+                        || d.node.cypher_method.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        return PrepareResult::Permanent("node_cipher_method_invalid");
+                    }
+                    t.node = d.node.clone();
+                    t.tag = node_tag(&d.node, &t.config);
+                    t.users = d.users.clone();
                 }
-                controllers.push(ctrl);
-            }
+                templates.iter().map(ControllerTemplate::fresh_controller).collect()
+            } else {
+                let mut out: Vec<Arc<Controller>> = Vec::new();
+                for node_cfg in &panel.nodes {
+                    let api = match build_api(&node_cfg.panel_type, node_cfg.api_config.clone()) {
+                        Ok(a) => a,
+                        Err(_) => return PrepareResult::Permanent("unsupported_panel_type"),
+                    };
+                    let ctrl = Controller::new(node_cfg.panel_type.clone(), api, node_cfg.controller_config.clone());
+                    if ctrl.initialize().await.is_err() {
+                        return PrepareResult::Transient("candidate_controller_init_failed");
+                    }
+                    out.push(ctrl);
+                }
+                out
+            };
             let mut specs: Vec<NodeSpec> = Vec::new();
             for ctrl in &controllers {
                 let node = ctrl.node();
@@ -3360,19 +3638,24 @@ pub(crate) mod s5_impl {
                     }
                 }
             }
-            let mut rule_lists: Vec<(String, Vec<DetectRule>)> = Vec::new();
-            for ctrl in &controllers {
-                if ctrl.config.disable_get_rule {
-                    continue;
-                }
-                match ctrl.api.get_node_rule().await {
-                    Ok(list) if !list.is_empty() => rule_lists.push((ctrl.current_tag(), list)),
-                    Ok(_) => {}
-                    Err(_) => {
-                        tracing::warn!(event = "s5_rules_prepare_unavailable", stage = "S5", reason = "panel_rule_fetch_failed", "rule list could not be prepared for candidate; startup-compatible empty rules retained");
+            let mut rule_lists: Vec<(String, Vec<DetectRule>)> = if node_mode {
+                baseline_for_node.map(|b| b.rule_lists.clone()).unwrap_or_default()
+            } else {
+                let mut lists: Vec<(String, Vec<DetectRule>)> = Vec::new();
+                for ctrl in &controllers {
+                    if ctrl.config.disable_get_rule {
+                        continue;
+                    }
+                    match ctrl.api.get_node_rule().await {
+                        Ok(list) if !list.is_empty() => lists.push((ctrl.current_tag(), list)),
+                        Ok(_) => {}
+                        Err(_) => {
+                            tracing::warn!(event = "s5_rules_prepare_unavailable", stage = "S5", reason = "panel_rule_fetch_failed", "rule list could not be prepared for candidate; startup-compatible empty rules retained");
+                        }
                     }
                 }
-            }
+                lists
+            };
             let limiter = LimiterTemplate::from_controllers(&controllers);
             let mut probes = Vec::new();
             for (idx, ctrl) in controllers.iter().enumerate() {
@@ -3388,12 +3671,16 @@ pub(crate) mod s5_impl {
                 let _ = idx;
                 probes.push(probe);
             }
-            let work_dir = app.config_dir.join(".xrayr-reload").join(format!("candidate-{}-{}", std::process::id(), seq));
+            let work_dir = app.config_dir.join(".xrayr-reload").join(format!("candidate-{}{}-{}", if node_mode { "node-" } else { "" }, std::process::id(), seq));
             if std::fs::create_dir_all(work_dir.join("runtime")).is_err() {
                 return PrepareResult::Transient("candidate_staging_dir_failed");
             }
             PrepareResult::Ready(PreparedCandidate {
                 digest,
+                kind: request.kind,
+                raw_file_digest: request.raw_file_digest.clone(),
+                raw_file_bytes: request.raw_file_bytes.clone(),
+                combined_node_fingerprint: request.combined_node_fingerprint.clone(),
                 xray_config,
                 xray_bin: app.xray_bin.clone(),
                 work_dir,
@@ -3514,7 +3801,7 @@ pub(crate) mod s5_impl {
                 WaitResult::Expired => Ok(()),
                 WaitResult::Cancelled => Err(VersionOutcome::Shutdown),
                 WaitResult::Input => {
-                    if self.input.stable().map(|(d, _)| d).as_deref() != Some(digest) {
+                    if self.resolve_request().map(|r| r.version).as_deref() != Some(digest) {
                         Err(VersionOutcome::OldPreserved { code: "superseded_during_backoff" })
                     } else {
                         Ok(())
@@ -3529,19 +3816,20 @@ pub(crate) mod s5_impl {
                 if self.shutdown_requested() {
                     return VersionOutcome::Shutdown;
                 }
-                let Some((stable_d, bytes)) = self.input.stable() else {
+                let Some(request) = self.resolve_request() else {
                     return VersionOutcome::OldPreserved { code: "candidate_no_longer_stable" };
                 };
-                if stable_d != d {
+                if request.version != d {
                     return VersionOutcome::OldPreserved { code: "superseded_before_prepare" };
                 }
                 let Some(app) = self.app.upgrade() else { return VersionOutcome::Shutdown };
                 self.set_candidate_status(&d);
+                self.status.candidate_kind = request.kind.as_str();
                 self.status.failed_version_quarantined = false;
                 self.emit(S5State::Preparing, "preparing_candidate_immutably");
                 let seq = self.seq;
                 self.seq = self.seq.wrapping_add(1);
-                let prep = Self::prepare_candidate_from_bytes(&app, &bytes, d.clone(), seq).await;
+                let prep = Self::prepare_candidate_from_bytes(&app, &request, seq, Some(&self.baseline)).await;
                 if self.shutdown_requested() {
                     return VersionOutcome::Shutdown;
                 }
@@ -3562,7 +3850,7 @@ pub(crate) mod s5_impl {
                     }
                     PrepareResult::Ready(p) => p,
                 };
-                if self.input.stable().map(|(x, _)| x).as_deref() != Some(d.as_str()) {
+                if self.resolve_request().map(|r| r.version).as_deref() != Some(d.as_str()) {
                     return VersionOutcome::OldPreserved { code: "superseded_before_stop_gate" };
                 }
                 let gate = app.reload_gate.write().await;
@@ -3570,7 +3858,7 @@ pub(crate) mod s5_impl {
                     drop(gate);
                     return VersionOutcome::Shutdown;
                 }
-                if self.input.stable().map(|(x, _)| x).as_deref() != Some(d.as_str()) {
+                if self.resolve_request().map(|r| r.version).as_deref() != Some(d.as_str()) {
                     drop(gate);
                     return VersionOutcome::OldPreserved { code: "superseded_at_stop_gate" };
                 }
@@ -3726,7 +4014,7 @@ pub(crate) mod s5_impl {
         }
 
         async fn candidate_attempt(&mut self, app: &Arc<App>, digest: &str, prepared: PreparedCandidate) -> CandidateOutcome {
-            let PreparedCandidate { digest: _pd, xray_config, xray_bin, work_dir, api_port, access_log, mut probes, rule_lists, limiter } = prepared;
+            let PreparedCandidate { digest: _pd, kind, raw_file_digest, raw_file_bytes, combined_node_fingerprint: _combined_node_fingerprint, xray_config, xray_bin, work_dir, api_port, access_log, mut probes, rule_lists, limiter } = prepared;
             let mut spec = S4CandidateSpec {
                 xray_bin,
                 work_dir,
@@ -3930,7 +4218,7 @@ pub(crate) mod s5_impl {
                     // Linearization point: at this instant the stable latest content must still be
                     // exactly the bytes this candidate ran. Inputs arriving after this check are
                     // queued for the next transaction and never retroactively invalidate commit.
-                    let still_latest = self.input.stable().map(|(x, _)| x).as_deref() == Some(digest) && !self.input.superseded();
+                    let still_latest = self.resolve_request().map(|r| r.version).as_deref() == Some(digest) && !self.input.superseded();
                     if !still_latest && !self.shutdown_requested() {
                         let cleanup = match self.tx.as_mut() {
                             Some(tx) => Self::close_candidate(tx, &probes, TerminateReason::OperatorAbort, digest).await,
@@ -3993,9 +4281,12 @@ pub(crate) mod s5_impl {
                     app.publish_active_plane(plane);
                     app.s5_frozen.store(false, Ordering::SeqCst);
                     self.frozen = false;
-                    self.input.mark_applied(digest);
+                    self.input.mark_applied(&raw_file_digest);
+                    self.input.mark_node_committed(&templates);
+                    let effective_node_fp = templates.first().map(|t| node_only_fingerprint(&t.node));
                     self.baseline = BaselineRuntime {
-                        file_digest: digest.to_string(),
+                        file_digest: raw_file_digest.clone(),
+                        raw_file_bytes,
                         xray_bytes: adopted.bytes,
                         access_log: app.access_log.clone(),
                         controllers: templates,
@@ -4005,8 +4296,9 @@ pub(crate) mod s5_impl {
                     };
                     self.versions.clear();
                     self.cooldown_until = Some(self.clock.now().saturating_add(self.timings.cooldown));
-                    self.status.applied_file_digest = Some(digest.to_string());
+                    self.status.applied_file_digest = Some(raw_file_digest.clone());
                     self.status.applied_config_digest = Some(adopted.digest.clone());
+                    self.status.applied_node_fingerprint = effective_node_fp;
                     self.status.generation = Some(adopted.generation.clone());
                     self.status.candidate_pid = Some(adopted.pid);
                     self.status.attempts = 0;
@@ -4014,11 +4306,14 @@ pub(crate) mod s5_impl {
                     self.status.manual_required = false;
                     self.status.next_retry_ms = None;
                     self.emit(S5State::Committed, "new_active_plane_atomically_committed");
-                    tracing::info!(event = "s5_reload_committed", stage = "S5", committed_file_digest = %digest, committed_config_digest = %adopted.digest, generation = %adopted.generation, pid = adopted.pid, "S5 linearization complete: new ActivePlane published; cooldown starts without consuming later inputs");
+                    tracing::info!(event = "s5_reload_committed", stage = "S5", intent = kind.as_str(), committed_version = %digest, committed_file_digest = %raw_file_digest, committed_config_digest = %adopted.digest, generation = %adopted.generation, pid = adopted.pid, "S5 linearization complete: new ActivePlane published; cooldown starts without consuming later inputs");
+                    if kind == CandidateKind::Node {
+                        tracing::info!(event = "s6_node_committed", stage = "S6", intent = "node", committed_version = %digest, generation = %adopted.generation, pid = adopted.pid, "validated node expectation committed atomically with new effective node/tag/users/rules/limiter");
+                    }
                     // Linearization is complete and visible above. Continue the retired sealed
                     // obligations once through the new current-control facade; this never affects
                     // the already committed generation's zero baseline or its commit fact.
-                    Self::dispatch_retired_once(app, digest).await;
+                    Self::dispatch_retired_once(app, &raw_file_digest).await;
                     self.tx = None;
                     return CandidateOutcome::Committed;
                 }
@@ -4101,21 +4396,22 @@ pub(crate) mod s5_impl {
                     };
                 }
                 if prepared.is_none() {
-                    let Some((stable_d, bytes)) = self.input.stable() else {
+                    let Some(request) = self.resolve_request() else {
                         if self.wait_for_change().await == WaitResult::Cancelled {
                             return VersionOutcome::Shutdown;
                         }
                         continue;
                     };
-                    if stable_d != current_digest {
+                    if request.version != current_digest {
                         continue;
                     }
                     self.status.candidate_digest = Some(current_digest.clone());
+                    self.status.candidate_kind = request.kind.as_str();
                     self.status.failed_version_quarantined = false;
                     self.emit(S5State::Preparing, "preparing_latest_candidate_after_old_stopped");
                     let seq = self.seq;
                     self.seq = self.seq.wrapping_add(1);
-                    let prep = Self::prepare_candidate_from_bytes(app, &bytes, current_digest.clone(), seq).await;
+                    let prep = Self::prepare_candidate_from_bytes(app, &request, seq, Some(&self.baseline)).await;
                     if self.shutdown_requested() {
                         return VersionOutcome::Shutdown;
                     }
@@ -4153,7 +4449,10 @@ pub(crate) mod s5_impl {
                     Some(p) => p,
                     None => continue,
                 };
-                self.input.set_inflight(Some(current_digest.clone()));
+                match prep.kind {
+                    CandidateKind::File => self.input.set_inflight(Some(current_digest.clone())),
+                    CandidateKind::Node => self.input.set_inflight_node(Some((current_digest.clone(), prep.raw_file_digest.clone()))),
+                }
                 if self.shutdown_requested() {
                     self.abort.store(true, Ordering::SeqCst);
                     self.input.set_inflight(None);
@@ -4243,7 +4542,7 @@ pub(crate) mod s5_impl {
                 WaitResult::Expired => {
                     if self.shutdown_requested() {
                         RollbackOutcome::Shutdown
-                    } else if self.observed_digest_changed(failed_digest) {
+                    } else if self.resolve_request().map(|r| r.version).as_deref() != Some(failed_digest) {
                         self.versions.entry(failed_digest.to_string()).or_default().terminal = Some(TerminalKind::QuarantinedAfterRollback);
                         RollbackOutcome::InterruptedByNewInput
                     } else {
@@ -4254,7 +4553,7 @@ pub(crate) mod s5_impl {
                 WaitResult::Input => {
                     if self.shutdown_requested() {
                         RollbackOutcome::Shutdown
-                    } else if self.observed_digest_changed(failed_digest) {
+                    } else if self.resolve_request().map(|r| r.version).as_deref() != Some(failed_digest) {
                         self.versions.entry(failed_digest.to_string()).or_default().terminal = Some(TerminalKind::QuarantinedAfterRollback);
                         RollbackOutcome::InterruptedByNewInput
                     } else {
@@ -4551,8 +4850,11 @@ pub(crate) mod s5_impl {
                         app.publish_active_plane(plane);
                         app.s5_frozen.store(false, Ordering::SeqCst);
                         self.frozen = false;
+                        self.input.mark_node_committed(&templates);
+                        let recovered_node_fp = templates.first().map(|t| node_only_fingerprint(&t.node));
                         self.baseline = BaselineRuntime {
                             file_digest: baseline.file_digest.clone(),
+                            raw_file_bytes: baseline.raw_file_bytes.clone(),
                             xray_bytes: adopted.bytes,
                             access_log: baseline.access_log.clone(),
                             controllers: templates,
@@ -4564,6 +4866,7 @@ pub(crate) mod s5_impl {
                         self.versions.entry(failed.clone()).or_default().rollback_attempts = used;
                         self.status.applied_file_digest = Some(baseline.file_digest.clone());
                         self.status.applied_config_digest = Some(adopted.digest.clone());
+                        self.status.applied_node_fingerprint = recovered_node_fp;
                         self.status.generation = Some(adopted.generation.clone());
                         self.status.candidate_pid = Some(adopted.pid);
                         self.status.rollback_attempts = used;
@@ -4655,6 +4958,9 @@ pub use s5_impl::{S5State, S5Status};
 pub mod s5 {
     pub use super::s5_impl::{S5TestHooks, S5TestOptions, S5Timings};
     pub use super::s4_impl::{ManualClock, S4Timings};
+    pub fn node_only_fingerprint_for_test(node: &crate::api::NodeInfo) -> String {
+        super::s5_impl::node_only_fingerprint(node)
+    }
 }
 
 pub(crate) use s5_impl::S5Handle;
@@ -4662,16 +4968,18 @@ pub(crate) use s5_impl::S5Handle;
 pub(crate) fn start_s5_engine(app: &Arc<crate::runtime::App>, initial_bytes: &[u8], config_path: &Path, runtime: s5_impl::S5RuntimeConfig) -> Arc<S5Handle> {
     let abort = Arc::new(AtomicBool::new(false));
     let tracker = ConfigReloadTracker::new(initial_bytes, config_path);
-    let input = s5_impl::S5Input::new(tracker, abort.clone());
+    let raw_digest = s5_impl::initial_raw_digest(initial_bytes);
+    let applied_nodes = s5_impl::initial_applied_nodes(app);
+    let input = s5_impl::S5Input::new(tracker, abort.clone(), raw_digest, applied_nodes);
     let handle = Arc::new(S5Handle { input: input.clone(), abort: abort.clone(), task: std::sync::Mutex::new(None) });
     let weak = Arc::downgrade(app);
     let reload = app.reload.clone();
     let shutdown = app.shutdown_tx.subscribe();
-    let raw_digest = s5_impl::initial_raw_digest(initial_bytes);
+    let initial_raw_bytes = initial_bytes.to_vec();
     let input_for_task = input.clone();
     let task = tokio::spawn(async move {
         let Some(app) = weak.upgrade() else { return };
-        let engine = s5_impl::S5Engine::new(&app, reload, input_for_task, abort, shutdown, runtime, raw_digest).await;
+        let engine = s5_impl::S5Engine::new(&app, reload, input_for_task, abort, shutdown, runtime, initial_raw_bytes).await;
         drop(app);
         engine.run().await;
     });

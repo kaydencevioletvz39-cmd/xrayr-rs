@@ -410,122 +410,113 @@ fn read_generation(dir: &Path) -> String {
     v["generation_current"].as_str().expect("current managed generation").to_string()
 }
 
+// S6-approved same-source contract update: valid panel node/user expectations are no longer
+// Deferred forever. They are submitted by the real controller monitor to the sole executor and
+// atomically applied only after durable old seal/stop/new official activation/P0-1 readiness.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn node_desire_is_deferred_without_mutating_effective_state_and_shutdown_stops_once() {
+async fn node_desire_from_real_monitor_commits_new_node_users_and_normal_shutdown_stops_new_instance_once() {
     let Some(xray) = official_xray() else {
         eprintln!("SKIP reload_s1 real node/shutdown: fixed official Xray not present");
         return;
     };
-    let dir = TempDir::new("node-shutdown");
+    let dir = TempDir::new("node-switch");
     let svc = free_port();
     let mut svc2 = free_port();
-    while svc2 == svc {
-        svc2 = free_port();
-    }
+    while svc2 == svc { svc2 = free_port(); }
     let state = Arc::new(Mutex::new(PanelState { service_port: svc, users: old_users(), node_calls: 0, user_calls: 0 }));
     let panel = start_panel(state.clone()).await;
-    let _ = panel.port;
     let cfg_path = write_panel_config(&dir.path, panel.port);
+    let initial_text = std::fs::read_to_string(&cfg_path).unwrap();
     let cfg = PanelConfig::load(&cfg_path).unwrap();
-    let app = App::start(cfg, xray.clone()).await.expect("real App starts with official Xray");
-    assert_eq!(app.controllers.len(), 1);
-    let old_node = app.controllers[0].node();
-    let old_tag = app.controllers[0].current_tag();
-    let old_desired = app.controllers[0].current_users();
+    let app = App::start_with_reload(cfg, xray.clone(), initial_text.as_bytes(), &cfg_path).await.expect("real App starts with official Xray and S6 executor");
+    let old_plane = app.current_plane();
+    let old_pid = old_plane.pid.expect("running official xray pid");
+    let old_gen = old_plane.generation.clone();
+    let old_node = old_plane.controllers[0].node();
+    let old_tag = old_plane.controllers[0].current_tag();
+    let old_desired = old_plane.controllers[0].current_users();
     assert_eq!(old_node.port, u32::from(svc));
     assert_eq!(old_desired.len(), 1);
     assert_eq!(old_desired[0].uid, 1);
-    let status0 = app.reload.status().await;
-    assert_eq!(status0.lifecycle, ReloadLifecycle::Serving);
-    assert_eq!(status0.stop_attempts, 0);
-    assert_eq!(status0.file_deferred_reports, 0);
-    assert_eq!(status0.node_deferred_reports, 0);
-    let old_pid = status0.pid.expect("running official xray pid");
-    assert_eq!(std::process::id() == old_pid, false);
     let mut owned_guard = OwnedPidGuard { pid: Some(old_pid) };
-    let generation = app.traffic.generation().to_string();
     let target = HttpTarget::start().await;
-    let client = RealClient::start(&dir.path, &xray, svc, OLD_PASS).await;
-    wait_roundtrip(&client, &target, Duration::from_secs(12)).await;
-    assert!(listener_pids(svc).contains(&old_pid));
-    let hits_before = target.hits.load(Ordering::SeqCst);
+    let old_client = RealClient::start(&dir.path, &xray, svc, OLD_PASS).await;
+    wait_roundtrip(&old_client, &target, Duration::from_secs(12)).await;
+    assert_eq!(listener_pids(svc), vec![old_pid]);
 
-    // Panel now desires a different port and a different user set.
+    // Real panel later returns a different valid node port and new effective users. Before the
+    // next monitor observation the effective plane/process/generation are still old.
     {
         let mut st = state.lock().unwrap();
         st.service_port = svc2;
         st.users = new_users();
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
-    let mut observed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    let mut committed = None;
     while tokio::time::Instant::now() < deadline {
-        if app.reload.status().await.node_deferred_reports >= 1 {
-            observed = true;
+        let plane = app.current_plane();
+        if plane.generation != old_gen && app.s5_status().map(|s| s.state == xrayr::reload::S5State::Committed).unwrap_or(false) {
+            committed = Some(plane);
             break;
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    assert!(observed, "node-change intent never became observable as Deferred");
-    let status1 = app.reload.status().await;
-    assert_eq!(status1.node_deferred_reports, 1);
-    assert_eq!(status1.file_deferred_reports, 0);
-    assert_eq!(status1.lifecycle, ReloadLifecycle::Serving);
-    assert_eq!(status1.pid, Some(old_pid));
-    assert_eq!(status1.stop_attempts, 0);
-    assert_eq!(app.controllers[0].node(), old_node, "effective node must remain old");
-    assert_eq!(app.controllers[0].current_tag(), old_tag, "effective tag must remain old");
-    assert_eq!(app.controllers[0].current_users(), old_desired, "desired users must not be overwritten by deferred node cycle");
-    assert_eq!(app.traffic.generation(), generation, "traffic generation must not rotate");
-    assert!(app.traffic.snapshot().sealed_generations.is_empty());
-    assert_eq!(listener_pids(svc), vec![old_pid], "same old PID still exclusively owns original port");
-    assert!(listener_pids(svc2).is_empty(), "desired new port must not be bound");
-    let hit_mark = target.hits.load(Ordering::SeqCst);
-    let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("old real forwarding survives node defer");
-    let hits_after = target.hits.load(Ordering::SeqCst);
-    assert!(hits_after > hit_mark && hits_after > hits_before, "hits before={hits_before} mark={hit_mark} after={hits_after}");
+    let plane = committed.expect("real controller node_monitor desire never committed a new node generation");
+    let new_pid = plane.pid.expect("new official pid");
+    assert_ne!(new_pid, old_pid);
+    assert_ne!(plane.generation, old_gen);
+    assert_eq!(plane.controllers[0].node().port, u32::from(svc2), "new effective node port");
+    assert_ne!(plane.controllers[0].current_tag(), old_tag, "new effective tag from new node port");
+    assert!(plane.controllers[0].current_tag().contains(&svc2.to_string()));
+    assert_eq!(plane.controllers[0].current_users().len(), 1);
+    assert_eq!(plane.controllers[0].current_users()[0].uid, 2, "new effective users installed/confirmed");
+    assert_eq!(plane.controller_views[0].node.port, u32::from(svc2));
+    assert_eq!(plane.controller_views[0].users[0].uid, 2);
+    assert_eq!(app.s5_status().unwrap().candidate_kind, "node");
+    assert!(app.s5_status().unwrap().applied_node_fingerprint.is_some(), "new effective node identity is observable");
+    assert!(listener_pids(svc).is_empty(), "old node port released after sealed old stopped");
+    assert_eq!(listener_pids(svc2), vec![new_pid], "new port exclusively owned by new official PID");
+    assert!(matches!(app.traffic.generation_state(&old_gen), xrayr::service::traffic::GenerationState::Sealed(_)), "old generation durably sealed, not merely killed");
+    let new_client = RealClient::start(&dir.path, &xray, svc2, NEW_PASS).await;
+    let hits = target.hits.load(Ordering::SeqCst);
+    wait_roundtrip(&new_client, &target, Duration::from_secs(8)).await;
+    assert!(target.hits.load(Ordering::SeqCst) > hits, "real proxy traffic via new node port and new user credential");
+    // Repeated identical panel desire is the effective node: no new version/generation/PID.
+    let node_calls = state.lock().unwrap().node_calls;
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    assert!(state.lock().unwrap().node_calls > node_calls, "normal node poller keeps running");
+    let plane_after = app.current_plane();
+    assert_eq!(plane_after.generation, plane.generation, "same effective node/users creates no new version");
+    assert_eq!(plane_after.pid, Some(new_pid));
+    assert_eq!(app.s5_status().unwrap().attempts, 0);
 
-    // Repeated panel polls of the same deferred desire must not spam reports or mutate anything.
-    let calls_before = state.lock().unwrap().node_calls;
-    tokio::time::sleep(Duration::from_millis(2400)).await;
-    let calls_after = state.lock().unwrap().node_calls;
-    assert!(calls_after > calls_before, "normal node poller keeps running");
-    let status2 = app.reload.status().await;
-    assert_eq!(status2.node_deferred_reports, 1, "same deferred desire is reported once");
-    assert_eq!(status2.pid, Some(old_pid));
-    assert_eq!(app.controllers[0].node(), old_node);
-    assert_eq!(app.controllers[0].current_users(), old_desired);
-    assert_eq!(app.traffic.generation(), generation);
-    assert_eq!(listener_pids(svc), vec![old_pid]);
-    assert!(listener_pids(svc2).is_empty());
-    let _ = roundtrip(&client, &target, Duration::from_secs(2)).await.expect("old forwarding still works after repeated polls");
-
-    // Normal shutdown goes through the sole executor. A duplicate request cannot signal again.
+    // Normal shutdown goes through sole executor/new current owned instance. Duplicate cannot signal again.
     let stopped: ShutdownReport = app.request_shutdown().await;
     assert!(stopped.confirmed_exit, "real exit must be confirmed: {stopped:?}");
-    assert_eq!(stopped.pid, Some(old_pid));
+    assert_eq!(stopped.pid, Some(new_pid));
     assert_eq!(stopped.stop_attempts, 1);
     assert!(!stopped.already_requested);
-    assert!(stopped.signal_sent, "running child receives exactly this one stop signal: {stopped:?}");
-    assert!(stopped.exit_code.is_some(), "real exit status recorded: {stopped:?}");
+    assert!(stopped.signal_sent, "running new child receives exactly this one stop signal: {stopped:?}");
+    assert!(stopped.exit_code.is_some());
     owned_guard.pid = None;
     let duplicate = app.request_shutdown().await;
     assert!(duplicate.confirmed_exit);
     assert!(duplicate.already_requested);
     assert_eq!(duplicate.stop_attempts, 1, "duplicate intent must not stop/signal twice");
-    assert_eq!(duplicate.pid, Some(old_pid));
+    assert_eq!(duplicate.pid, Some(new_pid));
     assert_eq!(duplicate.exit_code, stopped.exit_code);
     let status3 = app.reload.status().await;
     assert_eq!(status3.lifecycle, ReloadLifecycle::Stopped);
     assert_eq!(status3.stop_attempts, 1);
     assert_eq!(status3.pid, None);
-    assert!(listener_pids(svc).is_empty(), "old listener gone after confirmed stop");
-    assert!(roundtrip(&client, &target, Duration::from_millis(700)).await.is_err(), "real proxy no longer works after confirmed stop");
-    client.stop().await;
+    assert!(listener_pids(svc).is_empty() && listener_pids(svc2).is_empty(), "old and new listeners gone after confirmed normal stop");
+    assert!(roundtrip(&new_client, &target, Duration::from_millis(700)).await.is_err(), "new real proxy no longer works after confirmed stop");
+    old_client.stop().await;
+    new_client.stop().await;
     drop(app);
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(listener_pids(svc).is_empty(), "drop after confirmed stop does not restart or leave listeners");
+    assert!(listener_pids(svc).is_empty() && listener_pids(svc2).is_empty(), "drop after confirmed stop does not restart or leave listeners");
 }
-
 async fn read_logs(dir: &Path) -> String {
     let mut text = String::new();
     for name in ["xrayr.stdout.log", "xrayr.stderr.log"] {

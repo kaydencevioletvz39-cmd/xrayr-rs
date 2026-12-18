@@ -15,7 +15,11 @@ fn s1_only_reload_executor_can_reach_raw_xray_lifecycle() {
     assert!(runtime.contains("ReloadExecutor::initial_start"), "runtime must delegate initial launch to executor");
     assert!(runtime.contains("self.reload.request_shutdown()"), "shutdown must be an intent to executor");
     assert!(!controller.contains("app.reload_with_node_change"), "controller may not directly restart xray");
-    assert!(controller.contains("app.reload.defer_node_change"), "node desire must be a deferred report");
+    // S6-approved same-source contract update: validated node/user expectations are submitted to
+    // the sole executor; the controller never directly mutates effective state or restarts xray.
+    assert!(controller.contains("app.submit_node_desire("), "node desire must be submitted to sole executor");
+    assert!(controller.contains("s6_node_desire_submitted"), "node submission is observable");
+    assert!(!controller.contains("app.reload.defer_node_change"), "Controller no longer labels validated node changes permanently Deferred");
 
     // S5-enabled production main (user-approved same-source contract update): main is still only
     // an input source and shutdown-intent sender. Its one startup entry now also hands the exact
