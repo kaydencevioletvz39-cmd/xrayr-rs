@@ -555,12 +555,48 @@ async fn s6_p01_unresolved_new_node_fails_rolls_back_old_node_users_retired_pend
     let failed_gen = frames.iter().find_map(|v| if v["event"]["kind"] == "generation_activated" && v["event"]["generation"] != g2.as_str() && v["event"]["generation"] != g0.as_str() { v["event"]["generation"].as_str().map(str::to_string) } else { None }).expect("failed activated new-node generation");
     assert!(matches!(app.traffic.generation_state(&failed_gen), xrayr::service::traffic::GenerationState::TerminatedUnsealed { unknown_tail_possible: true, .. }), "failed new-node candidate risk-terminated truthfully");
     assert_eq!(real_socks_transfer(&xray, &tmp.0, old_svc, OLD_PASS).await, 32768, "recovered old node/users serve real traffic");
-    // Same failed node desire remains on panel: recovered G2 must not automatically retake.
+    // S6-F1: the panel keeps returning the SAME failed/isolated B for multiple real ticks. That
+    // must isolate only B, never freeze current recovered G2 authority: its production monitor
+    // must keep sampling/P0-1/reporting real G2 traffic from zero while B stays quarantined.
+    let own_wait = Instant::now();
+    loop {
+        let snap = plane.traffic.snapshot();
+        let own: Vec<_> = snap.records.iter().filter(|r| r.generation == g2).collect();
+        if !own.is_empty()
+            && own.iter().all(|r| matches!(r.state, xrayr::service::traffic::RecordState::Acked) && r.attempts == 1)
+            && own.iter().map(|r| r.upload).sum::<i64>() >= 32768
+            && own.iter().map(|r| r.download).sum::<i64>() >= 32768
+        {
+            break;
+        }
+        assert!(own_wait.elapsed() < Duration::from_secs(9), "S6-F1 recovered G2 authority stopped metering/reporting its own real traffic while panel repeated failed B: records={:?} status={:?}", own, app.s5_status());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    // Same failed node desire remains on panel across repeated ticks: recovered G2 must not retake,
+    // must keep same PID/generation, and no new B generation may be reserved/spawned/activated.
     let c = state.lock().unwrap().node_requests;
     wait_node_requests(&state, c + 2, 7000).await;
     assert_eq!(app.current_plane().generation, g2);
     assert_eq!(app.current_plane().pid, pid2);
     assert_eq!(app.s5_status().unwrap().state, S5State::RecoveredLastGood);
+    let mid_frames = ledger_frames(&app);
+    let g2_activate_pos = mid_frames.iter().position(|v| v["event"]["kind"] == "generation_activated" && v["event"]["generation"] == g2.as_str()).unwrap();
+    let g2_reserved_count_after_recovery = mid_frames.iter().filter(|v| v["event"]["kind"] == "generation_reserved").count();
+    let g2_activated_count_after_recovery = mid_frames.iter().filter(|v| v["event"]["kind"] == "generation_activated").count();
+    assert_eq!(g2_reserved_count_after_recovery, 2, "only failed B and recovered G2 were reserved; repeated B caused no new B spawn/reservation");
+    assert_eq!(g2_activated_count_after_recovery, 2, "no new B was activated; only failed B attempt and recovered G2");
+    let g2_own_records: Vec<(String, i64, i64)> = mid_frames.iter().filter(|v| v["event"]["kind"] == "commit" && v["event"]["generation"] == g2.as_str()).flat_map(|v| v["event"]["records"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap().to_string(), r["upload"].as_i64().unwrap(), r["download"].as_i64().unwrap())).collect::<Vec<_>>()).collect();
+    assert!(!g2_own_records.is_empty(), "recovered G2 own real commit(s) durable in raw ledger");
+    assert!(g2_own_records.iter().map(|r| r.1).sum::<i64>() >= 32768 && g2_own_records.iter().map(|r| r.2).sum::<i64>() >= 32768, "G2 own real SOCKS traffic amount persisted/reportable: {:?}", g2_own_records);
+    for (id, up, down) in &g2_own_records {
+        assert!(*up > 0 && *down > 0);
+        assert_ne!(id, &old_id, "G2 own identity distinct from old G0");
+        let att: Vec<_> = mid_frames.iter().enumerate().filter(|(_, v)| v["event"]["kind"] == "attempt_started" && v["event"]["record_ids"].as_array().unwrap().iter().any(|x| x == id.as_str())).collect();
+        let ack: Vec<_> = mid_frames.iter().enumerate().filter(|(_, v)| v["event"]["kind"] == "acked" && v["event"]["record_ids"].as_array().unwrap().iter().any(|x| x == id.as_str())).collect();
+        assert_eq!((att.len(), ack.len()), (1, 1), "G2 own record attempted and ACKed exactly once under its own current generation");
+        assert_eq!(att[0].1["event"]["attempt_no"], 1);
+        assert!(att[0].0 > g2_activate_pos && ack[0].0 > att[0].0);
+    }
     // A new node/users fingerprint unlocks through real gates.
     hooks.set_unmatched_inbound_tag(None);
     {
@@ -574,7 +610,41 @@ async fn s6_p01_unresolved_new_node_fails_rolls_back_old_node_users_retired_pend
     assert_eq!(plane3.controllers[0].node().port, third_svc as u32);
     assert_eq!(plane3.controllers[0].current_users()[0].uid, 3);
     assert_eq!(real_socks_transfer(&xray, &tmp.0, third_svc, THIRD_PASS).await, 32768);
-    eprintln!("S6_ROLLBACK_RETIRED g0={} g2={} failed={} old_id={} frames={:?}", g0, g2, failed_gen, old_id, frames_to_string(&ledger_frames(&app)));
+    let g3 = plane3.generation.clone();
+    let c_wait = Instant::now();
+    loop {
+        let snap = plane3.traffic.snapshot();
+        let own: Vec<_> = snap.records.iter().filter(|r| r.generation == g3).collect();
+        if !own.is_empty()
+            && own.iter().all(|r| matches!(r.state, xrayr::service::traffic::RecordState::Acked) && r.attempts == 1)
+            && own.iter().map(|r| r.upload).sum::<i64>() >= 32768
+            && own.iter().map(|r| r.download).sum::<i64>() >= 32768
+        {
+            break;
+        }
+        assert!(c_wait.elapsed() < Duration::from_secs(9), "fresh C generation own metering did not converge: {:?}", own);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let final_frames = ledger_frames(&app);
+    let g3_records: Vec<(String, i64, i64)> = final_frames.iter().filter(|v| v["event"]["kind"] == "commit" && v["event"]["generation"] == g3.as_str()).flat_map(|v| v["event"]["records"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap().to_string(), r["upload"].as_i64().unwrap(), r["download"].as_i64().unwrap())).collect::<Vec<_>>()).collect();
+    assert!(!g3_records.is_empty() && g3_records.iter().map(|r| r.1).sum::<i64>() >= 32768 && g3_records.iter().map(|r| r.2).sum::<i64>() >= 32768, "fresh C generation own committed amounts from real traffic: {:?}", g3_records);
+    for (id, _, _) in &g3_records {
+        assert!(g2_own_records.iter().all(|r| &r.0 != id) && id != &old_id, "C own identities independent");
+        let att: Vec<_> = final_frames.iter().enumerate().filter(|(_, v)| v["event"]["kind"] == "attempt_started" && v["event"]["record_ids"].as_array().unwrap().iter().any(|x| x == id.as_str())).collect();
+        let ack: Vec<_> = final_frames.iter().enumerate().filter(|(_, v)| v["event"]["kind"] == "acked" && v["event"]["record_ids"].as_array().unwrap().iter().any(|x| x == id.as_str())).collect();
+        assert_eq!((att.len(), ack.len()), (1, 1), "C own record attempted and ACKed exactly once");
+        assert_eq!(att[0].1["event"]["attempt_no"], 1);
+        assert!(ack[0].0 > att[0].0);
+    }
+    // Old G0 and G2 own obligations stay exactly once/unchanged after C commits and samples.
+    let old_attempt_total_final = final_frames.iter().filter(|v| v["event"]["kind"] == "attempt_started" && v["event"]["record_ids"].as_array().unwrap().iter().any(|x| x == old_id.as_str())).count();
+    let old_ack_total_final = final_frames.iter().filter(|v| v["event"]["kind"] == "acked" && v["event"]["record_ids"].as_array().unwrap().iter().any(|x| x == old_id.as_str())).count();
+    assert_eq!((old_attempt_total_final, old_ack_total_final), (1, 1), "old G0 retired obligation never retried or lost after G2 metering and C switch");
+    let g2_final = plane.traffic.snapshot();
+    let g2_sum: (i64, i64) = g2_final.records.iter().filter(|r| r.generation == g2).fold((0, 0), |a, r| (a.0 + r.upload, a.1 + r.download));
+    assert_eq!(g2_sum, (g2_own_records.iter().map(|r| r.1).sum::<i64>(), g2_own_records.iter().map(|r| r.2).sum::<i64>()), "G2 own obligations stay unchanged after C");
+    assert!(matches!(app.traffic.snapshot().records.iter().find(|r| r.generation == g0).unwrap().state, xrayr::service::traffic::RecordState::Acked));
+    eprintln!("S6_F1_ISOLATION g0={} g2={} c={} failedB={} old_id={} g2_records={:?} c_records={:?} frames={:?}", g0, g2, g3, failed_gen, old_id, g2_own_records, g3_records, frames_to_string(&final_frames));
     assert!(app.request_shutdown().await.confirmed_exit);
     assert!(!app.s5_status().unwrap().unconfirmed);
     drop(p);

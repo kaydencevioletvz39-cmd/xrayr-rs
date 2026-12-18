@@ -860,9 +860,11 @@ impl Controller {
         // fields equal the effective node, ordinary P0-1 user reconciliation below is unchanged.
         // If they differ, submission is possible only when users are known (Ok or 304); network
         // error/bad user envelope neither fabricates nor deletes an expectation.
+        let mut submitted = false;
         if node_ok && users_known {
             let key = crate::service::traffic::target_key(&self.panel_type, &self.client_info.api_host, self.client_info.node_id);
             if app.submit_node_desire(&key, &observed_node, &observed_users) {
+                submitted = true;
                 tracing::info!(
                     event = "s6_node_desire_submitted",
                     stage = "S6",
@@ -875,14 +877,36 @@ impl Controller {
                 );
             }
         }
-        if node_ok && effective_node != observed_node {
+        let node_differs = node_ok && effective_node != observed_node;
+        if node_differs {
             // New node fields are pending in the executor. Keep old effective node/tag/users and
             // normal old service monitoring; do not partially apply users or restart directly.
-            return true;
+            if submitted {
+                // This first valid observation is being handed to the executor now. Skip only this
+                // cycle's old user sampling so S5's sealed-generation final read is the one that
+                // settles the old delta (it must not be pre-ACKed by the old control).
+                return true;
+            }
+            // The same desire is already pending and was NOT newly submitted: it is cooling,
+            // backing off, or isolated after failure/rollback. Only that version is isolated;
+            // the current effective official authority remains fully live and must continue its
+            // own P0-1 reconciliation, rules/limiter and P0-2 sampling/reporting. Never apply the
+            // rejected/observed node's users to the current plane.
+            tracing::info!(
+                event = "s6_node_desire_not_applied_current_service_continues",
+                stage = "S6",
+                node_id = self.client_info.node_id,
+                effective_port = effective_node.port,
+                pending_port = observed_node.port,
+                reason = "pending_desire_not_newly_submitted_isolated_or_waiting",
+                "repeated pending/failed node desire is isolated from the healthy current authority; current service sampling/P0-1/P0-2 continue"
+            );
         }
 
         // Only a fully validated Ok list may replace the ordinary same-node desired user set.
-        if users_known {
+        // When the panel node differs (but is isolated/waiting), never overwrite current effective
+        // users with the failed desire's user list.
+        if users_known && !node_differs {
             *self.users.write().unwrap_or_else(|p| p.into_inner()) = observed_users.clone();
         }
 
