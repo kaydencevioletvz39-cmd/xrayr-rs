@@ -294,7 +294,7 @@ impl Api for ApiClient {
         let body = json!({"type": node_type, "nodeId": self.node_id, "users": data, "onlines": Value::Null});
         let path = "/api/traffic";
         let rb = self.post(path, &body);
-        let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
+        let resp = self.http.send_once(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
         self.parse_response(resp, path).await?;
         Ok(())
     }

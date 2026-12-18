@@ -328,7 +328,7 @@ impl Api for ApiClient {
             .map(|t| json!({"UID": t.uid, "Email": t.email, "Upload": t.upload, "Download": t.download}))
             .collect();
         let rb = self.with_query(self.http.client.post(self.url(path))).json(&body);
-        let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
+        let resp = self.http.send_once(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
         self.parse_response(resp, path).await?;
         Ok(())
     }

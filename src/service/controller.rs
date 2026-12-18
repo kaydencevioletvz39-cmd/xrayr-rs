@@ -1,7 +1,7 @@
 //! Per-node controller: node info / user sync, traffic collection, reporting and certificate
 //! renewal. Port of `service/controller/controller.go`.
 
-use crate::api::{Api, ClientInfo, NodeInfo, NodeStatus, UserInfo, UserTraffic};
+use crate::api::{Api, ClientInfo, NodeInfo, NodeStatus, UserInfo};
 use crate::common::serverstatus;
 use crate::config::ControllerConfig;
 use crate::runtime::App;
@@ -860,7 +860,6 @@ impl Controller {
 
     async fn user_monitor(self: &Arc<Self>, app: &Arc<App>) {
         let tag = self.current_tag();
-        let client = app.xray_client();
 
         // 1. Report node status
         let sys = serverstatus::get_system_info();
@@ -913,24 +912,35 @@ impl Controller {
             }
         }
 
-        // 3. Collect traffic counters
+        // 3. Traffic: non-destructive reads, one atomic durable sample frame, then at most one
+        // one-shot report for whitelisted panel clients. There is no reset/clear path here.
         let users = self.current_users();
-        let mut traffic: Vec<UserTraffic> = Vec::new();
-        let mut reset_tags: Vec<String> = Vec::new();
+        let traffic_target = crate::service::traffic::target_key(&self.panel_type, &self.client_info.api_host, self.client_info.node_id);
+        let traffic_cycle = app
+            .traffic
+            .collect_and_report(
+                &app.xray_client(),
+                &self.api,
+                &traffic_target,
+                &self.panel_type,
+                &tag,
+                &users,
+                self.config.disable_upload_traffic,
+            )
+            .await;
         let mut limit_updates: Vec<UserInfo> = Vec::new();
         let auto_limit = auto_cfg.limit;
         let periodic = self.config.update_periodic as i64;
-
-        for user in &users {
-            let user_tag = build_user_tag(&tag, user);
-            let up_name = format!("user>>>{}>>>traffic>>>uplink", user_tag);
-            let down_name = format!("user>>>{}>>>traffic>>>downlink", user_tag);
-            let up = client.get_stat(&up_name, false).await.unwrap_or(0);
-            let down = client.get_stat(&down_name, false).await.unwrap_or(0);
-            if up > 0 || down > 0 {
-                if auto_limit > 0 {
-                    let threshold = auto_limit * 1_000_000 * periodic / 8;
-                    let over = down > threshold || up > threshold;
+        // Auto speed limit may only consume the interval increments that were both non-error /
+        // non-negative in both directions and durably committed by this sample. Never cumulative
+        // read values, partial/ambiguous directions or disabled-period backfill.
+        let deltas_by_uid: HashMap<i64, &crate::service::traffic::IntervalDelta> =
+            traffic_cycle.sample.interval_deltas.iter().map(|d| (d.uid, d)).collect();
+        if auto_limit > 0 {
+            let threshold = auto_limit * 1_000_000 * periodic / 8;
+            for user in &users {
+                if let Some(delta) = deltas_by_uid.get(&user.uid) {
+                    let over = delta.download > threshold || delta.upload > threshold;
                     let mut state = self.auto_limit.lock().unwrap();
                     if over {
                         if !state.limited_users.contains_key(user) {
@@ -950,42 +960,67 @@ impl Controller {
                     } else {
                         state.warned_users.remove(user);
                     }
+                } else {
+                    // Read error / transport ambiguity / anomaly / frozen counter: the interval is
+                    // unknown, not zero. Preserve existing warning counts and limit state untouched.
+                    continue;
                 }
-                traffic.push(UserTraffic {
-                    uid: user.uid,
-                    email: user.email.clone(),
-                    upload: up,
-                    download: down,
-                });
-                reset_tags.push(user_tag);
-            } else {
-                self.auto_limit.lock().unwrap().warned_users.remove(user);
             }
         }
-
         if !limit_updates.is_empty() {
             if let Err(e) = app.limiter.update_inbound_limiter(&tag, &limit_updates) {
                 tracing::warn!("update limiter (auto speed limit) failed: {}", e);
             }
         }
-
-        if !traffic.is_empty() {
-            let mut report_ok = true;
-            if !self.config.disable_upload_traffic {
-                if let Err(e) = self.api.report_user_traffic(&traffic).await {
-                    tracing::warn!("ReportUserTraffic failed: {}", e);
-                    report_ok = false;
+        if let Some(skip) = &traffic_cycle.dispatch.skipped {
+            match skip.as_str() {
+                "local_only" => {
+                    let pending = app
+                        .traffic
+                        .snapshot()
+                        .records
+                        .iter()
+                        .filter(|r| r.target == traffic_target && r.state == crate::service::traffic::RecordState::Pending)
+                        .count();
+                    if pending > 0 {
+                        tracing::info!(
+                            node_id = self.client_info.node_id,
+                            panel_type = %self.panel_type,
+                            pending_records = pending,
+                            "traffic accounting is local-only for this panel type: pending obligations persisted, no automatic report sent"
+                        );
+                    }
                 }
-            }
-            if report_ok {
-                // Reset counters only after a successful report (mirrors Go behaviour).
-                for user_tag in &reset_tags {
-                    let up_name = format!("user>>>{}>>>traffic>>>uplink", user_tag);
-                    let down_name = format!("user>>>{}>>>traffic>>>downlink", user_tag);
-                    let _ = client.get_stat(&up_name, true).await;
-                    let _ = client.get_stat(&down_name, true).await;
+                "target_paused" => {
+                    tracing::warn!(
+                        node_id = self.client_info.node_id,
+                        panel_type = %self.panel_type,
+                        "traffic target is quarantined after an ambiguous report: automatic reporting paused, local obligations still recorded"
+                    );
                 }
+                "upload_disabled" => {
+                    tracing::debug!(
+                        node_id = self.client_info.node_id,
+                        "traffic upload disabled: no external report; non-destructive watermarks still advanced"
+                    );
+                }
+                "ledger_error" | "auto_send_halted" => {
+                    if let Some(err) = &traffic_cycle.dispatch.error {
+                        tracing::error!(node_id = self.client_info.node_id, "traffic dispatch fail-closed ({}): {}", skip, err);
+                    }
+                }
+                _ => {}
             }
+        }
+        if let Some(err) = &traffic_cycle.sample.ledger_error {
+            tracing::error!(node_id = self.client_info.node_id, "traffic sample not committed; reporting fails closed: {}", err);
+        }
+        if !traffic_cycle.dispatch.ambiguous_ids.is_empty() {
+            tracing::warn!(
+                node_id = self.client_info.node_id,
+                records = traffic_cycle.dispatch.ambiguous_ids.len(),
+                "traffic records are ambiguous/quarantined; no automatic retry will be attempted"
+            );
         }
 
         // 4. Online devices

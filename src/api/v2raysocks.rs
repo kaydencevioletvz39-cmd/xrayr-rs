@@ -348,7 +348,7 @@ impl Api for ApiClient {
         params.push(("nodetype", node_type));
         let body: Vec<Value> = traffic.iter().map(|t| json!({"user_id": t.uid, "u": t.upload, "d": t.download})).collect();
         let rb = self.http.client.post(&self.api_host).query(&params).json(&body);
-        let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.api_host, e)))?;
+        let resp = self.http.send_once(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.api_host, e)))?;
         self.parse_response(resp).await?;
         Ok(())
     }

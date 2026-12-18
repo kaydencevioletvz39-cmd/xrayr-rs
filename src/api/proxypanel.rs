@@ -421,7 +421,7 @@ impl Api for ApiClient {
             .map(|t| json!({"uid": t.uid, "upload": t.upload, "download": t.download}))
             .collect();
         let rb = self.common_request(reqwest::Method::POST, &self.url(&path)).json(&body);
-        let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(&path), e)))?;
+        let resp = self.http.send_once(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(&path), e)))?;
         self.parse_response(resp, &path).await?;
         Ok(())
     }

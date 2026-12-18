@@ -16,6 +16,50 @@ const PATH_ALTER_INBOUND: &str = "/xray.app.proxyman.command.HandlerService/Alte
 const PATH_GET_STATS: &str = "/xray.app.stats.command.StatsService/GetStats";
 const PATH_RESTART_LOGGER: &str = "/xray.app.log.command.LoggerService/RestartLogger";
 
+/// Result of one **non-destructive** `StatsService.GetStats(reset=false)` read against the pinned
+/// Xray-core v1.8.20 StatsService. A missing counter, a transport failure and an application error are
+/// different facts and must never be folded into a numeric zero here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatRead {
+    /// The counter exists and currently holds this value (including a legitimate zero or a negative
+    /// value; the traffic layer treats negatives as counter anomalies instead of bytes).
+    Value(i64),
+    /// Xray v1.8.20 positively reported that this exact counter is not registered:
+    /// gRPC code `Unknown` and message exactly `<name> not found.` or
+    /// `app/stats/command: <name> not found.`. Any other "not found" text is not classified as Missing.
+    Missing,
+    /// The transport/connection outcome is unknown (unavailable, deadline exceeded, cancelled/aborted,
+    /// or the observed `Unknown: transport error` / HTTP2 protocol failure). The read may or may not
+    /// have reached the server; the caller must keep its old watermark and retry later.
+    TransportAmbiguous(String),
+    /// Any other negative answer or malformed response. It proves nothing about the counter value.
+    OtherError(String),
+}
+
+/// Classify a failed GetStats RPC for the pinned Xray-core v1.8.20 behaviour.
+fn classify_get_stat_error(name: &str, status: Status) -> StatRead {
+    let code = status.code();
+    let message = status.message();
+    // Pinned v1.8.20: `errors.New(request.Name, " not found.")` surfaced through the gRPC status
+    // message with the fixed errorgen prefix. Match the whole message for *this* counter only.
+    let bare = format!("{} not found.", name);
+    let prefixed = format!("app/stats/command: {}", bare);
+    if code == tonic::Code::Unknown && (message == bare || message == prefixed) {
+        return StatRead::Missing;
+    }
+    let lower = message.to_ascii_lowercase();
+    let unknown_transport = code == tonic::Code::Unknown
+        && (lower == "transport error" || lower.starts_with("transport error:") || lower.starts_with("h2 protocol error"));
+    if matches!(
+        code,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled | tonic::Code::Aborted
+    ) || unknown_transport
+    {
+        return StatRead::TransportAmbiguous(format!("{:?}: {}", code, message));
+    }
+    StatRead::OtherError(format!("{:?}: {}", code, message))
+}
+
 #[derive(Clone)]
 pub struct XrayClient {
     channel: Channel,
@@ -87,23 +131,24 @@ impl XrayClient {
         .await
     }
 
-    /// Read (and optionally reset) a stats counter. Returns 0 when the counter does not exist yet.
-    pub async fn get_stat(&self, name: &str, reset: bool) -> Result<i64, String> {
+    /// Read a stats counter **without resetting it**. This is the only counter-reading method exposed
+    /// to billing code: there is intentionally no `reset` parameter, so every GetStats request sent by
+    /// this client uses `reset=false` (the internal readiness probe below does the same).
+    pub async fn read_stat(&self, name: &str) -> StatRead {
         let req = GetStatsRequest {
             name: name.to_string(),
-            reset,
+            reset: false,
         };
         match self.unary::<_, GetStatsResponse>(PATH_GET_STATS, req).await {
-            Ok(resp) => Ok(resp.stat.map(|s| s.value).unwrap_or(0)),
-            Err(status) => {
-                let msg = status.message().to_string();
-                // Xray returns NotFound when a counter has never been created (user has no traffic yet).
-                if status.code() == tonic::Code::NotFound || msg.contains("not found") {
-                    Ok(0)
-                } else {
-                    Err(format!("GetStats({}) failed: {}", name, msg))
-                }
-            }
+            Ok(resp) => match resp.stat {
+                Some(stat) if stat.name == name => StatRead::Value(stat.value),
+                Some(stat) => StatRead::OtherError(format!(
+                    "malformed GetStats response for {}: stat name mismatch ({})",
+                    name, stat.name
+                )),
+                None => StatRead::OtherError(format!("malformed GetStats response for {}: stat missing", name)),
+            },
+            Err(status) => classify_get_stat_error(name, status),
         }
     }
 

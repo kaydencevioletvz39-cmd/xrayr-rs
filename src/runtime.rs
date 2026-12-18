@@ -9,6 +9,7 @@ use crate::common::limiter::Limiter;
 use crate::common::rule::RuleManager;
 use crate::config::PanelConfig;
 use crate::service::controller::{node_needs_cert, node_tag, Controller};
+use crate::service::traffic::TrafficManager;
 use crate::xray::config_gen::{build_config, NodeSpec};
 use crate::xray::{XrayClient, XrayInstance};
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ fn pick_free_port() -> Result<u16, String> {
 pub struct App {
     pub config: PanelConfig,
     pub config_dir: PathBuf,
+    pub traffic: Arc<TrafficManager>,
     pub xray_bin: PathBuf,
     pub cert_manager: Arc<CertManager>,
     pub controllers: Vec<Arc<Controller>>,
@@ -46,6 +48,9 @@ pub struct App {
 impl App {
     pub async fn start(config: PanelConfig, xray_bin: PathBuf) -> Result<Arc<App>, String> {
         let config_dir = std::fs::canonicalize(&config.config_dir).unwrap_or_else(|_| config.config_dir.clone());
+        // P0-2 slice 1: one traffic ledger for this App lifetime. A damaged/unwritable ledger never
+        // aborts startup; the manager simply fails closed for reporting and logs the error.
+        let traffic = TrafficManager::open(&config_dir);
 
         // Controllers: build API clients and fetch initial node info / users.
         let mut controllers: Vec<Arc<Controller>> = Vec::new();
@@ -93,6 +98,7 @@ impl App {
         let app = Arc::new(App {
             config,
             config_dir,
+            traffic,
             xray_bin,
             cert_manager,
             controllers,

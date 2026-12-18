@@ -215,3 +215,109 @@ Nodes:
     app.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn p02_yaml(dir: &std::path::Path, panel_port: u16, disable_upload_traffic: bool) -> String {
+    let dir_s = dir.display().to_string().replace('\\', "/");
+    format!(
+        r#"
+Log:
+  Level: info
+  AccessPath: {dir}/access.log
+Nodes:
+  - PanelType: "SSpanel"
+    ApiConfig:
+      ApiHost: "http://127.0.0.1:{panel_port}"
+      ApiKey: "123"
+      NodeID: 41
+      NodeType: V2ray
+      Timeout: 5
+      RuleListPath: {dir}/rules.txt
+    ControllerConfig:
+      ListenIP: 0.0.0.0
+      SendIP: 0.0.0.0
+      UpdatePeriodic: 1
+      DisableUploadTraffic: {disable}
+      CertConfig:
+        CertMode: file
+        CertFile: {dir}/dummy.crt
+        KeyFile: {dir}/dummy.key
+"#,
+        dir = dir_s,
+        panel_port = panel_port,
+        disable = if disable_upload_traffic { "true" } else { "false" },
+    )
+}
+
+fn p02_prepare_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("xrayr-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rules.txt"), "(?i)torrent\n").unwrap();
+    std::fs::write(dir.join("dummy.crt"), "x").unwrap();
+    std::fs::write(dir.join("dummy.key"), "x").unwrap();
+    dir
+}
+
+/// P0-2 integration: a corrupt ledger never aborts App startup; the service keeps doing node/user
+/// work but traffic reporting fails closed (no HTTP report, corrupt bytes preserved).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p02_corrupt_ledger_keeps_service_alive_and_reporting_fail_closed() {
+    let (panel_port, log) = start_panel().await;
+    let dir = p02_prepare_dir("p02-corrupt-ledger");
+    let corrupt = b"{\"v\":1,\"seq\":1,\"checksum\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"event\":{\"kind\":\"commit\",\"generation\":\"x\",\"records\":[],\"watermarks\":[],\"frozen\":[]}}\n".to_vec();
+    std::fs::write(dir.join("traffic-ledger.jsonl"), &corrupt).unwrap();
+    let config_path = dir.join("config.yml");
+    std::fs::write(&config_path, p02_yaml(&dir, panel_port, false)).unwrap();
+    let cfg = PanelConfig::load(&config_path).unwrap();
+    let xray_bin = PathBuf::from(env!("CARGO_BIN_EXE_fake-xray"));
+    let app = App::start(cfg, xray_bin).await.expect("corrupt ledger must not abort App::start");
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    {
+        let lg = log.lock().unwrap();
+        // Illegal/online reports are emitted after the traffic step of the same user_monitor cycle,
+        // so their presence proves the cycle kept running despite the corrupted ledger.
+        assert!(!lg.illegal.is_empty(), "user_monitor cycle should still run with a fail-closed ledger");
+        assert!(lg.traffic.is_empty(), "fail-closed ledger must not send traffic reports: {:?}", lg.traffic);
+    }
+    let snapshot = app.traffic.snapshot();
+    assert!(snapshot.ledger_error.as_deref().unwrap_or("").contains("checksum mismatch"), "{:?}", snapshot.ledger_error);
+    assert!(snapshot.records.is_empty());
+    app.shutdown().await;
+    drop(app);
+    // The manager holds an exclusive OS lock while alive (mandatory on Windows); inspect raw bytes
+    // only after the owner is dropped.
+    assert_eq!(std::fs::read(dir.join("traffic-ledger.jsonl")).unwrap(), corrupt, "corrupt ledger must be preserved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P0-2 integration: `DisableUploadTraffic: true` performs no traffic POST at all, keeps durable
+/// watermark progress with zero obligations/records (no suppressed state in this slice).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p02_disable_upload_traffic_stops_only_reporting_and_advances_watermarks() {
+    let (panel_port, log) = start_panel().await;
+    let dir = p02_prepare_dir("p02-disabled-upload");
+    let config_path = dir.join("config.yml");
+    std::fs::write(&config_path, p02_yaml(&dir, panel_port, true)).unwrap();
+    let cfg = PanelConfig::load(&config_path).unwrap();
+    let xray_bin = PathBuf::from(env!("CARGO_BIN_EXE_fake-xray"));
+    let app = App::start(cfg, xray_bin).await.expect("app start");
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    {
+        let lg = log.lock().unwrap();
+        assert!(lg.traffic.is_empty(), "disabled upload must not POST traffic: {:?}", lg.traffic);
+    }
+    let snapshot = app.traffic.snapshot();
+    assert!(snapshot.ledger_error.is_none(), "{:?}", snapshot.ledger_error);
+    assert!(snapshot.records.is_empty(), "no obligations/records may be created while reporting is disabled");
+    let mut marks: Vec<i64> = snapshot.watermarks.iter().map(|w| w.value).collect();
+    marks.sort_unstable();
+    assert_eq!(marks, vec![600, 1400], "non-destructive reads still advanced durable watermarks");
+    app.shutdown().await;
+    drop(app);
+    // Raw ledger inspection happens only after the exclusive owner handle/lock is released.
+    let ledger = std::fs::read_to_string(dir.join("traffic-ledger.jsonl")).unwrap();
+    assert!(ledger.contains("\"kind\":\"commit\""), "{}", ledger);
+    assert!(ledger.contains("\"records\":[]"), "disabled frame must have empty records: {}", ledger);
+    assert!(!ledger.contains("suppressed"), "this slice adds no suppressed state: {}", ledger);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -458,7 +458,7 @@ impl Api for ApiClient {
             data.insert(t.uid.to_string(), json!([t.upload, t.download]));
         }
         let rb = self.with_query(self.http.client.post(self.url(path))).json(&Value::Object(data));
-        let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
+        let resp = self.http.send_once(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
         self.parse_response(resp, path).await?;
         Ok(())
     }

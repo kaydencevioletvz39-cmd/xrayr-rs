@@ -1,0 +1,2650 @@
+//! P0-2 slice 1: non-destructive traffic accounting with a minimal durable obligation ledger.
+//!
+//! This module is deliberately small and self-contained (no new dependencies, no background tasks,
+//! no config surface, no management CLI). It implements the approved default "Plan A":
+//!
+//! * Xray counters are read through [`XrayClient::read_stat`] only (`reset=false`, never cleared).
+//! * Each sample durably commits the new obligations **and** the advanced counter watermarks in the
+//!   same checksummed ledger frame (`write_all` + `sync_all` on `config_dir/traffic-ledger.jsonl`).
+//! * Before the first socket write of an automatic report, an `attempt_started` frame is made durable
+//!   (`in_flight`). A protocol acknowledgement is followed by a durable `acked` frame. Any error, or a
+//!   failure to persist the terminal frame, leaves the records `ambiguous`, pauses further automatic
+//!   reporting for that target, and never puts them back to `pending`.
+//! * Only SSpanel, PMpanel and Proxypanel (the clients with verified strict success envelopes) are
+//!   auto-sent. Everything else stays durable-local `pending` in this slice.
+//! * `disable_upload_traffic=true` only stops reporting: no reset, no deletion, no new obligations;
+//!   watermarks still advance so re-enabling reports only later increments.
+//!
+//! The ledger never stores e-mail addresses, UUIDs, tokens or raw counter names: counters are keyed by
+//! a SHA-256 of their full name, and obligations only carry the numeric panel uid plus integer bytes.
+
+use crate::api::{Api, UserInfo, UserTraffic};
+use crate::xray::grpc::StatRead;
+use crate::xray::user::build_user_tag;
+use crate::xray::XrayClient;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Fixed ledger filename inside the resolved config directory. No configuration knob is added.
+pub const TRAFFIC_LEDGER_FILE: &str = "traffic-ledger.jsonl";
+const LEDGER_VERSION: u32 = 1;
+
+/// Lifecycle of one durable local obligation. `InFlight` on disk after a crash is treated as
+/// `Ambiguous` on recovery (see `load_and_open`); it is never auto-sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordState {
+    Pending,
+    InFlight,
+    Acked,
+    Ambiguous,
+}
+
+impl RecordState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecordState::Pending => "pending",
+            RecordState::InFlight => "in_flight",
+            RecordState::Acked => "acked",
+            RecordState::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+/// A durable obligation: bytes observed in one target/generation sample for one panel user.
+/// Both values are non-negative integer bytes. No credentials or counter names are stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObligationRecord {
+    pub id: String,
+    pub target: String,
+    pub generation: String,
+    pub uid: i64,
+    pub upload: i64,
+    pub download: i64,
+    pub state: RecordState,
+    pub attempts: u32,
+}
+
+/// Read-only segment of a target's in-memory byte counts; one entry per durable watermark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatermarkView {
+    pub target: String,
+    pub generation: String,
+    /// Lowercase SHA-256 hex of the full counter name (`user>>>...>>>traffic>>>uplink|downlink`).
+    pub counter: String,
+    pub value: i64,
+}
+
+/// A counter frozen by an anomaly (negative value, regression, or Missing after a known watermark).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenCounterView {
+    pub target: String,
+    pub generation: String,
+    pub counter: String,
+    pub reason: String,
+}
+
+/// Read-only snapshot for logs/tests. This slice has no export/CLI/management surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrafficSnapshot {
+    pub generation: String,
+    pub ledger_path: PathBuf,
+    /// Corruption / unsupported format / unrecoverable rollback failure. When set, the manager is
+    /// fail-closed: it never sends and never appends until a successful restart.
+    pub ledger_error: Option<String>,
+    pub last_error: Option<String>,
+    /// Set when an ACK/error terminal state could not be made durable. No further auto-send happens
+    /// in this process (records stay in memory as ambiguous; disk still has `attempt_started`).
+    pub auto_send_halted: Option<String>,
+    pub records: Vec<ObligationRecord>,
+    pub watermarks: Vec<WatermarkView>,
+    pub frozen: Vec<FrozenCounterView>,
+    pub paused_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntervalDelta {
+    pub uid: i64,
+    pub upload: i64,
+    pub download: i64,
+}
+
+/// One user's two non-destructive readings for this cycle. `user_tag` is only used transiently to
+/// hash the full counter name and is never written to the ledger.
+#[derive(Debug, Clone)]
+pub struct SampledUser {
+    pub uid: i64,
+    pub user_tag: String,
+    pub up: StatRead,
+    pub down: StatRead,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SampleOutcome {
+    /// Newly committed pending records (empty when disabled, when there is no delta, or on failure).
+    pub created: Vec<ObligationRecord>,
+    /// Per-cycle interval bytes usable by the existing auto-speed-limit logic. Only users whose up
+    /// and down readings were both non-error, non-anomalous and non-negative, and whose watermark
+    /// advance / obligations were durably committed, appear here. Never raw cumulative values.
+    pub interval_deltas: Vec<IntervalDelta>,
+    pub warnings: Vec<String>,
+    pub ledger_error: Option<String>,
+    pub committed_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DispatchOutcome {
+    /// Record ids whose `attempt_started` frame was durable before the one network call.
+    pub attempted_ids: Vec<String>,
+    pub acked_ids: Vec<String>,
+    pub ambiguous_ids: Vec<String>,
+    /// `local_only`, `upload_disabled`, `target_paused`, `ledger_error`, `auto_send_halted`,
+    /// `no_pending` or `none`.
+    pub skipped: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CycleReport {
+    pub sample: SampleOutcome,
+    pub dispatch: DispatchOutcome,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StoredRecord {
+    id: String,
+    target: String,
+    generation: String,
+    uid: i64,
+    upload: i64,
+    download: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct WatermarkFrame {
+    target: String,
+    generation: String,
+    counter: String,
+    value: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct FrozenFrame {
+    target: String,
+    generation: String,
+    counter: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LedgerEvent {
+    Commit {
+        generation: String,
+        records: Vec<StoredRecord>,
+        watermarks: Vec<WatermarkFrame>,
+        /// Complete frozen-counter set for this manager, persisted so anomalies survive restart.
+        frozen: Vec<FrozenFrame>,
+    },
+    AttemptStarted {
+        attempt_no: u32,
+        record_ids: Vec<String>,
+    },
+    Acked {
+        record_ids: Vec<String>,
+    },
+    Ambiguous {
+        record_ids: Vec<String>,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Frame {
+    v: u32,
+    seq: u64,
+    checksum: String,
+    event: LedgerEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct WatermarkKey {
+    target: String,
+    generation: String,
+    counter: String,
+}
+
+/// Exactly the three clients whose current success envelope is strict and verified in the contract.
+/// The V2Board aliases (V2board/NewV2board/Xboard), V2RaySocks, GoV2Panel and BunPanel stay local-only.
+pub fn is_auto_send_panel(panel_type: &str) -> bool {
+    matches!(panel_type, "SSpanel" | "PMpanel" | "Proxypanel")
+}
+
+/// Normalize an API base URL for fingerprinting without retaining credentials, query strings or
+/// fragments: strips userinfo (`user:pass@`), query (`?...`), fragment (`#...`), surrounding
+/// whitespace and trailing slashes, then lowercases ASCII for a stable scheme/host/path spelling.
+fn normalize_api_host(api_host: &str) -> String {
+    let trimmed = api_host.trim();
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let without_userinfo = match without_query.find("://") {
+        Some(pos) => {
+            let authority_start = pos + 3;
+            let after_scheme = &without_query[authority_start..];
+            // Userinfo can only appear in the authority component, never in the path.
+            let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+            let (authority, rest) = after_scheme.split_at(authority_end);
+            match authority.rfind('@') {
+                Some(at) => format!("{}{}{}", &without_query[..authority_start], &authority[at + 1..], rest),
+                None => without_query.to_string(),
+            }
+        }
+        None => without_query.to_string(),
+    };
+    without_userinfo.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Deterministic, opaque SHA-256 target id (64 lowercase hex chars). It covers panel type,
+/// normalized api_host and node id, but the ledger/snapshot only ever see this hash: raw hosts,
+/// userinfo, query tokens, internal addresses, e-mails and API keys are never persisted. Logs use
+/// the numeric node id separately.
+pub fn target_key(panel_type: &str, api_host: &str, node_id: i64) -> String {
+    let normalized_host = normalize_api_host(api_host);
+    let mut hasher = Sha256::new();
+    hasher.update(b"xrayr-traffic-target-v1\0");
+    hasher.update(panel_type.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(normalized_host.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(node_id.to_le_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn random_generation() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn counter_hash(full_counter_name: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(full_counter_name.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn frame_checksum(v: u32, seq: u64, event: &LedgerEvent) -> Result<String, String> {
+    let event_json = serde_json::to_string(event).map_err(|e| format!("serialize ledger event failed: {}", e))?;
+    let mut hasher = Sha256::new();
+    hasher.update(format!("v={}|seq={}|event=", v, seq).as_bytes());
+    hasher.update(event_json.as_bytes());
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[derive(Default)]
+struct ReplayState {
+    records: BTreeMap<String, ObligationRecord>,
+    watermarks: HashMap<WatermarkKey, i64>,
+    frozen: HashMap<WatermarkKey, String>,
+    paused_targets: HashSet<String>,
+}
+
+impl ReplayState {
+    fn apply(&mut self, event: &LedgerEvent) -> Result<(), String> {
+        match event {
+            LedgerEvent::Commit {
+                generation,
+                records,
+                watermarks,
+                frozen,
+            } => {
+                if generation.is_empty() {
+                    return Err("commit event has empty generation".into());
+                }
+                for record in records {
+                    if record.id.is_empty()
+                        || record.target.is_empty()
+                        || record.generation.is_empty()
+                        || record.upload < 0
+                        || record.download < 0
+                        || record.upload == 0 && record.download == 0
+                    {
+                        return Err(format!("invalid obligation record {}", record.id));
+                    }
+                    if record.generation != *generation {
+                        return Err(format!("record {} generation mismatch", record.id));
+                    }
+                    if self.records.contains_key(&record.id) {
+                        return Err(format!("duplicate record id {}", record.id));
+                    }
+                    self.records.insert(
+                        record.id.clone(),
+                        ObligationRecord {
+                            id: record.id.clone(),
+                            target: record.target.clone(),
+                            generation: record.generation.clone(),
+                            uid: record.uid,
+                            upload: record.upload,
+                            download: record.download,
+                            state: RecordState::Pending,
+                            attempts: 0,
+                        },
+                    );
+                }
+                for mark in watermarks {
+                    if mark.target.is_empty() || mark.generation.is_empty() || mark.counter.is_empty() || mark.value < 0 {
+                        return Err("invalid watermark entry".into());
+                    }
+                    if mark.generation != *generation {
+                        return Err("watermark generation mismatch".into());
+                    }
+                    let key = WatermarkKey {
+                        target: mark.target.clone(),
+                        generation: mark.generation.clone(),
+                        counter: mark.counter.clone(),
+                    };
+                    if let Some(previous) = self.watermarks.get(&key) {
+                        if mark.value < *previous {
+                            return Err(format!("watermark regression for counter {}", mark.counter));
+                        }
+                    }
+                    self.watermarks.insert(key, mark.value);
+                }
+                for mark in frozen {
+                    if mark.target.is_empty()
+                        || mark.generation.is_empty()
+                        || mark.counter.is_empty()
+                        || mark.reason.is_empty()
+                    {
+                        return Err("invalid frozen-counter entry".into());
+                    }
+                    if mark.generation != *generation {
+                        return Err("frozen-counter generation mismatch".into());
+                    }
+                    self.frozen.insert(
+                        WatermarkKey {
+                            target: mark.target.clone(),
+                            generation: mark.generation.clone(),
+                            counter: mark.counter.clone(),
+                        },
+                        mark.reason.clone(),
+                    );
+                }
+                Ok(())
+            }
+            LedgerEvent::AttemptStarted { attempt_no, record_ids } => {
+                if *attempt_no == 0 || record_ids.is_empty() {
+                    return Err("invalid attempt_started event".into());
+                }
+                for id in record_ids {
+                    let record = self.records.get_mut(id).ok_or_else(|| format!("attempt for unknown record {}", id))?;
+                    if record.state != RecordState::Pending {
+                        return Err(format!("attempt for record {} in state {}", id, record.state.as_str()));
+                    }
+                    record.state = RecordState::InFlight;
+                    record.attempts = *attempt_no;
+                }
+                Ok(())
+            }
+            LedgerEvent::Acked { record_ids } => {
+                if record_ids.is_empty() {
+                    return Err("empty acked event".into());
+                }
+                for id in record_ids {
+                    let record = self.records.get_mut(id).ok_or_else(|| format!("ack for unknown record {}", id))?;
+                    if record.state != RecordState::InFlight {
+                        return Err(format!("ack for record {} in state {}", id, record.state.as_str()));
+                    }
+                    record.state = RecordState::Acked;
+                }
+                Ok(())
+            }
+            LedgerEvent::Ambiguous { record_ids, .. } => {
+                if record_ids.is_empty() {
+                    return Err("empty ambiguous event".into());
+                }
+                for id in record_ids {
+                    let record = self.records.get_mut(id).ok_or_else(|| format!("ambiguous for unknown record {}", id))?;
+                    if record.state != RecordState::InFlight {
+                        return Err(format!("ambiguous for record {} in state {}", id, record.state.as_str()));
+                    }
+                    record.state = RecordState::Ambiguous;
+                    self.paused_targets.insert(record.target.clone());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+struct Inner {
+    file: Option<File>,
+    state: ReplayState,
+    next_seq: u64,
+    /// The in-memory frozen set gained an entry that is not yet part of a committed frame.
+    frozen_dirty: bool,
+    failed_closed: Option<String>,
+    last_error: Option<String>,
+    auto_send_halted: Option<String>,
+    #[cfg(any(test, feature = "test-utils"))]
+    fail_next_append: Option<(TestEventTag, TestFailure)>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestEventTag {
+    Commit,
+    AttemptStarted,
+    Acked,
+    Ambiguous,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestFailure {
+    PartialWrite,
+    SyncFailure,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn test_event_tag(event: &LedgerEvent) -> TestEventTag {
+    match event {
+        LedgerEvent::Commit { .. } => TestEventTag::Commit,
+        LedgerEvent::AttemptStarted { .. } => TestEventTag::AttemptStarted,
+        LedgerEvent::Acked { .. } => TestEventTag::Acked,
+        LedgerEvent::Ambiguous { .. } => TestEventTag::Ambiguous,
+    }
+}
+
+impl Inner {
+    #[cfg(any(test, feature = "test-utils"))]
+    fn take_injected_failure(&mut self, tag: TestEventTag) -> Option<TestFailure> {
+        match self.fail_next_append {
+            Some((wanted, mode)) if wanted == tag => {
+                self.fail_next_append = None;
+                Some(mode)
+            }
+            _ => None,
+        }
+    }
+
+    /// Append one checksummed frame with a single `write_all` followed by `sync_all`. On any I/O
+    /// error the file is truncated back to its previous committed length; if that rollback itself
+    /// fails the ledger becomes permanently fail-closed for this process.
+    fn append_event(&mut self, event: LedgerEvent) -> Result<u64, String> {
+        if let Some(err) = &self.failed_closed {
+            return Err(err.clone());
+        }
+        let seq = self.next_seq;
+        let event_json = serde_json::to_string(&event).map_err(|e| format!("serialize ledger event failed: {}", e))?;
+        let checksum = frame_checksum(LEDGER_VERSION, seq, &event)?;
+        let line = format!(
+            "{{\"v\":{},\"seq\":{},\"checksum\":\"{}\",\"event\":{}}}\n",
+            LEDGER_VERSION, seq, checksum, event_json
+        );
+        let bytes = line.as_bytes();
+        #[cfg(any(test, feature = "test-utils"))]
+        let injected = self.take_injected_failure(test_event_tag(&event));
+        let Some(file) = self.file.as_mut() else {
+            let msg = "traffic ledger file is not open".to_string();
+            self.failed_closed = Some(msg.clone());
+            return Err(msg);
+        };
+        let original_len = match file.metadata() {
+            Ok(meta) => meta.len(),
+            Err(e) => {
+                let msg = format!("traffic ledger metadata failed: {}", e);
+                self.failed_closed = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        let result: std::io::Result<()> = (|| {
+            file.seek(SeekFrom::Start(original_len))?;
+            #[cfg(any(test, feature = "test-utils"))]
+            if injected == Some(TestFailure::PartialWrite) {
+                let cut = bytes.len() / 2;
+                file.write_all(&bytes[..cut])?;
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "injected partial ledger write"));
+            }
+            file.write_all(bytes)?;
+            #[cfg(any(test, feature = "test-utils"))]
+            if injected == Some(TestFailure::SyncFailure) {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "injected fsync failure"));
+            }
+            file.sync_all()
+        })();
+        if let Err(e) = result {
+            // Roll back any partially written bytes. The frame was never acknowledged as committed,
+            // so the in-memory sequence/watermarks/records stay untouched and the delta can be
+            // re-sampled from the still-intact Xray counter on a later cycle.
+            let rollback = match self.file.as_mut() {
+                Some(f) => f.set_len(original_len).and_then(|_| f.sync_all()),
+                None => Err(std::io::Error::new(std::io::ErrorKind::Other, "ledger handle missing")),
+            };
+            let msg = format!("traffic ledger append failed at seq {}: {}", seq, e);
+            self.last_error = Some(msg.clone());
+            if let Err(rollback_err) = rollback {
+                let fatal = format!("{}; rollback also failed: {} (fail-closed)", msg, rollback_err);
+                self.failed_closed = Some(fatal.clone());
+                return Err(fatal);
+            }
+            return Err(msg);
+        }
+        self.next_seq = seq + 1;
+        self.last_error = None;
+        if let Err(e) = self.state.apply(&event) {
+            // A frame we just wrote is not applicable to in-memory state. Fail closed rather than
+            // guessing; a restart will replay the durable file through full validation.
+            let fatal = format!("traffic ledger committed event could not be applied: {} (fail-closed)", e);
+            self.failed_closed = Some(fatal.clone());
+            return Err(fatal);
+        }
+        Ok(seq)
+    }
+
+    fn mark_ambiguous_in_memory(&mut self, ids: &[String]) {
+        for id in ids {
+            if let Some(record) = self.state.records.get_mut(id) {
+                if record.state != RecordState::Acked {
+                    record.state = RecordState::Ambiguous;
+                    if record.attempts == 0 {
+                        record.attempts = 1;
+                    }
+                    self.state.paused_targets.insert(record.target.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Open (or create) `config_dir/traffic-ledger.jsonl`, acquire a **lifetime exclusive OS lock** on
+/// the opened file handle, and only then read/replay/validate/truncate it. The returned `File` is
+/// stored in the manager for its whole lifetime, so the lock is held until the manager is dropped.
+///
+/// A second manager/process opening the same ledger gets a lock failure and returns an error
+/// *without reading, truncating, appending or sending anything*; it becomes fail-closed. A trailing
+/// fragment without a newline is an uncommitted torn tail and is truncated away only by the lock
+/// owner; any complete frame with bad JSON/version/checksum/sequence or an invalid state transition
+/// is corruption and leaves the file byte-for-byte untouched (the failed manager also drops its
+/// handle/lock).
+fn open_ledger_file(path: &Path) -> Result<(File, ReplayState, u64), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create traffic ledger directory failed: {}", e))?;
+        }
+    }
+    // Open with read+write+create (never truncate) first. `try_lock` is std's exclusive file lock
+    // (`LockFileEx` on Windows, `flock` on Unix), stable since Rust 1.89; no new dependency is used.
+    // On any lock error the local handle is dropped immediately and the caller never sees a File.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)
+        .map_err(|e| format!("open traffic ledger {} failed: {}", path.display(), e))?;
+    if let Err(e) = file.try_lock() {
+        return Err(format!("traffic ledger {} is locked by another writer: {}", path.display(), e));
+    }
+    // Only the lock owner reads the committed bytes; use the locked handle itself (no second
+    // unmanaged handle).
+    let mut existing = Vec::new();
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_to_end(&mut existing))
+        .map_err(|e| format!("read traffic ledger {} failed: {}", path.display(), e))?;
+    let last_newline = existing.iter().rposition(|b| *b == b'\n');
+    let committed_len = match last_newline {
+        Some(pos) => pos + 1,
+        None => 0,
+    };
+    let torn_len = existing.len() - committed_len;
+    let mut state = ReplayState::default();
+    let committed = &existing[..committed_len];
+    let mut expected_seq = 1u64;
+    for (idx, raw_line) in committed.split(|b| *b == b'\n').enumerate() {
+        if raw_line.is_empty() {
+            // Only the final split artefact after the last newline is empty; an embedded empty line
+            // is a corrupt/truncated frame in the middle of the ledger.
+            if idx == committed.split(|b| *b == b'\n').count() - 1 {
+                continue;
+            }
+            return Err(format!("traffic ledger corruption at line {}: empty frame", idx + 1));
+        }
+        let line = std::str::from_utf8(raw_line)
+            .map_err(|_| format!("traffic ledger corruption at line {}: invalid utf-8", idx + 1))?;
+        let frame: Frame = serde_json::from_str(line)
+            .map_err(|e| format!("traffic ledger corruption at line {}: invalid frame: {}", idx + 1, e))?;
+        if frame.v != LEDGER_VERSION {
+            return Err(format!(
+                "traffic ledger unsupported version {} at seq {} (expected {})",
+                frame.v, frame.seq, LEDGER_VERSION
+            ));
+        }
+        if frame.seq != expected_seq {
+            return Err(format!(
+                "traffic ledger sequence gap/corruption: got seq {}, expected {}",
+                frame.seq, expected_seq
+            ));
+        }
+        let expected_checksum = frame_checksum(frame.v, frame.seq, &frame.event)?;
+        if frame.checksum != expected_checksum {
+            return Err(format!("traffic ledger checksum mismatch at seq {}", frame.seq));
+        }
+        state
+            .apply(&frame.event)
+            .map_err(|e| format!("traffic ledger invalid event at seq {}: {}", frame.seq, e))?;
+        expected_seq += 1;
+    }
+
+    // Any records left in flight by a crash/restart are ambiguous forever in this slice.
+    let inflight: Vec<String> = state
+        .records
+        .values()
+        .filter(|r| r.state == RecordState::InFlight)
+        .map(|r| r.id.clone())
+        .collect();
+    for id in inflight {
+        if let Some(record) = state.records.get_mut(&id) {
+            record.state = RecordState::Ambiguous;
+            state.paused_targets.insert(record.target.clone());
+        }
+    }
+
+    if torn_len > 0 {
+        tracing::warn!(
+            path = %path.display(),
+            torn_tail_bytes = torn_len,
+            "traffic ledger: discarding uncommitted torn tail (it was never fsynced as a complete frame)"
+        );
+        file.set_len(committed_len as u64)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("traffic ledger torn-tail rollback failed: {}", e))?;
+    } else {
+        let _ = file.sync_all();
+    }
+    Ok((file, state, expected_seq))
+}
+
+pub struct TrafficManager {
+    path: PathBuf,
+    generation: String,
+    inner: Mutex<Inner>,
+    cycle_lock: tokio::sync::Mutex<()>,
+}
+
+fn short_counter(counter: &str) -> &str {
+    &counter[..counter.len().min(12)]
+}
+
+/// A usable per-direction result. `delta` is the increment for obligations/records; `interval_ok`
+/// means the direction is an explicit, non-error, non-negative observed counter value (including a
+/// legitimate unchanged zero) whose watermark is already durable or is being committed this cycle.
+/// Positively `Missing`-and-never-seen is a known zero for obligations but not a durable observed
+/// counter value, so it does not feed the auto-speed-limit interval by itself.
+struct DirectionDelta {
+    delta: i64,
+    interval_ok: bool,
+}
+
+/// Evaluate one direction against its persisted watermark/frozen state. `None` means a read error,
+/// anomaly or frozen counter: this direction must not contribute bytes or an interval this cycle.
+fn evaluate_direction(
+    key: &WatermarkKey,
+    reading: &StatRead,
+    state: &mut ReplayState,
+    planned: &mut BTreeMap<WatermarkKey, i64>,
+    warnings: &mut Vec<String>,
+) -> Option<DirectionDelta> {
+    if state.frozen.contains_key(key) {
+        return None;
+    }
+    let existing = state.watermarks.get(key).copied();
+    let freeze = |frozen: &mut HashMap<WatermarkKey, String>, warnings: &mut Vec<String>, reason: &str| {
+        frozen.insert(key.clone(), reason.to_string());
+        let msg = format!(
+            "traffic counter anomaly target={} generation={} counter={} reason={}; counter frozen (no bytes reported or cleared)",
+            key.target,
+            key.generation,
+            short_counter(&key.counter),
+            reason
+        );
+        tracing::warn!("{}", msg);
+        warnings.push(msg);
+    };
+    match reading {
+        StatRead::Value(value) if *value < 0 => {
+            freeze(&mut state.frozen, warnings, "counter_anomaly: negative value");
+            None
+        }
+        StatRead::Value(value) => {
+            let base = existing.unwrap_or(0);
+            if *value < base {
+                freeze(&mut state.frozen, warnings, "counter_anomaly: value below persisted watermark");
+                return None;
+            }
+            let delta = *value - base;
+            if existing.is_none() || *value > base {
+                planned.insert(key.clone(), *value);
+            }
+            Some(DirectionDelta { delta, interval_ok: true })
+        }
+        StatRead::Missing => {
+            if existing.is_some() {
+                freeze(&mut state.frozen, warnings, "counter_anomaly: missing after persisted watermark");
+                None
+            } else {
+                // Positively unregistered and never seen before: a known zero, no watermark entry yet.
+                Some(DirectionDelta { delta: 0, interval_ok: false })
+            }
+        }
+        StatRead::TransportAmbiguous(_) => {
+            let msg = format!(
+                "traffic read transport-ambiguous target={} generation={} counter={}; watermark kept, nothing sent, will retry",
+                key.target,
+                key.generation,
+                short_counter(&key.counter)
+            );
+            tracing::warn!("{}", msg);
+            warnings.push(msg);
+            None
+        }
+        StatRead::OtherError(_) => {
+            let msg = format!(
+                "traffic read other-error target={} generation={} counter={}; watermark kept, nothing sent, will retry",
+                key.target,
+                key.generation,
+                short_counter(&key.counter)
+            );
+            tracing::warn!("{}", msg);
+            warnings.push(msg);
+            None
+        }
+    }
+}
+
+impl TrafficManager {
+    /// App-start entry point: random generation identifier for this managed Xray instance.
+    pub fn open(config_dir: &Path) -> Arc<Self> {
+        Arc::new(Self::open_with_generation(config_dir, random_generation()))
+    }
+
+    /// Deterministic entry point used by tests/recovery harnesses that need a stable generation id.
+    /// Normal runtime always uses [`TrafficManager::open`].
+    pub fn open_with_generation(config_dir: &Path, generation: String) -> Self {
+        let path = config_dir.join(TRAFFIC_LEDGER_FILE);
+        let (file, state, next_seq, startup_error) = match open_ledger_file(&path) {
+            Ok((file, state, next_seq)) => (Some(file), state, next_seq, None),
+            Err(err) => {
+                tracing::error!(path = %path.display(), "traffic ledger unavailable; reporting fails closed: {}", err);
+                (None, ReplayState::default(), 1, Some(err))
+            }
+        };
+        let inner = Inner {
+            file,
+            state,
+            next_seq,
+            frozen_dirty: false,
+            failed_closed: startup_error.clone(),
+            last_error: startup_error,
+            auto_send_halted: None,
+            #[cfg(any(test, feature = "test-utils"))]
+            fail_next_append: None,
+        };
+        Self {
+            path,
+            generation,
+            inner: Mutex::new(inner),
+            cycle_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn ledger_path(&self) -> PathBuf {
+        self.path.clone()
+    }
+
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    pub fn is_paused(&self, target: &str) -> bool {
+        self.inner.lock().unwrap().state.paused_targets.contains(target)
+    }
+
+    pub fn ledger_error(&self) -> Option<String> {
+        self.inner.lock().unwrap().failed_closed.clone()
+    }
+
+    /// Read-only state for logs/tests. Never mutates the ledger or record states.
+    pub fn snapshot(&self) -> TrafficSnapshot {
+        let inner = self.inner.lock().unwrap();
+        let mut records: Vec<ObligationRecord> = inner.state.records.values().cloned().collect();
+        records.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut watermarks: Vec<WatermarkView> = inner
+            .state
+            .watermarks
+            .iter()
+            .map(|(k, v)| WatermarkView {
+                target: k.target.clone(),
+                generation: k.generation.clone(),
+                counter: k.counter.clone(),
+                value: *v,
+            })
+            .collect();
+        watermarks.sort_by(|a, b| (&a.target, &a.generation, &a.counter).cmp(&(&b.target, &b.generation, &b.counter)));
+        let mut frozen: Vec<FrozenCounterView> = inner
+            .state
+            .frozen
+            .iter()
+            .map(|(k, reason)| FrozenCounterView {
+                target: k.target.clone(),
+                generation: k.generation.clone(),
+                counter: k.counter.clone(),
+                reason: reason.clone(),
+            })
+            .collect();
+        frozen.sort_by(|a, b| (&a.target, &a.generation, &a.counter).cmp(&(&b.target, &b.generation, &b.counter)));
+        let mut paused_targets: Vec<String> = inner.state.paused_targets.iter().cloned().collect();
+        paused_targets.sort();
+        TrafficSnapshot {
+            generation: self.generation.clone(),
+            ledger_path: self.path.clone(),
+            ledger_error: inner.failed_closed.clone(),
+            last_error: inner.last_error.clone(),
+            auto_send_halted: inner.auto_send_halted.clone(),
+            records,
+            watermarks,
+            frozen,
+            paused_targets,
+        }
+    }
+
+    /// Consume the non-destructive readings of one cycle. New obligations and all advanced
+    /// watermarks are committed together in exactly one checksummed frame. `disabled` (the
+    /// `disable_upload_traffic` switch) keeps advancing watermarks but creates no obligations.
+    pub fn sample(&self, target: &str, users: &[SampledUser], disabled: bool) -> SampleOutcome {
+        let mut out = SampleOutcome::default();
+        let generation = self.generation.clone();
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(err) = inner.failed_closed.clone() {
+            out.ledger_error = Some(err);
+            return out;
+        }
+        let mut planned_watermarks: BTreeMap<WatermarkKey, i64> = BTreeMap::new();
+        let mut planned_records: Vec<(i64, i64, i64)> = Vec::new();
+        let mut interval_candidates: Vec<IntervalDelta> = Vec::new();
+        let frozen_before = inner.state.frozen.len();
+
+        for user in users {
+            let up_name = format!("user>>>{}>>>traffic>>>uplink", user.user_tag);
+            let down_name = format!("user>>>{}>>>traffic>>>downlink", user.user_tag);
+            let up_key = WatermarkKey {
+                target: target.to_string(),
+                generation: generation.clone(),
+                counter: counter_hash(&up_name),
+            };
+            let down_key = WatermarkKey {
+                target: target.to_string(),
+                generation: generation.clone(),
+                counter: counter_hash(&down_name),
+            };
+            let up_delta = evaluate_direction(
+                &up_key,
+                &user.up,
+                &mut inner.state,
+                &mut planned_watermarks,
+                &mut out.warnings,
+            );
+            let down_delta = evaluate_direction(
+                &down_key,
+                &user.down,
+                &mut inner.state,
+                &mut planned_watermarks,
+                &mut out.warnings,
+            );
+            let record_up = up_delta.as_ref().map(|d| d.delta).unwrap_or(0);
+            let record_down = down_delta.as_ref().map(|d| d.delta).unwrap_or(0);
+            if !disabled && (record_up > 0 || record_down > 0) {
+                planned_records.push((user.uid, record_up, record_down));
+            }
+            if let (Some(up), Some(down)) = (&up_delta, &down_delta) {
+                // Include legitimate known-zero intervals so the controller can clear warning
+                // state only for explicit, durably committed zero observations (never for errors).
+                if up.interval_ok && down.interval_ok {
+                    interval_candidates.push(IntervalDelta {
+                        uid: user.uid,
+                        upload: up.delta,
+                        download: down.delta,
+                    });
+                }
+            }
+        }
+        let newly_frozen = inner.state.frozen.len() > frozen_before;
+        if newly_frozen {
+            inner.frozen_dirty = true;
+        }
+        let frozen_dirty = inner.frozen_dirty;
+
+        if planned_records.is_empty() && planned_watermarks.is_empty() && !frozen_dirty {
+            // Known-zero intervals whose watermarks are already durable are still reportable to the
+            // auto-speed-limit consumer; no ledger frame is needed because nothing changed.
+            out.interval_deltas = interval_candidates;
+            return out;
+        }
+        let seq = inner.next_seq;
+        let stored_records: Vec<StoredRecord> = planned_records
+            .iter()
+            .enumerate()
+            .map(|(idx, (uid, upload, download))| StoredRecord {
+                id: format!("r{:012}-{:03}", seq, idx),
+                target: target.to_string(),
+                generation: generation.clone(),
+                uid: *uid,
+                upload: *upload,
+                download: *download,
+            })
+            .collect();
+        let watermark_frames: Vec<WatermarkFrame> = planned_watermarks
+            .iter()
+            .map(|(key, value)| WatermarkFrame {
+                target: key.target.clone(),
+                generation: key.generation.clone(),
+                counter: key.counter.clone(),
+                value: *value,
+            })
+            .collect();
+        let mut frozen_frames: Vec<FrozenFrame> = inner
+            .state
+            .frozen
+            .iter()
+            // Earlier generations' frozen marks were persisted by their own frames; this frame
+            // carries the complete frozen set for the current managed generation only.
+            .filter(|(key, _)| key.generation == generation)
+            .map(|(key, reason)| FrozenFrame {
+                target: key.target.clone(),
+                generation: key.generation.clone(),
+                counter: key.counter.clone(),
+                reason: reason.clone(),
+            })
+            .collect();
+        frozen_frames.sort_by(|a, b| (&a.target, &a.generation, &a.counter).cmp(&(&b.target, &b.generation, &b.counter)));
+        let event = LedgerEvent::Commit {
+            generation: generation.clone(),
+            records: stored_records.clone(),
+            watermarks: watermark_frames,
+            frozen: frozen_frames,
+        };
+        match inner.append_event(event) {
+            Ok(committed_seq) => {
+                inner.frozen_dirty = false;
+                out.committed_seq = Some(committed_seq);
+                out.created = stored_records
+                    .iter()
+                    .filter_map(|record| inner.state.records.get(&record.id).cloned())
+                    .collect();
+                out.interval_deltas = interval_candidates;
+            }
+            Err(err) => {
+                tracing::error!(traffic_target = %target, "traffic sample was not durably committed; no obligation created and nothing will be sent for it: {}", err);
+                out.ledger_error = Some(err);
+            }
+        }
+        out
+    }
+
+    /// Send at most one automatic report for `target` if the panel type is whitelisted, uploading is
+    /// enabled, the target is not quarantined and there are durable pending records. The durable
+    /// `attempt_started` frame is written before the single network call; terminal state is appended
+    /// afterwards. No retry is ever performed here.
+    pub async fn dispatch_pending(
+        &self,
+        api: &Arc<dyn Api>,
+        target: &str,
+        panel_type: &str,
+        users: &[UserInfo],
+        disabled: bool,
+    ) -> DispatchOutcome {
+        let mut out = DispatchOutcome::default();
+        if !is_auto_send_panel(panel_type) {
+            out.skipped = Some("local_only".to_string());
+            return out;
+        }
+        if disabled {
+            out.skipped = Some("upload_disabled".to_string());
+            return out;
+        }
+        let (ids, batch) = {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(err) = inner.failed_closed.clone() {
+                out.skipped = Some("ledger_error".to_string());
+                out.error = Some(err);
+                return out;
+            }
+            if let Some(err) = inner.auto_send_halted.clone() {
+                out.skipped = Some("auto_send_halted".to_string());
+                out.error = Some(err);
+                return out;
+            }
+            if inner.state.paused_targets.contains(target) {
+                out.skipped = Some("target_paused".to_string());
+                return out;
+            }
+            // The whole durable backlog for this target goes out as one batch. Multiple pending
+            // records for the same uid (e.g. a recovered backlog) are merged into that uid's single
+            // upload/download pair; every record id stays mapped to the same batch and shares its
+            // acked/ambiguous terminal event. No record is ever dropped or sent twice.
+            let ids: Vec<String> = inner
+                .state
+                .records
+                .values()
+                .filter(|r| r.target == target && r.state == RecordState::Pending)
+                .map(|r| r.id.clone())
+                .collect();
+            if ids.is_empty() {
+                out.skipped = Some("no_pending".to_string());
+                return out;
+            }
+            let mut grouped: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+            for id in &ids {
+                let Some(record) = inner.state.records.get(id) else { continue };
+                let entry = grouped.entry(record.uid).or_insert((0, 0));
+                let (Some(upload), Some(download)) =
+                    (entry.0.checked_add(record.upload), entry.1.checked_add(record.download))
+                else {
+                    let err = format!("aggregate pending traffic for uid {} overflows int64", record.uid);
+                    tracing::error!(traffic_target = %target, "{}; nothing sent", err);
+                    out.skipped = Some("amount_overflow".to_string());
+                    out.error = Some(err);
+                    return out;
+                };
+                *entry = (upload, download);
+            }
+            let email_by_uid: HashMap<i64, String> = users.iter().map(|u| (u.uid, u.email.clone())).collect();
+            let batch: Vec<UserTraffic> = grouped
+                .into_iter()
+                .map(|(uid, (upload, download))| UserTraffic {
+                    uid,
+                    email: email_by_uid.get(&uid).cloned().unwrap_or_default(),
+                    upload,
+                    download,
+                })
+                .collect();
+            let attempt = LedgerEvent::AttemptStarted {
+                attempt_no: 1,
+                record_ids: ids.clone(),
+            };
+            if let Err(err) = inner.append_event(attempt) {
+                tracing::error!(traffic_target = %target, "could not persist attempt_started; report is NOT sent: {}", err);
+                out.skipped = Some("ledger_error".to_string());
+                out.error = Some(err);
+                return out;
+            }
+            out.attempted_ids = ids.clone();
+            (ids, batch)
+        };
+
+        // Exactly one network call. Never retried here, and the client's report_user_traffic uses
+        // Http::send_once so there is no hidden transport retry either.
+        let result = api.report_user_traffic(&batch).await;
+        let mut inner = self.inner.lock().unwrap();
+        match result {
+            Ok(()) => match inner.append_event(LedgerEvent::Acked { record_ids: ids.clone() }) {
+                Ok(_) => {
+                    out.acked_ids = ids.clone();
+                    tracing::info!(
+                        traffic_target = %target,
+                        panel_type = panel_type,
+                        records = ids.len(),
+                        "traffic report acknowledged by panel; acked state durable"
+                    );
+                }
+                Err(err) => {
+                    inner.mark_ambiguous_in_memory(&ids);
+                    let halted = format!("panel ACK received but terminal state could not be persisted: {}", err);
+                    if inner.auto_send_halted.is_none() {
+                        inner.auto_send_halted = Some(halted.clone());
+                    }
+                    tracing::error!(traffic_target = %target, "{}; records remain ambiguous and automatic sending is halted", halted);
+                    out.ambiguous_ids = ids.clone();
+                    out.error = Some(halted);
+                }
+            },
+            Err(err) => {
+                let ambiguous = LedgerEvent::Ambiguous {
+                    record_ids: ids.clone(),
+                    reason: format!("report_outcome_unknown at {}", now_unix_secs()),
+                };
+                match inner.append_event(ambiguous) {
+                    Ok(_) => {
+                        tracing::warn!(
+                            traffic_target = %target,
+                            panel_type = panel_type,
+                            records = ids.len(),
+                            "traffic report failed; outcome is ambiguous, target paused, no retry: {}",
+                            err
+                        );
+                    }
+                    Err(persist_err) => {
+                        inner.mark_ambiguous_in_memory(&ids);
+                        let halted = format!("traffic report failed ({}) and ambiguous state could not be persisted ({})", err, persist_err);
+                        if inner.auto_send_halted.is_none() {
+                            inner.auto_send_halted = Some(halted.clone());
+                        }
+                        tracing::error!(traffic_target = %target, "{}; records held ambiguous in memory, automatic sending is halted", halted);
+                    }
+                }
+                out.ambiguous_ids = ids.clone();
+                out.error = Some(err.to_string());
+            }
+        }
+        out
+    }
+
+    /// Full controller cycle: read every user's two counters non-destructively, commit one sample
+    /// frame, then attempt at most one automatic report. Serialized by `cycle_lock` so sampling and
+    /// ledger appends remain single-writer.
+    pub async fn collect_and_report(
+        &self,
+        client: &XrayClient,
+        api: &Arc<dyn Api>,
+        target: &str,
+        panel_type: &str,
+        tag: &str,
+        users: &[UserInfo],
+        disabled: bool,
+    ) -> CycleReport {
+        let _cycle = self.cycle_lock.lock().await;
+        let mut sampled = Vec::with_capacity(users.len());
+        for user in users {
+            let user_tag = build_user_tag(tag, user);
+            let up_name = format!("user>>>{}>>>traffic>>>uplink", user_tag);
+            let down_name = format!("user>>>{}>>>traffic>>>downlink", user_tag);
+            let up = client.read_stat(&up_name).await;
+            let down = client.read_stat(&down_name).await;
+            sampled.push(SampledUser {
+                uid: user.uid,
+                user_tag,
+                up,
+                down,
+            });
+        }
+        let sample = self.sample(target, &sampled, disabled);
+        let dispatch = self.dispatch_pending(api, target, panel_type, users, disabled).await;
+        CycleReport { sample, dispatch }
+    }
+
+    #[cfg(test)]
+    fn inject_failure(&self, tag: TestEventTag, mode: TestFailure) {
+        self.inner.lock().unwrap().fail_next_append = Some((tag, mode));
+    }
+
+    /// Test-only, `test-utils`-feature-gated fault injection hook for independent harnesses.
+    /// Injects one failure into the next ledger append of the given event kind. It is not compiled
+    /// into normal production builds.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn test_inject_next_append_failure(&self, tag: TestEventTag, mode: TestFailure) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.fail_next_append.is_some() {
+            return false;
+        }
+        inner.fail_next_append = Some((tag, mode));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{ApiError, ApiResult, ClientInfo, DetectResult, NodeInfo, NodeStatus, OnlineUser};
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, ChildStdout, Stdio};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Weak;
+
+    #[derive(Clone, Debug)]
+    enum FakeMode {
+        Ok,
+        Err(String),
+    }
+
+    type ReportHook = Box<dyn Fn(&[UserTraffic]) + Send + Sync>;
+
+    struct FakeApi {
+        calls: AtomicUsize,
+        batches: Mutex<Vec<Vec<UserTraffic>>>,
+        mode: Mutex<FakeMode>,
+        hook: Mutex<Option<ReportHook>>,
+    }
+
+    impl FakeApi {
+        fn ok() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                batches: Mutex::new(Vec::new()),
+                mode: Mutex::new(FakeMode::Ok),
+                hook: Mutex::new(None),
+            })
+        }
+        fn failing(message: &str) -> Arc<Self> {
+            let api = Self::ok();
+            api.set_mode(FakeMode::Err(message.to_string()));
+            api
+        }
+        fn set_mode(&self, mode: FakeMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+        fn batches(&self) -> Vec<Vec<UserTraffic>> {
+            self.batches.lock().unwrap().clone()
+        }
+        fn set_hook(&self, hook: ReportHook) {
+            *self.hook.lock().unwrap() = Some(hook);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Api for FakeApi {
+        async fn get_node_info(&self) -> ApiResult<NodeInfo> {
+            Err(ApiError::other("fake api: get_node_info not used"))
+        }
+        async fn get_user_list(&self) -> ApiResult<Vec<UserInfo>> {
+            Err(ApiError::other("fake api: get_user_list not used"))
+        }
+        async fn report_node_status(&self, _status: &NodeStatus) -> ApiResult<()> {
+            Ok(())
+        }
+        async fn report_node_online_users(&self, _online: &[OnlineUser]) -> ApiResult<()> {
+            Ok(())
+        }
+        async fn report_user_traffic(&self, traffic: &[UserTraffic]) -> ApiResult<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.batches.lock().unwrap().push(traffic.to_vec());
+            if let Some(hook) = self.hook.lock().unwrap().as_ref() {
+                hook(traffic);
+            }
+            match self.mode.lock().unwrap().clone() {
+                FakeMode::Ok => Ok(()),
+                FakeMode::Err(message) => Err(ApiError::other(message)),
+            }
+        }
+        fn describe(&self) -> ClientInfo {
+            ClientInfo::default()
+        }
+        async fn get_node_rule(&self) -> ApiResult<Vec<crate::api::DetectRule>> {
+            Ok(Vec::new())
+        }
+        async fn report_illegal(&self, _results: &[DetectResult]) -> ApiResult<()> {
+            Ok(())
+        }
+        fn debug(&self) {}
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let leaf = format!("xrayr-traffic-unit-{}-{}-{}", name, std::process::id(), id);
+        let preferred = std::env::var_os("XRAYR_TRAFFIC_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let mut candidates = vec![preferred.join(&leaf)];
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("traffic-unit-tmp").join(&leaf));
+        if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            candidates.push(PathBuf::from(target_dir).join("traffic-unit-tmp").join(&leaf));
+        }
+        let mut errors = Vec::new();
+        for dir in candidates {
+            let _ = std::fs::remove_dir_all(&dir);
+            match std::fs::create_dir_all(&dir) {
+                Ok(()) => return dir,
+                Err(e) => errors.push(format!("{}: {}", dir.display(), e)),
+            }
+        }
+        panic!("could not create a test temp directory: {}", errors.join("; "));
+    }
+
+    fn s(uid: i64, user_tag: &str, up: StatRead, down: StatRead) -> SampledUser {
+        SampledUser {
+            uid,
+            user_tag: user_tag.to_string(),
+            up,
+            down,
+        }
+    }
+
+    fn vals(uid: i64, tag: &str, up: i64, down: i64) -> SampledUser {
+        s(uid, tag, StatRead::Value(up), StatRead::Value(down))
+    }
+
+    fn ui(uid: i64, email: &str) -> UserInfo {
+        UserInfo {
+            uid,
+            email: email.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn kinds_from_text(text: &str) -> Vec<&'static str> {
+        text.lines()
+            .map(|line| {
+                let frame: Frame = serde_json::from_str(line).unwrap();
+                match frame.event {
+                    LedgerEvent::Commit { .. } => "commit",
+                    LedgerEvent::AttemptStarted { .. } => "attempt_started",
+                    LedgerEvent::Acked { .. } => "acked",
+                    LedgerEvent::Ambiguous { .. } => "ambiguous",
+                }
+            })
+            .collect()
+    }
+
+    /// The owner holds an exclusive OS lock (mandatory on Windows), so tests inspect the durable
+    /// bytes through the manager's own locked handle. Seeking is harmless: append_event always
+    /// seeks back to the committed length before writing.
+    fn live_bytes(mgr: &TrafficManager) -> Vec<u8> {
+        let mut inner = mgr.inner.lock().unwrap();
+        let file = inner.file.as_mut().expect("manager owns an open locked ledger handle");
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        buf
+    }
+
+    fn live_text(mgr: &TrafficManager) -> String {
+        String::from_utf8(live_bytes(mgr)).unwrap()
+    }
+
+    fn live_len(mgr: &TrafficManager) -> u64 {
+        live_bytes(mgr).len() as u64
+    }
+
+    fn live_event_kinds(mgr: &TrafficManager) -> Vec<&'static str> {
+        kinds_from_text(&live_text(mgr))
+    }
+
+    fn records_for(snapshot: &TrafficSnapshot, target: &str, state: RecordState) -> Vec<ObligationRecord> {
+        snapshot
+            .records
+            .iter()
+            .filter(|r| r.target == target && r.state == state)
+            .cloned()
+            .collect()
+    }
+
+    fn wm_values(snapshot: &TrafficSnapshot) -> Vec<i64> {
+        let mut values: Vec<i64> = snapshot.watermarks.iter().map(|w| w.value).collect();
+        values.sort_unstable();
+        values
+    }
+
+    const TAG: &str = "SSpanel_127.0.0.1_443|u@example.test|1";
+    // Opaque SHA-256-shaped test target ids. Production target ids come from `target_key`, which
+    // never embeds a host, userinfo, query token or other plaintext identifier.
+    const TARGET_A: &str = "7756b2f26670c823e5279c771a926254bf4e5f6a515f731b8896af481b658ea2";
+    const TARGET_B: &str = "2799cb4fa7b280bd97ef49873d5f4fa23b774500e5191fd91c9d87919d8581c7";
+
+    #[test]
+    fn new_generation_first_full_then_reopen_no_duplicate_then_only_diff() {
+        let dir = test_dir("gen");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-1".to_string());
+        let steady = [vals(1, TAG, 600, 1400)];
+        let first = mgr.sample(TARGET_A, &steady, false);
+        assert!(first.ledger_error.is_none());
+        assert_eq!(first.committed_seq, Some(1));
+        assert_eq!(first.created.len(), 1);
+        assert_eq!((first.created[0].upload, first.created[0].download), (600, 1400));
+        assert_eq!(first.created[0].state, RecordState::Pending);
+        assert_eq!(first.created[0].attempts, 0);
+        assert_eq!(first.interval_deltas, vec![IntervalDelta { uid: 1, upload: 600, download: 1400 }]);
+        let snap = mgr.snapshot();
+        assert_eq!(snap.generation, "gen-1");
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.watermarks.len(), 2);
+        assert!(snap.watermarks.iter().all(|w| w.generation == "gen-1"));
+        assert_eq!(snap.paused_targets, Vec::<String>::new());
+        // Counter names, e-mail addresses and other credentials never reach the durable file.
+        let raw = live_text(&mgr);
+        assert!(!raw.contains("u@example.test"), "ledger leaked an e-mail address");
+        assert!(!raw.contains("user>>>"), "ledger leaked a raw counter name");
+        assert!(!raw.contains("uuid"));
+        assert_eq!(live_event_kinds(&mgr), vec!["commit"]);
+        let ledger_len = live_len(&mgr);
+        drop(mgr);
+
+        // Reopen the SAME managed generation/kernel counters: no duplicate obligation for the same
+        // cumulative value, no new frame, watermark unchanged.
+        let reopened = TrafficManager::open_with_generation(&dir, "gen-1".to_string());
+        let again = reopened.sample(TARGET_A, &steady, false);
+        assert!(again.ledger_error.is_none());
+        assert!(again.created.is_empty());
+        assert_eq!(again.committed_seq, None);
+        // Same durable watermark, explicit Value readings: a known, durably observed zero interval.
+        assert_eq!(again.interval_deltas, vec![IntervalDelta { uid: 1, upload: 0, download: 0 }]);
+        assert_eq!(reopened.snapshot().records.len(), 1);
+        assert_eq!(live_len(&reopened), ledger_len);
+
+        // Later traffic only becomes the difference against the durable watermark.
+        let later = reopened.sample(TARGET_A, &[vals(1, TAG, 750, 2000)], false);
+        assert_eq!(later.committed_seq, Some(2));
+        assert_eq!(later.created.len(), 1);
+        assert_eq!((later.created[0].upload, later.created[0].download), (150, 600));
+        assert_eq!(later.interval_deltas, vec![IntervalDelta { uid: 1, upload: 150, download: 600 }]);
+        let snap2 = reopened.snapshot();
+        assert_eq!(snap2.records.len(), 2);
+        assert_eq!(wm_values(&snap2), vec![750, 2000]);
+        // Only one live owner per ledger: release this generation's lifetime lock before another
+        // manager opens the same file for the next generation.
+        drop(reopened);
+
+        // A new managed generation starts again from a zero baseline: its first read is the full
+        // amount for that generation, while the older generation's obligations stay untouched.
+        let new_gen = TrafficManager::open_with_generation(&dir, "gen-2".to_string());
+        let fresh = new_gen.sample(TARGET_A, &[vals(1, TAG, 50, 70)], false);
+        assert_eq!(fresh.committed_seq, Some(3));
+        assert_eq!((fresh.created[0].upload, fresh.created[0].download), (50, 70));
+        let snap3 = new_gen.snapshot();
+        assert_eq!(snap3.records.len(), 3);
+        assert_eq!(snap3.watermarks.len(), 4);
+        assert_eq!(snap3.watermarks.iter().filter(|w| w.generation == "gen-1").count(), 2);
+        assert_eq!(snap3.watermarks.iter().filter(|w| w.generation == "gen-2").count(), 2);
+        assert!(snap3.records.iter().any(|r| r.generation == "gen-1" && r.upload == 600));
+        drop(new_gen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fsync_or_partial_write_failure_does_not_advance_send_or_create_and_can_resample() {
+        for (mode_name, mode) in [("fsync", TestFailure::SyncFailure), ("partial", TestFailure::PartialWrite)] {
+            let dir = test_dir(&format!("iofail-{}", mode_name));
+            let mgr = TrafficManager::open_with_generation(&dir, format!("gen-{}", mode_name));
+            let fake = FakeApi::ok();
+            let api: Arc<dyn Api> = fake.clone();
+            let users = [ui(1, "u@example.test")];
+            mgr.inject_failure(TestEventTag::Commit, mode);
+            let failed = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+            assert!(failed.ledger_error.is_some(), "{}: expected visible ledger error", mode_name);
+            assert!(failed.created.is_empty());
+            assert!(failed.interval_deltas.is_empty(), "failed commit must not feed auto-limit");
+            assert_eq!(failed.committed_seq, None);
+            let snap = mgr.snapshot();
+            assert!(snap.records.is_empty());
+            assert!(snap.watermarks.is_empty());
+            assert!(snap.ledger_error.is_none(), "rollback succeeded, process may retry the source read");
+            assert!(snap.last_error.is_some());
+            assert_eq!(live_len(&mgr), 0, "partial bytes must be rolled back");
+            let skipped = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+            assert!(skipped.attempted_ids.is_empty());
+            assert_eq!(skipped.skipped.as_deref(), Some("no_pending"));
+            assert_eq!(fake.calls(), 0);
+
+            // The Xray counter was never cleared, so the same read now commits the full amount.
+            let retried = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+            assert!(retried.ledger_error.is_none());
+            assert_eq!(retried.committed_seq, Some(1), "failed frame must not consume a sequence number");
+            assert_eq!(retried.created.len(), 1);
+            assert_eq!((retried.created[0].upload, retried.created[0].download), (100, 200));
+            assert_eq!(retried.interval_deltas, vec![IntervalDelta { uid: 1, upload: 100, download: 200 }]);
+            assert_eq!(live_event_kinds(&mgr), vec!["commit"]);
+            let sent = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+            assert_eq!(sent.acked_ids.len(), 1);
+            assert_eq!(fake.calls(), 1);
+            drop(mgr);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn torn_tail_is_discarded_but_bad_complete_frames_fail_closed_preserving_file() {
+        // A) Uncommitted partial trailing bytes are discarded; earlier committed state survives.
+        let dir = test_dir("torn");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-torn".to_string());
+        let first = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert_eq!(first.committed_seq, Some(1));
+        let committed_len = live_len(&mgr);
+        drop(mgr);
+        {
+            use std::io::Write as _;
+            let mut f = OpenOptions::new().append(true).open(dir.join(TRAFFIC_LEDGER_FILE)).unwrap();
+            f.write_all(b"{\"v\":1,\"seq\":2,\"checksum\":\"deadbeef").unwrap();
+        }
+        assert!(std::fs::metadata(dir.join(TRAFFIC_LEDGER_FILE)).unwrap().len() > committed_len);
+        let reopened = TrafficManager::open_with_generation(&dir, "gen-torn".to_string());
+        let snap = reopened.snapshot();
+        assert!(snap.ledger_error.is_none(), "torn tail is not corruption: {:?}", snap.ledger_error);
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(records_for(&snap, TARGET_A, RecordState::Pending).len(), 1);
+        assert_eq!(live_len(&reopened), committed_len, "tail must be truncated");
+        let same = reopened.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert!(same.created.is_empty());
+        let next = reopened.sample(TARGET_A, &[vals(1, TAG, 110, 230)], false);
+        assert_eq!(next.committed_seq, Some(2), "sequence resumes after the last committed frame");
+        assert_eq!((next.created[0].upload, next.created[0].download), (10, 30));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // B) One complete frame corrupted in the middle of several: fail-closed, no skipping,
+        // no truncation, no overwrite, no send.
+        let dir = test_dir("corrupt");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-corrupt".to_string());
+        assert_eq!(mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false).committed_seq, Some(1));
+        assert_eq!(mgr.sample(TARGET_A, &[vals(1, TAG, 130, 250)], false).committed_seq, Some(2));
+        assert_eq!(mgr.sample(TARGET_A, &[vals(1, TAG, 170, 300)], false).committed_seq, Some(3));
+        drop(mgr);
+        let path = dir.join(TRAFFIC_LEDGER_FILE);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let marker = b"\"checksum\":\"";
+        let pos = bytes.windows(marker.len()).position(|w| w == marker).unwrap() + marker.len();
+        bytes[pos] = if bytes[pos] == b'0' { b'1' } else { b'0' };
+        std::fs::write(&path, &bytes).unwrap();
+        let corrupted = std::fs::read(&path).unwrap();
+        let broken = TrafficManager::open_with_generation(&dir, "gen-corrupt".to_string());
+        let snap = broken.snapshot();
+        assert!(snap.ledger_error.as_deref().unwrap_or("").contains("checksum mismatch"), "{:?}", snap.ledger_error);
+        assert!(snap.records.is_empty(), "must not replay a partial prefix as if it were the ledger");
+        assert_eq!(std::fs::read(&path).unwrap(), corrupted, "corrupt file must be preserved byte-for-byte");
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let users = [ui(1, "u@example.test")];
+        let sample = broken.sample(TARGET_A, &[vals(1, TAG, 500, 900)], false);
+        assert!(sample.ledger_error.is_some());
+        assert!(sample.created.is_empty());
+        let dispatch = broken.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+        assert_eq!(dispatch.skipped.as_deref(), Some("ledger_error"));
+        assert_eq!(fake.calls(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), corrupted, "fail-closed must not append or rewrite");
+        drop(broken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn attempt_started_is_durable_before_network_and_ack_closes_after_reopen() {
+        let dir = test_dir("attempt-ack");
+        let mgr = Arc::new(TrafficManager::open_with_generation(&dir, "gen-ack".to_string()));
+        let fake = FakeApi::ok();
+        let weak: Weak<TrafficManager> = Arc::downgrade(&mgr);
+        let observed: Arc<Mutex<Option<(Vec<ObligationRecord>, Vec<&'static str>)>>> = Arc::new(Mutex::new(None));
+        let observed_hook = observed.clone();
+        fake.set_hook(Box::new(move |_traffic| {
+            let manager = weak.upgrade().expect("manager alive during report");
+            let records = manager.snapshot().records;
+            let kinds = live_event_kinds(&manager);
+            *observed_hook.lock().unwrap() = Some((records, kinds));
+        }));
+        let api: Arc<dyn Api> = fake.clone();
+        let users = [ui(1, "u@example.test")];
+        let sampled = mgr.sample(TARGET_A, &[vals(1, TAG, 600, 1400)], false);
+        let id = sampled.created[0].id.clone();
+        let out = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+        assert_eq!(out.attempted_ids, vec![id.clone()]);
+        assert_eq!(out.acked_ids, vec![id.clone()]);
+        assert!(out.ambiguous_ids.is_empty());
+        assert!(out.error.is_none());
+        assert_eq!(fake.calls(), 1);
+        let batches = fake.batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 1);
+        assert_eq!(batches[0][0].uid, 1);
+        assert_eq!(batches[0][0].email, "u@example.test");
+        assert_eq!((batches[0][0].upload, batches[0][0].download), (600, 1400));
+        {
+            let seen = observed.lock().unwrap().clone().expect("hook ran inside network call");
+            assert_eq!(seen.0.len(), 1);
+            assert_eq!(seen.0[0].state, RecordState::InFlight, "network was called before durable in_flight intent");
+            assert_eq!(seen.0[0].attempts, 1);
+            assert_eq!(seen.1, vec!["commit", "attempt_started"], "attempt_started must be durable before the report; acked only afterwards");
+        }
+        let snap = mgr.snapshot();
+        assert_eq!(snap.records[0].state, RecordState::Acked);
+        assert_eq!(snap.records[0].attempts, 1);
+        assert!(snap.paused_targets.is_empty());
+        assert_eq!(live_event_kinds(&mgr), vec!["commit", "attempt_started", "acked"]);
+        drop(mgr);
+
+        // Reopen after a clean ACK: no pending/in-flight work is re-sent, and the same cumulative
+        // read does not create a duplicate obligation.
+        let reopened = Arc::new(TrafficManager::open_with_generation(&dir, "gen-ack".to_string()));
+        let snap = reopened.snapshot();
+        assert_eq!(snap.records[0].state, RecordState::Acked);
+        assert!(snap.paused_targets.is_empty());
+        let no_new = reopened.sample(TARGET_A, &[vals(1, TAG, 600, 1400)], false);
+        assert!(no_new.created.is_empty());
+        let out2 = reopened.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+        assert_eq!(out2.skipped.as_deref(), Some("no_pending"));
+        assert_eq!(fake.calls(), 1, "acked obligation was sent again after reopen");
+        assert_eq!(live_event_kinds(&reopened), vec!["commit", "attempt_started", "acked"]);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn attempt_started_write_failure_does_not_call_network_and_pending_can_be_sent_later() {
+        let dir = test_dir("attempt-fail");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-attempt-fail".to_string());
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let users = [ui(1, "u@example.test")];
+        let sampled = mgr.sample(TARGET_A, &[vals(1, TAG, 10, 20)], false);
+        let id = sampled.created[0].id.clone();
+        mgr.inject_failure(TestEventTag::AttemptStarted, TestFailure::SyncFailure);
+        let out = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+        assert_eq!(fake.calls(), 0, "report was sent even though durable attempt intent failed");
+        assert!(out.attempted_ids.is_empty());
+        assert_eq!(out.skipped.as_deref(), Some("ledger_error"));
+        assert!(out.error.as_deref().unwrap_or("").contains("fsync"));
+        let snap = mgr.snapshot();
+        assert_eq!(snap.records[0].state, RecordState::Pending, "never-attempted record stays pending after failed intent write");
+        assert_eq!(snap.records[0].attempts, 0);
+        assert!(snap.auto_send_halted.is_none());
+        assert_eq!(live_event_kinds(&mgr), vec!["commit"], "rolled-back attempt frame must not remain");
+        let out2 = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+        assert_eq!(out2.attempted_ids, vec![id.clone()]);
+        assert_eq!(out2.acked_ids, vec![id]);
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(mgr.snapshot().records[0].state, RecordState::Acked);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_error_is_attempted_once_persists_pause_and_other_target_is_independent() {
+        let dir = test_dir("ambiguous");
+        let mgr = Arc::new(TrafficManager::open_with_generation(&dir, "gen-amb".to_string()));
+        let fake = FakeApi::failing("simulated timeout after request may have been applied");
+        let api: Arc<dyn Api> = fake.clone();
+        let users_a = [ui(1, "ua@example.test")];
+        let first = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        let id1 = first.created[0].id.clone();
+        let out = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users_a, false).await;
+        assert_eq!(fake.calls(), 1, "ambiguous report must be tried exactly once");
+        assert_eq!(out.attempted_ids, vec![id1.clone()]);
+        assert!(out.acked_ids.is_empty());
+        assert_eq!(out.ambiguous_ids, vec![id1.clone()]);
+        let snap = mgr.snapshot();
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.records[0].state, RecordState::Ambiguous);
+        assert_eq!(snap.records[0].attempts, 1);
+        assert_eq!(snap.paused_targets, vec![TARGET_A.to_string()]);
+        assert_eq!(live_event_kinds(&mgr), vec!["commit", "attempt_started", "ambiguous"]);
+
+        // New traffic for the quarantined target is still sampled and persisted as new pending work,
+        // but no further automatic report is attempted for that target.
+        let second = mgr.sample(TARGET_A, &[vals(1, TAG, 150, 260)], false);
+        let id2 = second.created[0].id.clone();
+        assert_eq!((second.created[0].upload, second.created[0].download), (50, 60));
+        let blocked = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users_a, false).await;
+        assert_eq!(blocked.skipped.as_deref(), Some("target_paused"));
+        assert!(blocked.attempted_ids.is_empty());
+        assert_eq!(fake.calls(), 1);
+        let snap = mgr.snapshot();
+        assert_eq!(records_for(&snap, TARGET_A, RecordState::Pending).len(), 1);
+        assert_eq!(records_for(&snap, TARGET_A, RecordState::Pending)[0].id, id2);
+        drop(mgr);
+
+        // Restart: the original ambiguous record stays ambiguous/paused (never pending); the new
+        // pending record is durable but the target gate still blocks automatic sends.
+        let reopened = TrafficManager::open_with_generation(&dir, "gen-amb".to_string());
+        let snap = reopened.snapshot();
+        assert_eq!(records_for(&snap, TARGET_A, RecordState::Ambiguous).len(), 1);
+        assert_eq!(records_for(&snap, TARGET_A, RecordState::Pending).len(), 1);
+        assert_eq!(snap.paused_targets, vec![TARGET_A.to_string()]);
+        let blocked_after_restart = reopened.dispatch_pending(&api, TARGET_A, "SSpanel", &users_a, false).await;
+        assert_eq!(blocked_after_restart.skipped.as_deref(), Some("target_paused"));
+        assert_eq!(fake.calls(), 1);
+
+        // A different target is independent and can still be sent once after the panel recovers.
+        fake.set_mode(FakeMode::Ok);
+        let users_b = [ui(2, "ub@example.test")];
+        let b = reopened.sample(TARGET_B, &[vals(2, "SSpanel_127.0.0.1_443|ub@example.test|2", 300, 400)], false);
+        let id_b = b.created[0].id.clone();
+        let ok_b = reopened.dispatch_pending(&api, TARGET_B, "SSpanel", &users_b, false).await;
+        assert_eq!(ok_b.acked_ids, vec![id_b]);
+        assert_eq!(fake.calls(), 2);
+        let snap = reopened.snapshot();
+        assert_eq!(records_for(&snap, TARGET_B, RecordState::Acked).len(), 1);
+        assert_eq!(records_for(&snap, TARGET_A, RecordState::Ambiguous).len(), 1);
+        assert_eq!(records_for(&snap, TARGET_A, RecordState::Pending).len(), 1);
+        assert_eq!(snap.paused_targets, vec![TARGET_A.to_string()]);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn terminal_state_write_failure_keeps_records_ambiguous_never_pending_and_halts() {
+        // A) Panel ACK received, but durable `acked` append fails.
+        let dir = test_dir("ack-write-fail");
+        let mgr = Arc::new(TrafficManager::open_with_generation(&dir, "gen-terminal".to_string()));
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let users_a = [ui(1, "u@example.test")];
+        let first = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        let id = first.created[0].id.clone();
+        mgr.inject_failure(TestEventTag::Acked, TestFailure::SyncFailure);
+        let out = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users_a, false).await;
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(out.attempted_ids, vec![id.clone()]);
+        assert!(out.acked_ids.is_empty(), "ACK was received but terminal state was not durable");
+        assert_eq!(out.ambiguous_ids, vec![id.clone()]);
+        assert!(out.error.as_deref().unwrap_or("").contains("could not be persisted"), "{:?}", out.error);
+        let snap = mgr.snapshot();
+        assert_eq!(snap.records[0].state, RecordState::Ambiguous, "must not revert to pending or pretend acked");
+        assert_eq!(snap.records[0].attempts, 1);
+        assert_eq!(snap.paused_targets, vec![TARGET_A.to_string()]);
+        assert!(snap.auto_send_halted.is_some());
+        assert!(snap.ledger_error.is_none(), "rolled back frame leaves a valid ledger; auto-send is halted in memory");
+        assert_eq!(live_event_kinds(&mgr), vec!["commit", "attempt_started"], "acked frame was rolled back");
+        let again = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users_a, false).await;
+        assert_eq!(again.skipped.as_deref(), Some("auto_send_halted"));
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(mgr.snapshot().records[0].state, RecordState::Ambiguous);
+        drop(mgr);
+
+        // Restart replays durable attempt_started without a terminal state as ambiguous + paused.
+        let reopened = Arc::new(TrafficManager::open_with_generation(&dir, "gen-terminal".to_string()));
+        let snap = reopened.snapshot();
+        assert!(snap.ledger_error.is_none());
+        assert_eq!(snap.records[0].state, RecordState::Ambiguous);
+        assert_eq!(snap.records[0].attempts, 1);
+        assert_eq!(snap.paused_targets, vec![TARGET_A.to_string()]);
+        let refused = reopened.dispatch_pending(&api, TARGET_A, "SSpanel", &users_a, false).await;
+        assert_eq!(refused.skipped.as_deref(), Some("target_paused"));
+        assert_eq!(fake.calls(), 1, "in_flight/ACK-lost record was automatically resent after restart");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // B) Panel error AND ambiguous-terminal append failure: memory still ambiguous + paused.
+        let dir = test_dir("ambiguous-write-fail");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-amb-fail".to_string());
+        let bad = FakeApi::failing("simulated connection reset after send");
+        let bad_api: Arc<dyn Api> = bad.clone();
+        let first = mgr.sample(TARGET_B, &[vals(2, "tag|ub@example.test|2", 7, 9)], false);
+        let id = first.created[0].id.clone();
+        mgr.inject_failure(TestEventTag::Ambiguous, TestFailure::PartialWrite);
+        let out = mgr.dispatch_pending(&bad_api, TARGET_B, "SSpanel", &[ui(2, "ub@example.test")], false).await;
+        assert_eq!(bad.calls(), 1);
+        assert_eq!(out.ambiguous_ids, vec![id]);
+        let snap = mgr.snapshot();
+        assert_eq!(snap.records[0].state, RecordState::Ambiguous);
+        assert_eq!(snap.paused_targets, vec![TARGET_B.to_string()]);
+        assert!(snap.auto_send_halted.is_some());
+        assert_eq!(live_event_kinds(&mgr), vec!["commit", "attempt_started"]);
+        drop(mgr);
+        let reopened = TrafficManager::open_with_generation(&dir, "gen-amb-fail".to_string());
+        let snap = reopened.snapshot();
+        assert_eq!(snap.records[0].state, RecordState::Ambiguous);
+        assert_eq!(snap.paused_targets, vec![TARGET_B.to_string()]);
+        let refused = reopened.dispatch_pending(&bad_api, TARGET_B, "SSpanel", &[ui(2, "ub@example.test")], false).await;
+        assert_eq!(refused.skipped.as_deref(), Some("target_paused"));
+        assert_eq!(bad.calls(), 1);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disabled_is_stop_report_only_advances_watermark_creates_no_obligation_and_never_backfills() {
+        // A) Disabled from the first sample: watermark advances, no record exists, nothing is sent.
+        let dir = test_dir("disabled");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-disabled".to_string());
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let users = [ui(1, "u@example.test")];
+        let d1 = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], true);
+        assert!(d1.ledger_error.is_none());
+        assert_eq!(d1.committed_seq, Some(1), "watermark-only frame is still committed");
+        assert!(d1.created.is_empty(), "disabled must not create obligations");
+        let snap = mgr.snapshot();
+        assert!(snap.records.is_empty());
+        assert_eq!(wm_values(&snap), vec![100, 200]);
+        // Disabled still feeds auto-limit only from this durably committed interval, never raw totals.
+        assert_eq!(d1.interval_deltas, vec![IntervalDelta { uid: 1, upload: 100, download: 200 }]);
+        let off = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, true).await;
+        assert_eq!(off.skipped.as_deref(), Some("upload_disabled"));
+        assert!(off.attempted_ids.is_empty());
+        assert_eq!(fake.calls(), 0, "disabled must not send even for a whitelisted panel");
+
+        // Re-enable with the same counters: no backfill of disabled-period bytes.
+        let same = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert!(same.created.is_empty());
+        assert_eq!(same.committed_seq, None);
+        let none = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+        assert_eq!(none.skipped.as_deref(), Some("no_pending"));
+        assert_eq!(fake.calls(), 0);
+
+        // Only increments observed after re-enabling become obligations.
+        let after = mgr.sample(TARGET_A, &[vals(1, TAG, 150, 260)], false);
+        assert_eq!(after.created.len(), 1);
+        assert_eq!((after.created[0].upload, after.created[0].download), (50, 60));
+        assert_eq!(after.interval_deltas, vec![IntervalDelta { uid: 1, upload: 50, download: 60 }]);
+        let sent = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+        assert_eq!(sent.acked_ids.len(), 1);
+        assert_eq!(fake.calls(), 1);
+        let batches = fake.batches();
+        assert_eq!((batches[0][0].upload, batches[0][0].download), (50, 60), "disabled-period 100/200 must never be reported");
+        drop(mgr);
+
+        // Reopen same ledger: no extra obligation for old or disabled-period traffic.
+        let reopened = TrafficManager::open_with_generation(&dir, "gen-disabled".to_string());
+        let snap = reopened.snapshot();
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.records[0].state, RecordState::Acked);
+        assert_eq!((snap.records[0].upload, snap.records[0].download), (50, 60));
+        assert_eq!(wm_values(&snap), vec![150, 260]);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // B) Existing pre-disable pending records are retained intact; disabled-period samples add
+        // no obligations/records but still advance the watermark.
+        let dir = test_dir("disabled-existing");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-disabled-existing".to_string());
+        let first = mgr.sample(TARGET_B, &[vals(1, TAG, 10, 20)], false);
+        let old_id = first.created[0].id.clone();
+        let during = mgr.sample(TARGET_B, &[vals(1, TAG, 30, 40)], true);
+        assert!(during.created.is_empty());
+        assert_eq!(during.interval_deltas, vec![IntervalDelta { uid: 1, upload: 20, download: 20 }]);
+        let snap = mgr.snapshot();
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.records[0].id, old_id);
+        assert_eq!(snap.records[0].state, RecordState::Pending);
+        assert_eq!((snap.records[0].upload, snap.records[0].download), (10, 20));
+        assert_eq!(wm_values(&snap), vec![30, 40]);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn only_sspanel_pmpanel_proxypanel_are_auto_sent_all_other_panels_stay_local_pending() {
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let users = [ui(1, "u@example.test")];
+        let local_only = ["V2board", "NewV2board", "Xboard", "V2RaySocks", "GoV2Panel", "BunPanel"];
+        for (idx, panel) in local_only.iter().enumerate() {
+            let dir = test_dir(&format!("local-{}", idx));
+            let mgr = TrafficManager::open_with_generation(&dir, format!("gen-local-{}", idx));
+            let target = target_key(panel, "http://local.invalid", 41);
+            let sampled = mgr.sample(&target, &[vals(1, TAG, 11, 22)], false);
+            assert_eq!(sampled.created.len(), 1);
+            let out = mgr.dispatch_pending(&api, &target, panel, &users, false).await;
+            assert_eq!(out.skipped.as_deref(), Some("local_only"), "{panel}");
+            assert!(out.attempted_ids.is_empty(), "{panel}");
+            assert_eq!(fake.calls(), 0, "{panel} was auto-sent in this slice");
+            let snap = mgr.snapshot();
+            assert_eq!(snap.records.len(), 1, "{panel}");
+            assert_eq!(snap.records[0].state, RecordState::Pending, "{panel}: local-only stays durable pending");
+            assert_eq!(snap.records[0].attempts, 0, "{panel}");
+            assert_eq!(live_event_kinds(&mgr), vec!["commit"], "{panel}: no attempt frame for local-only");
+            assert!(!is_auto_send_panel(panel));
+            drop(mgr);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        for (idx, panel) in ["SSpanel", "PMpanel", "Proxypanel"].iter().enumerate() {
+            let dir = test_dir(&format!("whitelist-{}", idx));
+            let mgr = TrafficManager::open_with_generation(&dir, format!("gen-white-{}", idx));
+            let target = target_key(panel, "http://panel.invalid", 41);
+            let sampled = mgr.sample(&target, &[vals(1, TAG, 11, 22)], false);
+            let id = sampled.created[0].id.clone();
+            let before = fake.calls();
+            let out = mgr.dispatch_pending(&api, &target, panel, &users, false).await;
+            assert_eq!(out.acked_ids, vec![id], "{panel}");
+            assert_eq!(fake.calls(), before + 1, "{panel}");
+            assert_eq!(mgr.snapshot().records[0].state, RecordState::Acked, "{panel}");
+            assert!(is_auto_send_panel(panel));
+            drop(mgr);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn read_errors_keep_watermark_and_anomalies_freeze_only_the_affected_counter() {
+        let dir = test_dir("anomaly");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-anomaly".to_string());
+        let first = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert_eq!(first.created.len(), 1);
+
+        // Transport-ambiguous / other errors: old watermarks stay, nothing is created or frozen.
+        let errored = mgr.sample(
+            TARGET_A,
+            &[s(1, TAG, StatRead::TransportAmbiguous("unavailable".into()), StatRead::OtherError("internal".into()))],
+            false,
+        );
+        assert!(errored.created.is_empty());
+        assert_eq!(errored.committed_seq, None);
+        assert!(errored.interval_deltas.is_empty(), "errors must never feed auto-limit");
+        assert_eq!(errored.warnings.len(), 2);
+        let snap = mgr.snapshot();
+        assert!(snap.frozen.is_empty(), "transient read errors must not permanently freeze");
+        assert_eq!(wm_values(&snap), vec![100, 200]);
+        // Recovery re-reads the full cumulative and reports only the difference from the kept watermark.
+        let recovered = mgr.sample(TARGET_A, &[vals(1, TAG, 115, 225)], false);
+        assert_eq!((recovered.created[0].upload, recovered.created[0].download), (15, 25));
+        assert_eq!(recovered.interval_deltas, vec![IntervalDelta { uid: 1, upload: 15, download: 25 }]);
+
+        // Negative value: that direction is frozen; the valid opposite direction still commits alone.
+        let negative = mgr.sample(TARGET_A, &[s(1, TAG, StatRead::Value(-1), StatRead::Value(260))], false);
+        assert_eq!(negative.created.len(), 1);
+        assert_eq!((negative.created[0].upload, negative.created[0].download), (0, 35));
+        assert!(negative.interval_deltas.is_empty(), "both directions must be valid for auto-limit");
+        assert!(negative.warnings.iter().any(|w| w.contains("negative")));
+        let snap = mgr.snapshot();
+        assert_eq!(snap.frozen.len(), 1);
+        assert!(snap.frozen[0].reason.contains("negative"));
+        assert_eq!(wm_values(&snap), vec![115, 260], "frozen up watermark unchanged");
+
+        // The frozen counter is never read into bytes again, even when its value would look larger.
+        let still_frozen = mgr.sample(TARGET_A, &[vals(1, TAG, 999, 270)], false);
+        assert_eq!((still_frozen.created[0].upload, still_frozen.created[0].download), (0, 10));
+        assert_eq!(mgr.snapshot().frozen.len(), 1);
+        assert!(mgr.snapshot().records.iter().all(|r| r.upload >= 0 && r.download >= 0));
+
+        // Regression below the persisted watermark freezes that counter too.
+        let regressed = mgr.sample(TARGET_A, &[vals(1, TAG, 999, 250)], false);
+        assert!(regressed.created.is_empty(), "both directions invalid -> no bytes fabricated");
+        let snap = mgr.snapshot();
+        assert_eq!(snap.frozen.len(), 2);
+        assert!(snap.frozen.iter().any(|f| f.reason.contains("below persisted watermark")));
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Missing before any watermark = known unregistered zero, no record and no watermark; once it
+        // appears later its full value is the first obligation. Missing after a watermark freezes.
+        let dir = test_dir("missing");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-missing".to_string());
+        let never = mgr.sample(TARGET_B, &[s(1, TAG, StatRead::Missing, StatRead::Missing)], false);
+        assert!(never.created.is_empty());
+        assert_eq!(never.committed_seq, None);
+        assert!(never.interval_deltas.is_empty());
+        assert!(mgr.snapshot().watermarks.is_empty());
+        assert!(mgr.snapshot().frozen.is_empty());
+        let appeared = mgr.sample(TARGET_B, &[s(1, TAG, StatRead::Value(30), StatRead::Missing)], false);
+        assert_eq!(appeared.created.len(), 1);
+        assert_eq!((appeared.created[0].upload, appeared.created[0].download), (30, 0));
+        // down=Missing-without-watermark is a known zero for obligations but not a durable observed
+        // counter value, so the up-only observation does not feed the auto-limit interval.
+        assert!(appeared.interval_deltas.is_empty());
+        let disappeared = mgr.sample(TARGET_B, &[s(1, TAG, StatRead::Missing, StatRead::Value(40))], false);
+        assert_eq!(disappeared.created.len(), 1);
+        assert_eq!((disappeared.created[0].upload, disappeared.created[0].download), (0, 40));
+        assert!(disappeared.interval_deltas.is_empty());
+        let snap = mgr.snapshot();
+        assert_eq!(snap.frozen.len(), 1);
+        assert!(snap.frozen[0].reason.contains("missing after persisted watermark"));
+        assert_eq!(snap.watermarks.len(), 2);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_key_is_deterministic_opaque_sha256_and_never_embeds_host_or_credentials() {
+        let raw = "https://alice:s3cr3t@Internal.Panel.Example:8443/base/?token=TOP_SECRET#frag";
+        let id = target_key("SSpanel", raw, 41);
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "not lowercase sha256 hex: {}", id);
+        for forbidden in ["alice", "s3cr3t", "internal", "panel", "example", "8443", "base", "token", "top_secret", "sspanel"] {
+            assert!(!id.to_ascii_lowercase().contains(forbidden), "target id leaked {:?}: {}", forbidden, id);
+        }
+        // Credentials, query and fragment do not affect the fingerprint; spelling/case/trailing
+        // slashes/whitespace are normalized deterministically.
+        let variant = "  HTTPS://bob:other@INTERNAL.PANEL.EXAMPLE:8443/base///?x=1#y  ";
+        assert_eq!(target_key("SSpanel", variant, 41), id);
+        assert_eq!(target_key("SSpanel", raw, 41), id);
+        assert_ne!(target_key("PMpanel", raw, 41), id);
+        assert_ne!(target_key("SSpanel", raw, 42), id);
+        assert_ne!(target_key("SSpanel", "https://internal.panel.example:8443/other", 41), id);
+        // Only the opaque hash is written: no host, userinfo, path, secret query or node id text.
+        let dir = test_dir("opaque-target");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-opaque".to_string());
+        let created = mgr.sample(&id, &[vals(1, TAG, 1, 2)], false);
+        assert_eq!(created.created[0].target, id);
+        let raw_ledger = live_text(&mgr);
+        assert!(raw_ledger.contains(&id));
+        for forbidden in ["alice", "s3cr3t", "internal.panel", "token", "top_secret", "8443", "u@example.test", "user>>>"] {
+            assert!(!raw_ledger.to_ascii_lowercase().contains(forbidden), "ledger leaked {:?}: {}", forbidden, raw_ledger);
+        }
+        let snap = mgr.snapshot();
+        assert!(snap.records.iter().all(|r| r.target == id));
+        assert!(snap.watermarks.iter().all(|w| w.target == id));
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frozen_anomalies_persist_across_restart_and_never_resume_reporting() {
+        let dir = test_dir("frozen-reopen");
+        let generation = "gen-frozen".to_string();
+        let mgr = TrafficManager::open_with_generation(&dir, generation.clone());
+        let first = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert_eq!(first.committed_seq, Some(1));
+
+        // Negative value freezes only the up counter; the valid down increment is still accounted.
+        let negative = mgr.sample(TARGET_A, &[s(1, TAG, StatRead::Value(-5), StatRead::Value(220))], false);
+        assert_eq!(negative.committed_seq, Some(2));
+        assert_eq!(negative.created.len(), 1);
+        assert_eq!((negative.created[0].upload, negative.created[0].download), (0, 20));
+        assert!(negative.interval_deltas.is_empty());
+        let snap = mgr.snapshot();
+        assert_eq!(snap.frozen.len(), 1);
+        assert!(snap.frozen[0].reason.contains("negative"));
+        assert_eq!(wm_values(&snap), vec![100, 220]);
+
+        // Regression freezes the down counter too. No records/watermarks change, yet the anomaly-only
+        // state is still a durable Commit frame.
+        let regression = mgr.sample(TARGET_A, &[s(1, TAG, StatRead::Value(-5), StatRead::Value(210))], false);
+        assert!(regression.created.is_empty());
+        assert!(regression.interval_deltas.is_empty());
+        assert_eq!(regression.committed_seq, Some(3), "anomaly-only freeze must still be persisted");
+        let snap = mgr.snapshot();
+        assert_eq!(snap.frozen.len(), 2);
+        assert!(snap.frozen.iter().any(|f| f.reason.contains("negative")));
+        assert!(snap.frozen.iter().any(|f| f.reason.contains("below persisted watermark")));
+        assert_eq!(wm_values(&snap), vec![100, 220]);
+        assert_eq!(live_event_kinds(&mgr), vec!["commit", "commit", "commit"]);
+        let ledger_len = live_len(&mgr);
+        drop(mgr);
+
+        // Restart the same generation: both frozen marks are restored from the ledger.
+        let reopened = TrafficManager::open_with_generation(&dir, generation);
+        let snap = reopened.snapshot();
+        assert!(snap.ledger_error.is_none(), "{:?}", snap.ledger_error);
+        assert_eq!(snap.frozen.len(), 2);
+        assert!(snap.frozen.iter().any(|f| f.target == TARGET_A && f.reason.contains("negative")));
+        assert!(snap.frozen.iter().any(|f| f.target == TARGET_A && f.reason.contains("below persisted watermark")));
+        assert_eq!(wm_values(&snap), vec![100, 220]);
+
+        // Values that would look like large valid increments after restart stay completely frozen:
+        // no obligation, no interval, no watermark movement, no new frame.
+        let later = reopened.sample(TARGET_A, &[vals(1, TAG, 500, 900)], false);
+        assert!(later.created.is_empty());
+        assert!(later.committed_seq.is_none());
+        assert!(later.interval_deltas.is_empty(), "frozen counters must never feed auto-limit after restart");
+        assert!(later.warnings.is_empty(), "already-frozen counters are skipped without fabricating bytes");
+        let snap = reopened.snapshot();
+        assert_eq!(snap.frozen.len(), 2);
+        assert_eq!(wm_values(&snap), vec![100, 220]);
+        assert_eq!(live_len(&reopened), ledger_len);
+        assert_eq!(snap.records.len(), 2, "only the two pre-anomaly positive obligations exist");
+        drop(reopened);
+
+        // A later managed generation appends normally; it carries only its own frozen marks while the
+        // old generation's frozen state stays visible/retained in the replayed state.
+        let next_gen = TrafficManager::open_with_generation(&dir, "gen-frozen-next".to_string());
+        let next = next_gen.sample(TARGET_B, &[vals(2, "tag|u2@example.test|2", 7, 8)], false);
+        assert!(next.ledger_error.is_none(), "{:?}", next.ledger_error);
+        assert_eq!(next.committed_seq, Some(4));
+        assert_eq!(next.created.len(), 1);
+        let snap = next_gen.snapshot();
+        assert_eq!(snap.frozen.len(), 2, "old generation frozen marks remain visible");
+        assert_eq!(snap.records.len(), 3);
+        drop(next_gen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interval_zero_is_reported_only_for_explicit_durable_known_zero_never_for_unknown_reads() {
+        let dir = test_dir("interval-zero");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-interval".to_string());
+        let first = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert_eq!(first.interval_deltas, vec![IntervalDelta { uid: 1, upload: 100, download: 200 }]);
+
+        // Both directions explicit Value, unchanged durable watermark: known-zero interval, no frame.
+        let known_zero = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert!(known_zero.created.is_empty());
+        assert_eq!(known_zero.committed_seq, None);
+        assert_eq!(
+            known_zero.interval_deltas,
+            vec![IntervalDelta { uid: 1, upload: 0, download: 0 }],
+            "explicit unchanged counters are a durable observed zero interval"
+        );
+
+        // Read errors are unknown, not zero: neither direction may contribute an interval value.
+        let up_unknown = mgr.sample(TARGET_A, &[s(1, TAG, StatRead::TransportAmbiguous("timeout".into()), StatRead::Value(200))], false);
+        assert!(up_unknown.interval_deltas.is_empty(), "transport-ambiguous up must not be treated as zero");
+        assert!(up_unknown.created.is_empty());
+        let down_unknown = mgr.sample(TARGET_A, &[s(1, TAG, StatRead::Value(100), StatRead::OtherError("internal".into()))], false);
+        assert!(down_unknown.interval_deltas.is_empty(), "other-error down must not be treated as zero");
+        assert!(down_unknown.created.is_empty());
+
+        // Anomalies are unknown too (and freeze the affected counter); the opposite valid direction
+        // may still create its own obligation but the user has no auto-limit interval this cycle.
+        let anomaly = mgr.sample(TARGET_A, &[s(1, TAG, StatRead::Value(-1), StatRead::Value(230))], false);
+        assert!(anomaly.interval_deltas.is_empty());
+        assert_eq!(anomaly.created.len(), 1);
+        assert_eq!((anomaly.created[0].upload, anomaly.created[0].download), (0, 30));
+        let after_freeze = mgr.sample(TARGET_A, &[vals(1, TAG, 100, 250)], false);
+        assert!(after_freeze.interval_deltas.is_empty(), "frozen up makes the two-direction interval unknown");
+        assert_eq!(after_freeze.created.len(), 1);
+        assert_eq!((after_freeze.created[0].upload, after_freeze.created[0].download), (0, 20));
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A first explicit Value(0)/Value(0) commits durable zero watermarks and reports zero interval;
+        // a first Missing/Missing is only an unregistered known zero for obligations and reports none.
+        let dir = test_dir("interval-zero-first");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-interval-first".to_string());
+        let explicit_zero = mgr.sample(TARGET_A, &[vals(1, TAG, 0, 0)], false);
+        assert!(explicit_zero.created.is_empty());
+        assert_eq!(explicit_zero.committed_seq, Some(1), "observed zero counters establish durable watermarks");
+        assert_eq!(explicit_zero.interval_deltas, vec![IntervalDelta { uid: 1, upload: 0, download: 0 }]);
+        let missing = mgr.sample(TARGET_B, &[s(2, "other-tag|u2@example.test|2", StatRead::Missing, StatRead::Missing)], false);
+        assert!(missing.interval_deltas.is_empty());
+        assert!(missing.created.is_empty());
+        assert_eq!(missing.committed_seq, None);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn whole_pending_backlog_is_one_batch_with_uid_amounts_merged_and_all_ids_mapped() {
+        let dir = test_dir("backlog-batch");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-backlog".to_string());
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let users = [ui(1, "u1@example.test"), ui(2, "u2@example.test")];
+        let tag1 = "SSpanel_127.0.0.1_443|u1@example.test|1";
+        let tag2 = "SSpanel_127.0.0.1_443|u2@example.test|2";
+
+        // Two samples without a dispatch leave a backlog: uid1 has two pending records, uid2 one.
+        let s1 = mgr.sample(
+            TARGET_A,
+            &[vals(1, tag1, 10, 20), vals(2, tag2, 30, 40)],
+            false,
+        );
+        assert_eq!(s1.created.len(), 2);
+        let s2 = mgr.sample(
+            TARGET_A,
+            &[vals(1, tag1, 15, 26), vals(2, tag2, 30, 40)],
+            false,
+        );
+        assert_eq!(s2.created.len(), 1, "only uid1's later difference is a new obligation");
+        let pending: Vec<ObligationRecord> = records_for(&mgr.snapshot(), TARGET_A, RecordState::Pending);
+        assert_eq!(pending.len(), 3);
+        let all_ids: Vec<String> = pending.iter().map(|r| r.id.clone()).collect();
+
+        let out = mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await;
+        assert_eq!(fake.calls(), 1, "the whole backlog must go out in one request");
+        assert_eq!(out.attempted_ids, all_ids);
+        assert_eq!(out.acked_ids, all_ids, "every record id is mapped to the same acknowledged batch");
+        assert!(out.ambiguous_ids.is_empty());
+        let batches = fake.batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 2, "same-uid records are merged into one entry per uid");
+        let uid1 = batches[0].iter().find(|t| t.uid == 1).unwrap();
+        let uid2 = batches[0].iter().find(|t| t.uid == 2).unwrap();
+        assert_eq!((uid1.upload, uid1.download), (15, 26), "10/20 + 5/6 merged");
+        assert_eq!(uid1.email, "u1@example.test");
+        assert_eq!((uid2.upload, uid2.download), (30, 40));
+        assert_eq!(uid2.email, "u2@example.test");
+        let snap = mgr.snapshot();
+        assert!(snap.records.iter().all(|r| r.target == TARGET_A && r.state == RecordState::Acked));
+        assert_eq!(live_event_kinds(&mgr), vec!["commit", "commit", "attempt_started", "acked"]);
+        assert_eq!(mgr.dispatch_pending(&api, TARGET_A, "SSpanel", &users, false).await.skipped.as_deref(), Some("no_pending"));
+        assert_eq!(fake.calls(), 1);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Error path: the same whole batch/all ids become ambiguous together, never partially acked.
+        let dir = test_dir("backlog-batch-ambiguous");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-backlog-amb".to_string());
+        let bad = FakeApi::failing("simulated connection reset after whole backlog sent");
+        let bad_api: Arc<dyn Api> = bad.clone();
+        mgr.sample(TARGET_B, &[vals(1, tag1, 10, 20)], false);
+        mgr.sample(TARGET_B, &[vals(1, tag1, 17, 29)], false);
+        let pending: Vec<String> = records_for(&mgr.snapshot(), TARGET_B, RecordState::Pending).into_iter().map(|r| r.id).collect();
+        assert_eq!(pending.len(), 2);
+        let out = mgr.dispatch_pending(&bad_api, TARGET_B, "SSpanel", &[ui(1, "u1@example.test")], false).await;
+        assert_eq!(bad.calls(), 1);
+        assert_eq!(bad.batches()[0].len(), 1);
+        assert_eq!((bad.batches()[0][0].upload, bad.batches()[0][0].download), (17, 29));
+        assert!(out.acked_ids.is_empty());
+        assert_eq!(out.ambiguous_ids, pending);
+        let snap = mgr.snapshot();
+        assert_eq!(records_for(&snap, TARGET_B, RecordState::Ambiguous).len(), 2);
+        assert!(records_for(&snap, TARGET_B, RecordState::Pending).is_empty());
+        assert_eq!(snap.paused_targets, vec![TARGET_B.to_string()]);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seqs_from_text(raw: &str) -> Vec<u64> {
+        raw.lines()
+            .map(|line| {
+                let frame: Frame = serde_json::from_str(line).unwrap();
+                assert_eq!(frame.checksum, frame_checksum(frame.v, frame.seq, &frame.event).unwrap());
+                frame.seq
+            })
+            .collect()
+    }
+
+    fn live_ledger_seqs(mgr: &TrafficManager) -> Vec<u64> {
+        seqs_from_text(&live_text(mgr))
+    }
+
+    #[test]
+    fn second_manager_same_dir_different_generation_is_fail_closed_and_cannot_write_truncate_or_send() {
+        let dir = test_dir("exclusive-lock-same-process");
+        let path = dir.join(TRAFFIC_LEDGER_FILE);
+        let owner = TrafficManager::open_with_generation(&dir, "gen-owner".to_string());
+        let first = owner.sample(TARGET_A, &[vals(1, TAG, 10, 20)], false);
+        assert_eq!(first.committed_seq, Some(1));
+        assert!(first.ledger_error.is_none());
+        let bytes_after_owner = live_bytes(&owner);
+        assert_eq!(live_ledger_seqs(&owner), vec![1]);
+
+        // A second manager for the same config_dir with a different generation must lose the OS
+        // lock, before it reads/truncates/appends anything.
+        let contender = TrafficManager::open_with_generation(&dir, "gen-contender".to_string());
+        let contender_snapshot = contender.snapshot();
+        assert!(
+            contender_snapshot.ledger_error.as_deref().unwrap_or("").contains("locked by another writer"),
+            "second manager must fail closed on the ledger lock: {:?}",
+            contender_snapshot.ledger_error
+        );
+        assert!(contender_snapshot.records.is_empty(), "locked-out manager must not have replayed/written state");
+        assert!(contender_snapshot.watermarks.is_empty());
+        assert!(contender.ledger_error().is_some());
+
+        // It cannot create obligations, advance watermarks, truncate a torn tail or send.
+        let rejected = contender.sample(TARGET_B, &[vals(2, "tag|u2@example.test|2", 999, 888)], false);
+        assert!(rejected.ledger_error.as_deref().unwrap_or("").contains("locked by another writer"), "{:?}", rejected.ledger_error);
+        assert!(rejected.created.is_empty());
+        assert!(rejected.committed_seq.is_none());
+        assert!(rejected.interval_deltas.is_empty(), "locked-out manager must not feed auto-limit");
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dispatch = runtime.block_on(contender.dispatch_pending(&api, TARGET_B, "SSpanel", &[ui(2, "u2@example.test")], false));
+        assert_eq!(dispatch.skipped.as_deref(), Some("ledger_error"));
+        assert_eq!(fake.calls(), 0, "locked-out manager must never send");
+        assert_eq!(live_bytes(&owner), bytes_after_owner, "locked-out manager touched the ledger bytes");
+        assert_eq!(live_ledger_seqs(&owner), vec![1], "contender must not have appended a competing seq 1");
+        assert!(contender.snapshot().ledger_error.is_some());
+
+        // The owner is unaffected and keeps committing a strictly continuous sequence on top of its
+        // own durable state; the contender never released or stole the lock.
+        let second = owner.sample(TARGET_A, &[vals(1, TAG, 25, 40)], false);
+        assert!(second.ledger_error.is_none(), "{:?}", second.ledger_error);
+        assert_eq!(second.committed_seq, Some(2));
+        assert_eq!(second.created.len(), 1);
+        assert_eq!((second.created[0].upload, second.created[0].download), (15, 20));
+        assert_eq!(live_ledger_seqs(&owner), vec![1, 2]);
+        let owner_snapshot = owner.snapshot();
+        assert!(owner_snapshot.ledger_error.is_none());
+        assert_eq!(owner_snapshot.records.len(), 2);
+        assert!(owner_snapshot.records.iter().all(|r| r.target == TARGET_A));
+        drop(contender);
+        drop(owner);
+
+        // Dropping the owner releases the lifetime OS lock; a new manager can then acquire it and
+        // continue the same durable sequence (seq 3), not restart at 1.
+        let successor = TrafficManager::open_with_generation(&dir, "gen-successor".to_string());
+        assert!(successor.ledger_error().is_none(), "{:?}", successor.ledger_error());
+        assert_eq!(successor.snapshot().records.len(), 2);
+        let third = successor.sample(TARGET_A, &[vals(1, TAG, 50, 70)], false);
+        assert!(third.ledger_error.is_none());
+        assert_eq!(third.committed_seq, Some(3));
+        assert_eq!(live_ledger_seqs(&successor), vec![1, 2, 3]);
+        // Windows locks are mandatory; Unix locks are advisory, so only assert the read block there.
+        #[cfg(windows)]
+        assert!(std::fs::read(&path).is_err(), "exclusive OS lock should block an independent unlocked reader on Windows");
+        drop(successor);
+        assert_eq!(seqs_from_text(&std::fs::read_to_string(&path).unwrap()), vec![1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "helper process spawned by p02_cross_process_lock_owner_keeps_exclusive_ledger_lock"]
+    fn p02_ledger_lock_contender_child() {
+        let Some(dir) = std::env::var_os("XRAYR_LOCK_PROBE_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let contender = TrafficManager::open_with_generation(&dir, "gen-child-contender".to_string());
+        let snap = contender.snapshot();
+        assert!(
+            snap.ledger_error.as_deref().unwrap_or("").contains("locked by another writer"),
+            "child process acquired a ledger already locked by parent: {:?}",
+            snap.ledger_error
+        );
+        assert!(snap.records.is_empty());
+        assert!(snap.watermarks.is_empty());
+        let attempt = contender.sample(TARGET_B, &[vals(7, "child|child@example.test|7", 123, 456)], false);
+        assert!(attempt.ledger_error.is_some());
+        assert!(attempt.created.is_empty());
+        assert!(attempt.committed_seq.is_none());
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dispatch = runtime.block_on(contender.dispatch_pending(&api, TARGET_B, "SSpanel", &[ui(7, "child@example.test")], false));
+        assert_eq!(dispatch.skipped.as_deref(), Some("ledger_error"));
+        assert_eq!(fake.calls(), 0);
+        println!("LOCK_CONTENDER_CHILD_OK");
+    }
+
+    fn live_digest(mgr: &TrafficManager) -> (String, u64) {
+        let bytes = live_bytes(mgr);
+        (hex::encode(Sha256::digest(&bytes)), bytes.len() as u64)
+    }
+
+    fn spawn_holder_helper(dir: &Path, mode: &str) -> (Child, BufReader<ChildStdout>) {
+        let exe = std::env::current_exe().expect("current unit-test executable");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "service::traffic::tests::p02_ledger_lock_holder_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XRAYR_LOCK_PROBE_DIR", dir)
+            .env("XRAYR_LOCK_HELPER_MODE", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn lock holder helper process");
+        let stdout = child.stdout.take().expect("helper stdout pipe");
+        (child, BufReader::new(stdout))
+    }
+
+    /// Blocking explicit pipe handshake: read lines until one starts with `marker` (ignoring the
+    /// Rust test harness banner lines). No sleeps or timing assumptions are used.
+    fn read_helper_marker(reader: &mut BufReader<ChildStdout>, marker: &str) -> String {
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read helper stdout");
+            if n == 0 {
+                panic!("helper stdout closed before marker {}", marker);
+            }
+            let trimmed = line.trim();
+            if trimmed.starts_with(marker) {
+                return trimmed.to_string();
+            }
+        }
+    }
+
+    fn send_helper_command(child: &mut Child, command: &str) {
+        let stdin = child.stdin.as_mut().expect("helper stdin pipe");
+        stdin.write_all(format!("{}\n", command).as_bytes()).expect("write helper command");
+        stdin.flush().expect("flush helper command");
+    }
+
+    fn parse_digest_line(line: &str, marker: &str) -> (String, u64) {
+        let rest = line.strip_prefix(marker).unwrap_or("").trim();
+        let mut parts = rest.split_whitespace();
+        let hash = parts.next().expect("digest marker missing hash").to_string();
+        let len: u64 = parts.next().expect("digest marker missing length").parse().expect("digest length");
+        assert_eq!(hash.len(), 64, "expected sha256 hex in marker line: {}", line);
+        (hash, len)
+    }
+
+    /// Long-lived helper for F-01 cross-process tests. Modes:
+    /// * `sleeper`  – never opens/touches the ledger; waits on stdin for `bye`.
+    /// * `hold`     – acquires the ledger lock, commits seq 1, prints `LOCK_HELD <sha256> <len>`,
+    ///                then serves `state` / `release` commands over stdin/stdout.
+    /// * `hold_torn`– same, then appends an uncommitted partial control line through its locked
+    ///                handle and prints `LOCK_HELD` with the torn-tail digest.
+    #[test]
+    #[ignore = "helper process spawned by F-01 cross-process lock tests"]
+    fn p02_ledger_lock_holder_helper() {
+        let Some(dir) = std::env::var_os("XRAYR_LOCK_PROBE_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let mode = std::env::var("XRAYR_LOCK_HELPER_MODE").unwrap_or_else(|_| "sleeper".to_string());
+        let stdout = std::io::stdout();
+        if mode == "sleeper" {
+            println!("HELPER_READY sleeper");
+            stdout.lock().flush().unwrap();
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                if line.trim() == "bye" {
+                    println!("HELPER_EXIT sleeper");
+                    stdout.lock().flush().unwrap();
+                    return;
+                }
+            }
+            return;
+        }
+        assert!(mode == "hold" || mode == "hold_torn", "unknown helper mode {}", mode);
+        let owner = TrafficManager::open_with_generation(&dir, "gen-child-holder".to_string());
+        assert!(owner.ledger_error().is_none(), "child holder could not acquire lock: {:?}", owner.ledger_error());
+        let first = owner.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert!(first.ledger_error.is_none(), "{:?}", first.ledger_error);
+        assert_eq!(first.committed_seq, Some(1));
+        if mode == "hold_torn" {
+            // Simulate an uncommitted torn tail written through the owner's locked handle: no
+            // newline, not a valid frame, never acknowledged as a commit.
+            let mut inner = owner.inner.lock().unwrap();
+            let file = inner.file.as_mut().expect("child owns locked handle");
+            file.seek(SeekFrom::End(0)).unwrap();
+            file.write_all(b"{\"v\":1,\"seq\":2,\"partial\":").unwrap();
+            file.flush().unwrap();
+            file.sync_all().unwrap();
+        }
+        let (hash, len) = live_digest(&owner);
+        println!("LOCK_HELD {} {}", hash, len);
+        stdout.lock().flush().unwrap();
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            match line.trim() {
+                "state" => {
+                    let (hash, len) = live_digest(&owner);
+                    println!("BYTES {} {}", hash, len);
+                    stdout.lock().flush().unwrap();
+                }
+                "release" => {
+                    // Normal release: drop the owner (closing the handle and releasing the OS lock)
+                    // BEFORE telling the parent that it may take over.
+                    drop(owner);
+                    println!("RELEASED");
+                    stdout.lock().flush().unwrap();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        drop(owner);
+    }
+
+    #[test]
+    fn p02_cross_process_lock_owner_keeps_exclusive_ledger_lock() {
+        let dir = test_dir("exclusive-lock-cross-process");
+        let owner = TrafficManager::open_with_generation(&dir, "gen-parent-owner".to_string());
+        assert!(owner.ledger_error().is_none(), "{:?}", owner.ledger_error());
+        let first = owner.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false);
+        assert_eq!(first.committed_seq, Some(1));
+        let bytes_before = live_bytes(&owner);
+
+        let exe = std::env::current_exe().expect("current unit-test executable");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "service::traffic::tests::p02_ledger_lock_contender_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XRAYR_LOCK_PROBE_DIR", &dir)
+            .output()
+            .expect("spawn lock contender helper process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("LOCK_CONTENDER_CHILD_OK"),
+            "child contender failed: status={:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout,
+            stderr
+        );
+        assert!(!stderr.contains("panicked"), "child panicked: {}", stderr);
+
+        // The external process neither truncated nor appended anything; the parent owner still holds
+        // the lock and commits the next continuous frame.
+        assert_eq!(live_bytes(&owner), bytes_before, "child process modified the locked ledger");
+        assert_eq!(live_ledger_seqs(&owner), vec![1]);
+        let second = owner.sample(TARGET_A, &[vals(1, TAG, 130, 260)], false);
+        assert!(second.ledger_error.is_none(), "{:?}", second.ledger_error);
+        assert_eq!(second.committed_seq, Some(2));
+        assert_eq!(second.created.len(), 1);
+        assert_eq!((second.created[0].upload, second.created[0].download), (30, 60));
+        assert_eq!(live_ledger_seqs(&owner), vec![1, 2]);
+        assert!(owner.snapshot().ledger_error.is_none());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p02_child_holds_lock_parent_refused_until_kill_then_new_owner_recovers_torn_tail() {
+        let dir = test_dir("exclusive-lock-child-hold-torn-kill");
+        let (mut child, mut stdout) = spawn_holder_helper(&dir, "hold_torn");
+        // Explicit pipe handshake: the independent child process has acquired the lock, committed
+        // seq 1, appended an uncommitted torn tail and only then printed LOCK_HELD.
+        let held_line = read_helper_marker(&mut stdout, "LOCK_HELD ");
+        let (held_hash, held_len) = parse_digest_line(&held_line, "LOCK_HELD ");
+        assert!(held_len > 100, "expected seq-1 frame plus torn bytes, got {} bytes", held_len);
+
+        // Contender in the parent process must be refused, with zero successful sample, zero send,
+        // and it must not truncate the held child's torn tail.
+        let contender = TrafficManager::open_with_generation(&dir, "gen-parent-contender".to_string());
+        let snap = contender.snapshot();
+        assert!(
+            snap.ledger_error.as_deref().unwrap_or("").contains("locked by another writer"),
+            "parent contender must be refused while child holds lock: {:?}",
+            snap.ledger_error
+        );
+        assert!(snap.records.is_empty());
+        let rejected = contender.sample(TARGET_B, &[vals(9, "parent|u9@example.test|9", 999, 888)], false);
+        assert!(rejected.ledger_error.as_deref().unwrap_or("").contains("locked by another writer"));
+        assert!(rejected.created.is_empty());
+        assert!(rejected.committed_seq.is_none());
+        assert!(rejected.interval_deltas.is_empty());
+        let fake = FakeApi::ok();
+        let api: Arc<dyn Api> = fake.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dispatch = runtime.block_on(contender.dispatch_pending(&api, TARGET_B, "SSpanel", &[ui(9, "u9@example.test")], false));
+        assert_eq!(dispatch.skipped.as_deref(), Some("ledger_error"));
+        assert_eq!(fake.calls(), 0, "refused parent contender must not send");
+        send_helper_command(&mut child, "state");
+        let state_line = read_helper_marker(&mut stdout, "BYTES ");
+        assert_eq!(parse_digest_line(&state_line, "BYTES "), (held_hash.clone(), held_len), "parent contender changed/truncated held ledger+torn tail");
+        assert!(child.try_wait().unwrap().is_none(), "holder child should still be alive before kill");
+        drop(contender);
+
+        // Hard-kill the lock-holding child and reap it; no lock file is deleted and no manual tail
+        // cleanup is performed. The OS closes the child's handles and releases the lock.
+        child.kill().expect("kill holder child");
+        let status = child.wait().expect("reap killed holder child");
+        assert!(!status.success(), "killed helper should not report a clean exit: {:?}", status);
+
+        // A new sole writer in the parent acquires the lock, automatically discards only the
+        // uncommitted torn tail, keeps seq-1 committed state, and continues the sequence at seq 2.
+        let recovered = TrafficManager::open_with_generation(&dir, "gen-child-holder".to_string());
+        let snap = recovered.snapshot();
+        assert!(snap.ledger_error.is_none(), "new single writer must acquire lock and recover torn tail: {:?}", snap.ledger_error);
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.records[0].state, RecordState::Pending);
+        assert_eq!(wm_values(&snap), vec![100, 200]);
+        assert_eq!(live_ledger_seqs(&recovered), vec![1], "torn control line must not become a committed frame");
+        let recovered_text = live_text(&recovered);
+        assert!(recovered_text.ends_with('\n'));
+        assert!(!recovered_text.contains("partial"), "torn tail was not truncated by the new lock owner");
+        let next = recovered.sample(TARGET_A, &[vals(1, TAG, 150, 260)], false);
+        assert!(next.ledger_error.is_none(), "{:?}", next.ledger_error);
+        assert_eq!(next.committed_seq, Some(2), "sequence resumes at 2 after recovering seq 1 + torn tail");
+        assert_eq!(next.created.len(), 1);
+        assert_eq!((next.created[0].upload, next.created[0].download), (50, 60));
+        assert_eq!(live_ledger_seqs(&recovered), vec![1, 2]);
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p02_child_normal_release_then_new_owner_opens_and_continues_sequence() {
+        let dir = test_dir("exclusive-lock-child-hold-normal-release");
+        let (mut child, mut stdout) = spawn_holder_helper(&dir, "hold");
+        let held_line = read_helper_marker(&mut stdout, "LOCK_HELD ");
+        let held = parse_digest_line(&held_line, "LOCK_HELD ");
+        let contender = TrafficManager::open_with_generation(&dir, "gen-parent-refused".to_string());
+        assert!(contender.ledger_error().as_deref().unwrap_or("").contains("locked by another writer"));
+        assert!(contender.sample(TARGET_B, &[vals(8, "refused|u8@example.test|8", 5, 6)], false).created.is_empty());
+        send_helper_command(&mut child, "state");
+        let state_line = read_helper_marker(&mut stdout, "BYTES ");
+        assert_eq!(parse_digest_line(&state_line, "BYTES "), held, "refused parent changed child's ledger");
+        drop(contender);
+
+        // Normal cooperative release through the stdin pipe: the child drops its owner handle and
+        // only then emits RELEASED and exits successfully.
+        send_helper_command(&mut child, "release");
+        let released = read_helper_marker(&mut stdout, "RELEASED");
+        assert_eq!(released, "RELEASED");
+        let status = child.wait().expect("reap normally released helper");
+        assert!(status.success(), "helper should exit cleanly after normal release: {:?}", status);
+
+        let successor = TrafficManager::open_with_generation(&dir, "gen-child-holder".to_string());
+        assert!(successor.ledger_error().is_none(), "lock should be free after normal child release: {:?}", successor.ledger_error());
+        let snap = successor.snapshot();
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(wm_values(&snap), vec![100, 200]);
+        assert_eq!(live_ledger_seqs(&successor), vec![1]);
+        let next = successor.sample(TARGET_A, &[vals(1, TAG, 180, 300)], false);
+        assert!(next.ledger_error.is_none());
+        assert_eq!(next.committed_seq, Some(2));
+        assert_eq!(next.created.len(), 1);
+        assert_eq!((next.created[0].upload, next.created[0].download), (80, 100));
+        assert_eq!(live_ledger_seqs(&successor), vec![1, 2]);
+        drop(successor);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p02_lock_handle_is_not_inherited_by_unrelated_long_lived_child() {
+        let dir = test_dir("exclusive-lock-no-inherit");
+        let owner = TrafficManager::open_with_generation(&dir, "gen-parent-inherit".to_string());
+        assert!(owner.ledger_error().is_none(), "{:?}", owner.ledger_error());
+        assert_eq!(owner.sample(TARGET_A, &[vals(1, TAG, 100, 200)], false).committed_seq, Some(1));
+        let before = live_digest(&owner);
+
+        // Spawn a long-lived, unrelated helper AFTER the parent owns the locked handle. It never
+        // opens the ledger; it only performs an explicit stdout/stdin handshake and stays alive.
+        let (mut helper, mut stdout) = spawn_holder_helper(&dir, "sleeper");
+        let ready = read_helper_marker(&mut stdout, "HELPER_READY");
+        assert!(ready.contains("sleeper"));
+        assert!(helper.try_wait().unwrap().is_none(), "helper must be alive and holding inherited handles, if any");
+
+        // Drop the parent's manager/handle/lock while the helper is still alive. Rust std opens
+        // non-inheritable handles (and O_CLOEXEC on Unix), so the helper must NOT keep the ledger
+        // locked; a new manager acquires it immediately without waiting for the helper to exit.
+        drop(owner);
+        let successor = TrafficManager::open_with_generation(&dir, "gen-parent-inherit".to_string());
+        assert!(
+            successor.ledger_error().is_none(),
+            "a long-lived child spawned while parent held the lock must not inherit/retain it: {:?}",
+            successor.ledger_error()
+        );
+        assert!(helper.try_wait().unwrap().is_none(), "helper must still be alive when successor acquires the lock");
+        assert_eq!(successor.snapshot().records.len(), 1);
+        let next = successor.sample(TARGET_A, &[vals(1, TAG, 140, 280)], false);
+        assert!(next.ledger_error.is_none());
+        assert_eq!(next.committed_seq, Some(2));
+        assert_eq!(next.created.len(), 1);
+        assert_eq!((next.created[0].upload, next.created[0].download), (40, 80));
+        assert_eq!(live_ledger_seqs(&successor), vec![1, 2]);
+        let after = live_digest(&successor);
+        assert_ne!(after, before);
+
+        // Finish the unrelated helper cleanly.
+        send_helper_command(&mut helper, "bye");
+        let exit_line = read_helper_marker(&mut stdout, "HELPER_EXIT");
+        assert!(exit_line.contains("sleeper"));
+        let status = helper.wait().expect("reap sleeper helper");
+        assert!(status.success(), "sleeper helper should exit cleanly: {:?}", status);
+        drop(successor);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

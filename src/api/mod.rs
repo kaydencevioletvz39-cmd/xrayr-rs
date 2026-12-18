@@ -267,6 +267,13 @@ impl Http {
         }
         Err(format!("request failed after retries: {}", last_err))
     }
+
+    /// Send exactly once, with no transport-level retry. Reserved for traffic-report POSTs: a report
+    /// may already have been applied by the panel even when the connection fails or times out, so the
+    /// transport must not silently replay it. All other API requests keep using `send` above.
+    pub async fn send_once(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        builder.send().await.map_err(|e| format!("request failed: {}", e))
+    }
 }
 
 pub fn header_etag(resp: &reqwest::Response) -> Option<String> {
