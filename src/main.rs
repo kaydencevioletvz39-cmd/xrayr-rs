@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 use xrayr::config::PanelConfig;
 use xrayr::runtime::App;
 
-pub const VERSION: &str = "0.9.5";
+pub const VERSION: &str = "0.9.7";
 pub const CODENAME: &str = "XrayR";
 pub const INTRO: &str = "A Xray backend that supports many panels";
 

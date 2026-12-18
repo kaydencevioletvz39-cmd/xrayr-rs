@@ -6,7 +6,7 @@
 
 [简体中文](../../README.md) | [English](README.en.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Deutsch](README.de.md) | [Español](README.es.md)
 
-**Framework de gestion de backends Xray-core multi-panneaux · Réécriture en Rust · Version 0.9.5**
+**Framework de gestion de backends Xray-core multi-panneaux · Réécriture en Rust · Version 0.9.7**
 
 XrayR-rs est une réécriture en Rust de [XrayR 0.9.4](https://git.ftpd.top/subgate/XrayR) (Go). Il conserve la même
 structure de `config.yml`, les mêmes 7 protocoles d'API de panneaux (le protocole V2board est également compatible
@@ -247,7 +247,7 @@ Variables d'environnement courantes :
 ### 5.4 Ligne de commande
 
 ```bash
-xrayr version                    # affiche : XrayR 0.9.5 (A Xray backend that supports many panels) [rust]
+xrayr version                    # affiche : XrayR 0.9.7 (A Xray backend that supports many panels) [rust]
 xrayr x25519                     # générer une paire de clés REALITY
 xrayr x25519 -i <clé privée base64url>
 xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray

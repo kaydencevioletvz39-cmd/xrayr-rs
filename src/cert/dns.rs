@@ -32,7 +32,7 @@ fn lookup_env(cfg: &CertConfig, keys: &[&str]) -> Option<String> {
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("XrayR-rs/0.9.5")
+        .user_agent("XrayR-rs/0.9.7")
         .build()
         .map_err(|e| format!("build http client failed: {}", e))
 }

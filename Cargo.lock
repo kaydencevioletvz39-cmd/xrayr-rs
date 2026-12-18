@@ -2800,7 +2800,7 @@ dependencies = [
 
 [[package]]
 name = "xrayr"
-version = "0.9.5"
+version = "0.9.7"
 dependencies = [
  "anstyle-query",
  "async-trait",
