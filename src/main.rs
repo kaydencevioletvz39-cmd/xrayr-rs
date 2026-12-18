@@ -1,12 +1,15 @@
-//! XrayR-rs entry point: CLI (`version`, `x25519`, default run) and config hot-reload loop.
+//! XrayR-rs entry point: CLI (`version`, `x25519`, default run) and S2 configuration observation.
 
 use clap::{Parser, Subcommand};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::Read as _;
+use std::path::PathBuf;
 use std::time::Duration;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 use xrayr::config::PanelConfig;
+use xrayr::reload::{read_config_sample, ConfigReloadTracker};
 use xrayr::runtime::App;
 use xrayr::service::traffic::{traffic_disposition_json, traffic_status_json, DispositionRequest};
 
@@ -149,10 +152,6 @@ fn resolve_xray_bin(cli: Option<String>) -> PathBuf {
     PathBuf::from(if cfg!(windows) { "xray.exe" } else { "xray" })
 }
 
-fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
 /// Normal console shutdown signal. On Windows, Ctrl-Break is also a scriptable normal shutdown
 /// (for example from a service wrapper / process-group probe); both paths return to the same sole
 /// executor intent below. This is not a daemon or a second shutdown path.
@@ -172,6 +171,46 @@ async fn wait_for_shutdown_signal() -> &'static str {
     }
 }
 
+fn read_initial_config_text_once(path: &std::path::Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let after = file.metadata()?;
+    if text.len() as u64 != after.len()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, "s2_initial_unstable_read"));
+    }
+    Ok(text)
+}
+
+/// Bounded stable initial read. The returned text is the same complete sample that is parsed and
+/// hashed as the loaded identity. Real missing/permission/invalid-UTF8 errors are returned with the
+/// same `read config file ... failed: ...` shape as the archived `PanelConfig::load`.
+fn read_initial_config_text(path: &std::path::Path) -> Result<String, String> {
+    let original_error = |e: std::io::Error| format!("read config file {} failed: {}", path.display(), e);
+    let is_unstable = |e: &std::io::Error| e.kind() == std::io::ErrorKind::Other && e.to_string() == "s2_initial_unstable_read";
+    for _ in 0..5 {
+        let first = match read_initial_config_text_once(path) {
+            Ok(text) => text,
+            Err(e) if is_unstable(&e) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => return Err(original_error(e)),
+        };
+        match read_initial_config_text_once(path) {
+            Ok(second) if first == second => return Ok(first),
+            Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) if is_unstable(&e) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(original_error(e)),
+        }
+    }
+    Err(format!("read config file {} failed: file did not become stable during startup", path.display()))
+}
+
 async fn run_app(cli_config: Option<String>, xray_opt: Option<String>, log_handle: &LogHandle) -> Result<(), String> {
     let config_path = PathBuf::from(cli_config.unwrap_or_else(|| "config.yml".into()));
     let config_dir = config_path
@@ -186,18 +225,31 @@ async fn run_app(cli_config: Option<String>, xray_opt: Option<String>, log_handl
     let xray_bin = resolve_xray_bin(xray_opt);
     show_version();
 
-    let config = PanelConfig::load(&config_path).map_err(|e| e.to_string())?;
+    // S2 startup identity: read the real bytes once, parse that exact text, and keep its digest as
+    // the loaded/applied baseline. There is no second load that could mismatch the parsed bytes.
+    let tracker_clock = tokio::time::Instant::now();
+    let initial_text = read_initial_config_text(&config_path)?;
+    let config = PanelConfig::from_yaml_str(&initial_text, &config_path).map_err(|e| e.to_string())?;
+    let mut tracker = ConfigReloadTracker::new(initial_text.as_bytes(), &config_path);
+    drop(initial_text);
     apply_log_level(log_handle, &config);
     let app = App::start(config, xray_bin.clone()).await?;
     tracing::warn!(
         event = "automatic_reload_unavailable",
-        stage = "S1_ownership_freeze",
-        "S1 safety state: automatic file/node reload is unavailable; observed changes are reported as Deferred and the effective config, users and running xray stay unchanged. Restart xrayr to apply edits."
+        stage = "S2_content_tracking",
+        reason = "automatic_apply_not_enabled_in_S2",
+        applied_digest = %tracker.status().applied_digest,
+        "S2 safety state: automatic application is still unavailable. Stable changed files are observed by SHA-256 content only as Pending or Rejected; node changes stay Deferred. Effective config/users and running xray stay unchanged; restart xrayr to apply edits."
     );
+    // Unconditional first post-start observation. A file changed while App::start was running is
+    // compared against the pre-start loaded digest, never adopted as the new baseline.
+    let now_ms = tracker_clock.elapsed().as_millis() as u64;
+    let post_start = read_config_sample(&config_path);
+    tracker.observe(now_ms, post_start);
 
-    let mut last_mtime = file_mtime(&config_path);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // skip immediate tick; the unconditional post-start sample already ran
     let shutdown_signal = wait_for_shutdown_signal();
     tokio::pin!(shutdown_signal);
 
@@ -215,14 +267,12 @@ async fn run_app(cli_config: Option<String>, xray_opt: Option<String>, log_handl
                 return Ok(());
             }
             _ = ticker.tick() => {
-                let mtime = file_mtime(&config_path);
-                if mtime != last_mtime {
-                    last_mtime = mtime;
-                    // S1 intentionally keeps only mtime as a report trigger. Do not read/parse the
-                    // new file (valid or invalid YAML alike), do not stop/start xray, and do not
-                    // rebuild App. S2 content identity/debounce/cooldown are not implemented here.
-                    let _report = app.reload.defer_file_change(&config_path, mtime);
-                }
+                // Every tick reads the real complete bytes and hashes them. mtime/size/identity are
+                // never a shortcut. This tracker only records Pending/Rejected/ObserveError; it
+                // cannot stop/start xray, seal/dispatch/collect, or mutate effective state.
+                let now_ms = tracker_clock.elapsed().as_millis() as u64;
+                let sample = read_config_sample(&config_path);
+                tracker.observe(now_ms, sample);
             }
         }
     }

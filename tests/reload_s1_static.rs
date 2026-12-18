@@ -19,11 +19,17 @@ fn s1_only_reload_executor_can_reach_raw_xray_lifecycle() {
 
     // Main only observes mtime and reports; only one initial App::start remains.
     assert_eq!(main.matches("App::start(").count(), 1, "only the initial App::start may remain in main");
-    assert_eq!(main.matches("PanelConfig::load(").count(), 1, "main may only load the initial config");
+    assert_eq!(main.matches("PanelConfig::load(").count(), 0, "S2 must parse the captured stable bytes, not load a second time");
+    assert_eq!(main.matches("PanelConfig::from_yaml_str(").count(), 1, "main parses exactly one initial captured text");
+    assert!(main.contains("read_initial_config_text(&config_path)?"), "initial bytes must come from a bounded stable same-sample read");
+    assert!(main.contains("ConfigReloadTracker::new(initial_text.as_bytes()"), "loaded digest must be the exact parsed bytes");
     assert!(!main.contains("app.shutdown"), "main must not use the old direct stop path");
     assert!(!main.contains("App::start(new_config"), "main must not rebuild App on edits");
     assert!(main.contains("app.request_shutdown().await"), "Ctrl-C must submit intent to the executor");
-    assert!(main.contains("defer_file_change"), "file changes must only be deferred/reported");
+    assert!(main.contains("ConfigReloadTracker::new"), "S2 file baseline must be the parsed configured bytes");
+    assert!(main.contains("tracker.observe(now_ms,"), "production ticker must feed the pure S2 tracker");
+    assert!(!main.contains("defer_file_change"), "old S1 file Deferred must be replaced by S2 Pending/Rejected/ObserveError");
+    assert!(main.contains("read_config_sample"), "S2 must read real content, never stop at mtime hints");
 
     // Raw lifecycle APIs are capability-gated crate-private operations; no old start/self-stop stays.
     assert!(xray.contains("pub(crate) async fn launch_initial"), "initial raw launch must be crate-private");
