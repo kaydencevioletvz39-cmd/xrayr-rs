@@ -244,7 +244,7 @@ xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray
 
 ### 5.5 Docker
 
-仓库提供 [`Dockerfile`](Dockerfile)（两阶段：`rust:1.83-bookworm` 构建 → `debian:bookworm-slim` 运行，
+仓库提供 [`Dockerfile`](Dockerfile)（两阶段：`rust:1.89-bookworm` 构建 → `debian:bookworm-slim` 运行，
 自动下载 xray-core 1.8.20，入口 `xrayr -c /etc/XrayR/config.yml`）。管理脚本 `install.sh` 面向宿主机，
 不适用于 Docker。
 
@@ -382,7 +382,7 @@ Nodes:
 
 ## 9. 从源码构建
 
-要求：Rust stable（edition 2021，建议 1.80+）。
+要求：Rust 1.89 或更新（edition 2021；持久计量账本的 OS 排他锁使用自 Rust 1.89 稳定的 `std::fs::File::try_lock`）。
 
 ```bash
 cd xrayr-rs

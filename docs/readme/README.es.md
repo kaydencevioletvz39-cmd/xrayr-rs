@@ -256,7 +256,7 @@ xrayr -c /etc/XrayR/config.yml --xray /usr/local/bin/xray
 
 ### 5.5 Docker
 
-El repositorio incluye un [`Dockerfile`](../../Dockerfile) (dos etapas: compilación `rust:1.83-bookworm` → ejecución
+El repositorio incluye un [`Dockerfile`](../../Dockerfile) (dos etapas: compilación `rust:1.89-bookworm` → ejecución
 `debian:bookworm-slim`, descarga xray-core 1.8.20 automáticamente, punto de entrada
 `xrayr -c /etc/XrayR/config.yml`). El script de gestión `install.sh` está pensado para el host y no para Docker.
 
@@ -408,7 +408,7 @@ Campos comunes de `Nodes[]`:
 
 ## 9. Compilación desde el código fuente
 
-Requisitos: Rust stable (edition 2021, se recomienda 1.80+).
+Requisitos: Rust 1.89 o superior (edition 2021; el bloqueo OS exclusivo del libro de tráfico persistente usa `std::fs::File::try_lock`, estable desde Rust 1.89).
 
 ```bash
 cd xrayr-rs
