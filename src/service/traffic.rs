@@ -31,6 +31,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,6 +42,11 @@ pub const TRAFFIC_LEDGER_FILE: &str = "traffic-ledger.jsonl";
 pub const TRAFFIC_STATUS_FILE: &str = "traffic-status.json";
 /// Stable schema identifier for `traffic-status.json` and `xrayr traffic-status` stdout.
 pub const TRAFFIC_STATUS_SCHEMA: &str = "xrayr-traffic-status-v1";
+/// G0 only: fixed, conservative soft-warning levels. These are read-only advisory thresholds, not
+/// configuration, quotas or blockers. No automatic deletion/compaction/sampling gate uses them.
+pub const TRAFFIC_CAPACITY_SOFT_WARN_BYTES: u64 = 16 * 1024 * 1024;
+pub const TRAFFIC_CAPACITY_SOFT_WARN_AMBIGUOUS: u64 = 1;
+pub const TRAFFIC_CAPACITY_SOFT_WARN_UNSETTLED: u64 = 100_000;
 pub const TRAFFIC_DISPOSITION_SCHEMA: &str = "xrayr-traffic-disposition-v1";
 const LEDGER_VERSION: u32 = 1;
 /// Disposition audit frames are explicitly version 2. Existing event frames keep their v1 spelling
@@ -161,6 +167,56 @@ pub struct StatusCounts {
     pub resend_approved: u64,
     pub credited_verified: u64,
     pub loss_written_off: u64,
+}
+
+/// G0 read-only advisory estimate: logical size of the public `StatusRecord` JSON projection per
+/// state. It is not persisted frame bytes and is never added to physical/committed bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusEstimatedBytes {
+    pub pending: u64,
+    pub resend_approved: u64,
+    pub in_flight: u64,
+    pub ambiguous: u64,
+    pub acked: u64,
+    pub credited_verified: u64,
+    pub loss_written_off: u64,
+    pub total: u64,
+}
+
+/// G0 per-generation counts over the complete durable replay state (never a view-filtered subset).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationLedgerCounts {
+    pub generation: String,
+    pub records: u64,
+    pub sealed: u64,
+    pub reserved: u64,
+    pub activated: u64,
+    pub terminated_unsealed: u64,
+    pub dispositions: u64,
+    pub watermarks: u64,
+    pub frozen: u64,
+}
+
+/// G0 additive, read-only capacity observation. No fields here are recovery inputs or limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerCapacityMetrics {
+    /// True only when derived from a successfully replayed ledger (or a known-absent offline ledger).
+    pub available: bool,
+    /// Exact actual encoded bytes of complete committed frames from the real ledger.
+    pub committed_bytes: u64,
+    /// Physical file length observed under the same lock/handle at this view's lock point.
+    pub physical_file_bytes: u64,
+    /// Bytes after the last complete newline, reported separately and never counted twice.
+    pub uncommitted_tail_bytes: u64,
+    pub committed_frames: u64,
+    pub highest_committed_seq: u64,
+    pub estimated_state_bytes: StatusEstimatedBytes,
+    pub oldest_unsettled_record_id: Option<String>,
+    pub oldest_unsettled_record_seq: Option<u64>,
+    pub oldest_unsettled_age_frames: Option<u64>,
+    pub generations: Vec<GenerationLedgerCounts>,
+    /// Derived projection size only; never canonical ledger bytes.
+    pub derived_status_file_bytes: Option<u64>,
 }
 
 /// Final trusted observation boundary for one counter at generation seal time. Missing-never-
@@ -518,6 +574,33 @@ pub struct TrafficStatus {
     pub degraded_reason_kind: Option<String>,
     pub current_generation_sealed: bool,
     pub sealed_generations: Vec<SealedGeneration>,
+    /// G0 additive advisory observation. Absent in older derived files => conservative defaults;
+    /// never consulted by sampling/reporting/sealing/dispatch/reload.
+    #[serde(default)]
+    pub ledger_capacity: LedgerCapacityMetrics,
+    #[serde(default = "default_capacity_pressure")]
+    pub capacity_pressure: String,
+    #[serde(default)]
+    pub capacity_alert_reasons: Vec<String>,
+    #[serde(default = "default_soft_warn_bytes")]
+    pub capacity_soft_warn_bytes: u64,
+    #[serde(default = "default_soft_warn_ambiguous")]
+    pub capacity_soft_warn_ambiguous_records: u64,
+    #[serde(default = "default_soft_warn_unsettled")]
+    pub capacity_soft_warn_unsettled_records: u64,
+}
+
+fn default_capacity_pressure() -> String {
+    "none".to_string()
+}
+fn default_soft_warn_bytes() -> u64 {
+    TRAFFIC_CAPACITY_SOFT_WARN_BYTES
+}
+fn default_soft_warn_ambiguous() -> u64 {
+    TRAFFIC_CAPACITY_SOFT_WARN_AMBIGUOUS
+}
+fn default_soft_warn_unsettled() -> u64 {
+    TRAFFIC_CAPACITY_SOFT_WARN_UNSETTLED
 }
 
 /// Deterministic stdout receipt for `xrayr traffic-disposition`.
@@ -1510,6 +1593,9 @@ struct Inner {
     file: Option<File>,
     state: ReplayState,
     next_seq: u64,
+    /// G0 actual encoded length/count of complete frames durably synced through this handle.
+    committed_bytes: u64,
+    committed_frames: u64,
     /// The in-memory frozen set gained an entry that is not yet part of a committed frame.
     frozen_dirty: bool,
     failed_closed: Option<String>,
@@ -1666,6 +1752,8 @@ impl Inner {
             return Err(msg);
         }
         self.next_seq = seq + 1;
+        self.committed_bytes = self.committed_bytes.saturating_add(bytes.len() as u64);
+        self.committed_frames = self.committed_frames.saturating_add(1);
         self.last_error = None;
         if let Err(e) = self.state.apply(&event) {
             // A frame we just wrote is not applicable to in-memory state. Fail closed rather than
@@ -1760,6 +1848,7 @@ struct ParsedLedger {
     next_seq: u64,
     committed_len: usize,
     torn_len: usize,
+    committed_frames: u64,
     /// Record ids whose latest durable event is `attempt_started` with no terminal event yet.
     inflight_ids: Vec<String>,
 }
@@ -1779,6 +1868,7 @@ fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
     let mut state = ReplayState::default();
     let committed = &existing[..committed_len];
     let mut expected_seq = 1u64;
+    let mut committed_frames = 0u64;
     for (idx, raw_line) in committed.split(|b| *b == b'\n').enumerate() {
         if raw_line.is_empty() {
             // Only the final split artefact after the last newline is empty; an embedded empty line
@@ -1825,6 +1915,7 @@ fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
             }
         }
         expected_seq += 1;
+        committed_frames += 1;
     }
 
     // Return the raw replayed state. Callers decide whether to persist the health recovery
@@ -1841,6 +1932,7 @@ fn parse_ledger_bytes(existing: &[u8]) -> Result<ParsedLedger, String> {
         next_seq: expected_seq,
         committed_len,
         torn_len,
+        committed_frames,
         inflight_ids,
     })
 }
@@ -1917,6 +2009,101 @@ fn target_status_entry<'a>(
 /// manager-only facts. All arrays are explicitly sorted; no timestamps, PIDs or map-iteration order
 /// are included.
 #[allow(clippy::too_many_arguments)]
+/// G0 inputs captured at the view's own read-only lock point; never used for recovery or behavior.
+#[derive(Debug, Clone, Copy, Default)]
+struct CapacityObservation {
+    available: bool,
+    committed_bytes: u64,
+    physical_file_bytes: u64,
+    committed_frames: u64,
+    highest_committed_seq: u64,
+    derived_status_file_bytes: Option<u64>,
+}
+
+fn record_created_seq(id: &str) -> Option<u64> {
+    id.strip_prefix('r')?.split('-').next()?.parse::<u64>().ok()
+}
+
+fn ledger_generation_entry<'a>(map: &'a mut BTreeMap<String, GenerationLedgerCounts>, generation: &str) -> &'a mut GenerationLedgerCounts {
+    map.entry(generation.to_string()).or_insert_with(|| GenerationLedgerCounts { generation: generation.to_string(), ..Default::default() })
+}
+
+/// Pure G0 advisory classifier. Never called by any behavioral path.
+fn capacity_alert_reasons(metrics: &LedgerCapacityMetrics, totals: &StatusCounts) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if !metrics.available {
+        return reasons;
+    }
+    if metrics.committed_bytes >= TRAFFIC_CAPACITY_SOFT_WARN_BYTES {
+        reasons.push("committed_bytes_soft_limit".to_string());
+    }
+    if totals.ambiguous >= TRAFFIC_CAPACITY_SOFT_WARN_AMBIGUOUS {
+        reasons.push("ambiguous_backlog".to_string());
+    }
+    let unsettled = totals.pending.saturating_add(totals.resend_approved).saturating_add(totals.in_flight).saturating_add(totals.ambiguous);
+    if unsettled >= TRAFFIC_CAPACITY_SOFT_WARN_UNSETTLED {
+        reasons.push("unsettled_backlog".to_string());
+    }
+    reasons
+}
+
+fn observe_capacity(obs: CapacityObservation, state: &ReplayState) -> LedgerCapacityMetrics {
+    if !obs.available {
+        return LedgerCapacityMetrics::default();
+    }
+    let mut estimate = StatusEstimatedBytes::default();
+    let mut generations: BTreeMap<String, GenerationLedgerCounts> = BTreeMap::new();
+    let mut oldest: Option<(u64, String)> = None;
+    for record in state.records.values() {
+        ledger_generation_entry(&mut generations, &record.generation).records += 1;
+        let projected = StatusRecord {
+            id: record.id.clone(), target: record.target.clone(), generation: record.generation.clone(),
+            uid: record.uid, upload: record.upload, download: record.download,
+            state: record.state.as_str().to_string(), attempts: record.attempts, batch_id: record.batch_id.clone(),
+        };
+        // Advisory logical projection size only (pretty/compact stable serde JSON), never a disk quota.
+        let len = serde_json::to_string(&projected).map(|s| s.len() as u64).unwrap_or(0);
+        estimate.total = estimate.total.saturating_add(len);
+        match record.state {
+            RecordState::Pending => estimate.pending = estimate.pending.saturating_add(len),
+            RecordState::ResendApproved => estimate.resend_approved = estimate.resend_approved.saturating_add(len),
+            RecordState::InFlight => estimate.in_flight = estimate.in_flight.saturating_add(len),
+            RecordState::Ambiguous => estimate.ambiguous = estimate.ambiguous.saturating_add(len),
+            RecordState::Acked => estimate.acked = estimate.acked.saturating_add(len),
+            RecordState::CreditedVerified => estimate.credited_verified = estimate.credited_verified.saturating_add(len),
+            RecordState::LossWrittenOff => estimate.loss_written_off = estimate.loss_written_off.saturating_add(len),
+        }
+        if matches!(record.state, RecordState::Pending | RecordState::ResendApproved | RecordState::InFlight | RecordState::Ambiguous) {
+            if let Some(seq) = record_created_seq(&record.id) {
+                if oldest.as_ref().map(|(s, id)| (seq, record.id.as_str()) < (*s, id.as_str())).unwrap_or(true) {
+                    oldest = Some((seq, record.id.clone()));
+                }
+            }
+        }
+    }
+    for generation in state.sealed.keys() { ledger_generation_entry(&mut generations, generation).sealed += 1; }
+    for generation in state.reserved.keys() { ledger_generation_entry(&mut generations, generation).reserved += 1; }
+    for generation in state.activated.keys() { ledger_generation_entry(&mut generations, generation).activated += 1; }
+    for generation in state.terminated.keys() { ledger_generation_entry(&mut generations, generation).terminated_unsealed += 1; }
+    for disposition in &state.dispositions { ledger_generation_entry(&mut generations, &disposition.generation).dispositions += 1; }
+    for key in state.watermarks.keys() { ledger_generation_entry(&mut generations, &key.generation).watermarks += 1; }
+    for (key, _) in state.frozen.iter() { ledger_generation_entry(&mut generations, &key.generation).frozen += 1; }
+    LedgerCapacityMetrics {
+        available: true,
+        committed_bytes: obs.committed_bytes,
+        physical_file_bytes: obs.physical_file_bytes,
+        uncommitted_tail_bytes: obs.physical_file_bytes.saturating_sub(obs.committed_bytes),
+        committed_frames: obs.committed_frames,
+        highest_committed_seq: obs.highest_committed_seq,
+        estimated_state_bytes: estimate,
+        oldest_unsettled_record_id: oldest.as_ref().map(|(_, id)| id.clone()),
+        oldest_unsettled_record_seq: oldest.as_ref().map(|(seq, _)| *seq),
+        oldest_unsettled_age_frames: oldest.as_ref().map(|(seq, _)| obs.highest_committed_seq.saturating_sub(*seq)),
+        generations: generations.into_values().collect(),
+        derived_status_file_bytes: obs.derived_status_file_bytes,
+    }
+}
+
 fn status_from_state(
     source: &str,
     generation_current: Option<String>,
@@ -1935,6 +2122,7 @@ fn status_from_state(
     runtime_degraded_reason_kind: Option<&str>,
     paused_view_generation: Option<&str>,
     view_generation: Option<&str>,
+    capacity_observation: CapacityObservation,
 ) -> TrafficStatus {
     let mut targets: BTreeMap<String, TargetStatus> = BTreeMap::new();
     if view_generation.is_none() {
@@ -2050,6 +2238,9 @@ fn status_from_state(
     let collection_state = runtime_collection_state
         .map(str::to_string)
         .unwrap_or_else(|| if current_generation_sealed { "sealed".to_string() } else { "offline_read_only".to_string() });
+    let ledger_capacity = observe_capacity(capacity_observation, state);
+    let capacity_alert_reasons = capacity_alert_reasons(&ledger_capacity, &totals);
+    let capacity_pressure = if capacity_alert_reasons.is_empty() { "none" } else { "soft" };
     TrafficStatus {
         schema: TRAFFIC_STATUS_SCHEMA.to_string(),
         source: source.to_string(),
@@ -2080,6 +2271,12 @@ fn status_from_state(
         degraded_reason_kind: runtime_degraded_reason_kind.map(str::to_string),
         current_generation_sealed,
         sealed_generations,
+        ledger_capacity,
+        capacity_pressure: capacity_pressure.to_string(),
+        capacity_alert_reasons,
+        capacity_soft_warn_bytes: TRAFFIC_CAPACITY_SOFT_WARN_BYTES,
+        capacity_soft_warn_ambiguous_records: TRAFFIC_CAPACITY_SOFT_WARN_AMBIGUOUS,
+        capacity_soft_warn_unsettled_records: TRAFFIC_CAPACITY_SOFT_WARN_UNSETTLED,
     }
 }
 
@@ -2112,6 +2309,10 @@ fn write_status_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 struct ReadOnlyLedger {
     state: ReplayState,
     uncommitted_tail_bytes: u64,
+    committed_bytes: u64,
+    physical_file_bytes: u64,
+    committed_frames: u64,
+    highest_committed_seq: u64,
 }
 
 /// Strictly read-only offline reader. It opens an existing ledger without create/truncate, acquires
@@ -2153,9 +2354,14 @@ fn open_ledger_read_only(path: &Path) -> Result<Option<ReadOnlyLedger>, TrafficS
                 }
             }
             parsed.state.recompute_paused();
+            let physical_file_bytes = existing.len() as u64;
             Ok(Some(ReadOnlyLedger {
+                committed_bytes: parsed.committed_len as u64,
+                committed_frames: parsed.committed_frames,
+                highest_committed_seq: parsed.next_seq.saturating_sub(1),
                 state: parsed.state,
                 uncommitted_tail_bytes: parsed.torn_len as u64,
+                physical_file_bytes,
             }))
         }
         Err(raw) => {
@@ -2213,9 +2419,23 @@ pub fn traffic_status_json(config_path: &Path, offline: bool) -> Result<String, 
     match open_ledger_read_only(&ledger_path) {
         Ok(maybe) => {
             let labels = config_target_labels(config_path);
-            let (state, tail, present) = match maybe {
-                Some(ro) => (ro.state, ro.uncommitted_tail_bytes, true),
-                None => (ReplayState::default(), 0, false),
+            let derived_status_file_bytes = std::fs::metadata(config_dir.join(TRAFFIC_STATUS_FILE)).ok().map(|m| m.len());
+            let (state, tail, present, capacity_observation) = match maybe {
+                Some(ro) => {
+                    let obs = CapacityObservation {
+                        available: true,
+                        committed_bytes: ro.committed_bytes,
+                        physical_file_bytes: ro.physical_file_bytes,
+                        committed_frames: ro.committed_frames,
+                        highest_committed_seq: ro.highest_committed_seq,
+                        derived_status_file_bytes,
+                    };
+                    (ro.state, ro.uncommitted_tail_bytes, true, obs)
+                }
+                None => (ReplayState::default(), 0, false, CapacityObservation {
+                    available: true, committed_bytes: 0, physical_file_bytes: 0, committed_frames: 0,
+                    highest_committed_seq: 0, derived_status_file_bytes,
+                }),
             };
             let status = status_from_state(
                 "offline_read_only",
@@ -2235,6 +2455,7 @@ pub fn traffic_status_json(config_path: &Path, offline: bool) -> Result<String, 
                 None,
                 None,
                 None,
+                capacity_observation,
             );
             render_status(&status)
         }
@@ -2591,6 +2812,8 @@ pub fn traffic_disposition_json(config_path: &Path, req: &DispositionRequest) ->
         file: Some(file),
         state: parsed.state,
         next_seq: parsed.next_seq,
+        committed_bytes: parsed.committed_len as u64,
+        committed_frames: parsed.committed_frames,
         frozen_dirty: false,
         failed_closed: None,
         last_error: None,
@@ -2647,6 +2870,10 @@ struct AuthorityCore {
     inner: Mutex<Inner>,
     cycle_lock: tokio::sync::Mutex<()>,
     status_write_lock: Mutex<()>,
+    /// G0 advisory edge-trigger memory only (none -> soft warns once per shared Core). Never read
+    /// by sampling, dispatch, sealing, lifecycle or reload paths.
+    capacity_soft_alerted: AtomicBool,
+    capacity_soft_alerts_emitted: AtomicU64,
 }
 /// Generation-bound facade over a shared AuthorityCore. Clones/facades keep the same Core alive.
 pub struct TrafficManager {
@@ -2765,11 +2992,11 @@ impl TrafficManager {
     /// Normal runtime always uses [`TrafficManager::open`].
     pub fn open_with_generation(config_dir: &Path, generation: String) -> Self {
         let path = config_dir.join(TRAFFIC_LEDGER_FILE);
-        let (file, state, next_seq, startup_error, inflight_ids) = match open_ledger_file(&path) {
-            Ok((file, parsed)) => (Some(file), parsed.state, parsed.next_seq, None, parsed.inflight_ids),
+        let (file, state, next_seq, committed_bytes, committed_frames, startup_error, inflight_ids) = match open_ledger_file(&path) {
+            Ok((file, parsed)) => (Some(file), parsed.state, parsed.next_seq, parsed.committed_len as u64, parsed.committed_frames, None, parsed.inflight_ids),
             Err(err) => {
                 tracing::error!(path = %path.display(), "traffic ledger unavailable; reporting fails closed: {}", err);
-                (None, ReplayState::default(), 1, Some(err), Vec::new())
+                (None, ReplayState::default(), 1, 0, 0, Some(err), Vec::new())
             }
         };
         // Lifecycle-bearing ledgers always recover to the disk authority-current generation; caller
@@ -2795,6 +3022,8 @@ impl TrafficManager {
             file,
             state,
             next_seq,
+            committed_bytes,
+            committed_frames,
             frozen_dirty: false,
             failed_closed: startup_error.clone(),
             last_error: startup_error,
@@ -2837,6 +3066,8 @@ impl TrafficManager {
             inner: Mutex::new(inner),
             cycle_lock: tokio::sync::Mutex::new(()),
             status_write_lock: Mutex::new(()),
+            capacity_soft_alerted: AtomicBool::new(false),
+            capacity_soft_alerts_emitted: AtomicU64::new(0),
         });
         let manager = Self { core, generation };
         // Initial derived status view (only possible when we actually own the ledger lock).
@@ -2851,6 +3082,17 @@ impl TrafficManager {
     /// Derived read-only status view path (`config_dir/traffic-status.json`). Never a recovery input.
     pub fn status_path(&self) -> PathBuf {
         self.core.path.with_file_name(TRAFFIC_STATUS_FILE)
+    }
+
+    /// G0 advisory filesystem observation only: current derived status file size, if present.
+    /// Kept out of the serialized self-portrait to avoid a self-referential size field.
+    pub fn capacity_derived_status_bytes(&self) -> Option<u64> {
+        std::fs::metadata(self.status_path()).ok().map(|m| m.len())
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn test_capacity_soft_alerts_emitted(&self) -> u64 {
+        self.core.capacity_soft_alerts_emitted.load(Ordering::SeqCst)
     }
 
     pub fn generation(&self) -> &str {
@@ -2899,7 +3141,24 @@ impl TrafficManager {
         } else {
             None
         };
-        status_from_state(
+        let capacity_observation = match inner.file.as_ref().map(|f| f.metadata()) {
+            Some(Ok(meta)) => CapacityObservation {
+                available: true,
+                committed_bytes: inner.committed_bytes,
+                physical_file_bytes: meta.len(),
+                committed_frames: inner.committed_frames,
+                highest_committed_seq: inner.next_seq.saturating_sub(1),
+                // A serialized snapshot cannot truthfully embed its own not-yet-written size and
+                // stay byte-deterministic. Live callers read `capacity_derived_status_bytes()`.
+                derived_status_file_bytes: None,
+            },
+            _ => CapacityObservation {
+                available: false,
+                derived_status_file_bytes: None,
+                ..Default::default()
+            },
+        };
+        let status = status_from_state(
             "live_manager_snapshot",
             Some(generation.to_string()),
             inner.file.is_some(),
@@ -2910,14 +3169,36 @@ impl TrafficManager {
             if halted { Some("terminal_state_persist_failed") } else { None },
             inner.last_error_kind,
             if is_authority_current { inner.reporting_disabled } else { None },
-            0,
+            capacity_observation.physical_file_bytes.saturating_sub(capacity_observation.committed_bytes),
             &inner.state,
             &inner.target_labels,
             Some(collection_state),
             degraded,
             Some(generation),
             Some(generation),
-        )
+            capacity_observation,
+        );
+        drop(inner);
+        // Edge-triggered advisory log only; shared across all facades by this Core. It is not part
+        // of status return semantics, ledger state, sending or reload decisions.
+        let soft = status.capacity_pressure == "soft";
+        if self.core.capacity_soft_alerted.swap(soft, Ordering::SeqCst) != soft && soft {
+            self.core.capacity_soft_alerts_emitted.fetch_add(1, Ordering::SeqCst);
+            tracing::warn!(
+                target: "traffic_capacity",
+                event = "ledger_capacity_soft",
+                capacity_pressure = "soft",
+                committed_bytes = status.ledger_capacity.committed_bytes,
+                physical_file_bytes = status.ledger_capacity.physical_file_bytes,
+                committed_frames = status.ledger_capacity.committed_frames,
+                ambiguous_records = status.totals.ambiguous,
+                pending_records = status.totals.pending,
+                resend_approved_records = status.totals.resend_approved,
+                reasons = ?status.capacity_alert_reasons,
+                "traffic ledger capacity advisory soft pressure (observation only; no deletion, compaction or blocking)"
+            );
+        }
+        status
     }
 
     /// Synchronously refresh the derived status file after state changes. Only a manager that
@@ -6204,5 +6485,83 @@ mod tests {
         assert_eq!(raw.records[&ids[1]].state, RecordState::InFlight);
         assert!(raw.paused_targets.contains(&("gen".to_string(), target.clone())), "other raw in-flight batch keeps target paused");
         assert!(raw.dispositions[0].target_still_paused);
+    }
+
+    #[test]
+    fn g0_readonly_capacity_real_ledger_bytes_tail_alerts_and_pure_soft_boundaries() {
+        let dir = test_dir("g0-capacity-real");
+        let mgr = TrafficManager::open_with_generation(&dir, "gen-g0".to_string());
+        let target = "a".repeat(64);
+        let rec = |i: u32| StoredRecord { id: format!("r000000000001-{:03}", i), target: target.clone(), generation: "gen-g0".into(), uid: 100 + i as i64, upload: 10 + i as i64, download: 20 + i as i64 };
+        let ids: Vec<String> = (0..4).map(|i| rec(i).id.clone()).collect();
+        {
+            let mut inner = mgr.core.inner.lock().unwrap();
+            inner.append_event(LedgerEvent::Commit {
+                generation: "gen-g0".into(), records: (0..4).map(rec).collect(),
+                watermarks: vec![WatermarkFrame { target: target.clone(), generation: "gen-g0".into(), counter: "b".repeat(64), value: 100 }], frozen: vec![],
+            }).unwrap();
+            inner.append_event(LedgerEvent::AttemptStarted { attempt_no: 1, record_ids: vec![ids[1].clone()] }).unwrap();
+            inner.append_event(LedgerEvent::Acked { record_ids: vec![ids[1].clone()] }).unwrap();
+            inner.append_event(LedgerEvent::AttemptStarted { attempt_no: 1, record_ids: vec![ids[2].clone()] }).unwrap();
+            inner.append_event(LedgerEvent::Ambiguous { record_ids: vec![ids[2].clone()], reason: "g0-test-unknown".into() }).unwrap();
+            inner.append_event(LedgerEvent::AttemptStarted { attempt_no: 1, record_ids: vec![ids[3].clone()] }).unwrap();
+        }
+        let raw_before = live_bytes(&mgr);
+        let st = mgr.status();
+        let cap = &st.ledger_capacity;
+        assert!(cap.available);
+        assert_eq!(cap.committed_bytes, raw_before.len() as u64);
+        assert_eq!(cap.physical_file_bytes, raw_before.len() as u64);
+        assert_eq!(cap.uncommitted_tail_bytes, 0);
+        assert_eq!(cap.physical_file_bytes, cap.committed_bytes + cap.uncommitted_tail_bytes);
+        assert_eq!((cap.committed_frames, cap.highest_committed_seq), (6, 6));
+        assert_eq!((st.totals.pending, st.totals.acked, st.totals.ambiguous, st.totals.in_flight), (1, 1, 1, 1));
+        assert_eq!(cap.estimated_state_bytes.total, cap.estimated_state_bytes.pending + cap.estimated_state_bytes.acked + cap.estimated_state_bytes.ambiguous + cap.estimated_state_bytes.in_flight);
+        assert!(cap.estimated_state_bytes.pending > 0 && cap.estimated_state_bytes.acked > 0 && cap.estimated_state_bytes.ambiguous > 0 && cap.estimated_state_bytes.in_flight > 0);
+        assert_eq!(cap.oldest_unsettled_record_id.as_deref(), Some("r000000000001-000"));
+        assert_eq!((cap.oldest_unsettled_record_seq, cap.oldest_unsettled_age_frames), (Some(1), Some(5)));
+        assert_eq!(cap.generations.len(), 1);
+        assert_eq!((cap.generations[0].records, cap.generations[0].watermarks, cap.generations[0].dispositions, cap.generations[0].frozen), (4, 1, 0, 0));
+        assert_eq!(st.capacity_pressure, "soft");
+        assert_eq!(st.capacity_alert_reasons, vec!["ambiguous_backlog"]);
+        assert_eq!(st.uncommitted_tail_bytes, 0);
+        // Repeated live observations never append or re-warn; same shared Core/facades share dedup.
+        let _ = mgr.status(); let _ = mgr.status();
+        assert_eq!(live_bytes(&mgr), raw_before);
+        assert_eq!(mgr.test_capacity_soft_alerts_emitted(), 1);
+        let derived = mgr.capacity_derived_status_bytes().unwrap();
+        assert_eq!(derived, std::fs::metadata(dir.join(TRAFFIC_STATUS_FILE)).unwrap().len());
+        drop(mgr);
+        // Read-only torn-tail view: reports physical/committed/tail independently and never repairs.
+        let torn = b"{\"v\":1,\"seq\":7,\"partial\":true";
+        OpenOptions::new().append(true).open(dir.join(TRAFFIC_LEDGER_FILE)).unwrap().write_all(torn).unwrap();
+        let raw_torn = std::fs::read(dir.join(TRAFFIC_LEDGER_FILE)).unwrap();
+        let ro = open_ledger_read_only(&dir.join(TRAFFIC_LEDGER_FILE)).unwrap().unwrap();
+        assert_eq!(ro.committed_bytes, raw_before.len() as u64);
+        assert_eq!(ro.physical_file_bytes, raw_torn.len() as u64);
+        assert_eq!(ro.uncommitted_tail_bytes, torn.len() as u64);
+        assert_eq!(ro.committed_frames, 6);
+        drop(ro);
+        assert_eq!(std::fs::read(dir.join(TRAFFIC_LEDGER_FILE)).unwrap(), raw_torn, "offline read must not truncate torn tail");
+        let exported = traffic_status_json(&dir.join("config.yml"), true).unwrap();
+        let off: TrafficStatus = serde_json::from_str(&exported).unwrap();
+        assert_eq!(off.source, "offline_read_only");
+        assert!(off.ledger_capacity.available && off.ledger_capacity.derived_status_file_bytes.is_some());
+        assert_eq!(off.ledger_capacity.committed_bytes, raw_before.len() as u64);
+        assert_eq!(off.ledger_capacity.physical_file_bytes, raw_torn.len() as u64);
+        assert_eq!(off.ledger_capacity.uncommitted_tail_bytes, torn.len() as u64);
+        assert_eq!(off.uncommitted_tail_bytes, torn.len() as u64);
+        assert_eq!(std::fs::read(dir.join(TRAFFIC_LEDGER_FILE)).unwrap(), raw_torn);
+        // Pure advisory boundaries: exact constants, no behavioral side effects.
+        let mut m = LedgerCapacityMetrics { available: true, committed_bytes: TRAFFIC_CAPACITY_SOFT_WARN_BYTES - 1, ..Default::default() };
+        let mut c = StatusCounts::default(); c.pending = TRAFFIC_CAPACITY_SOFT_WARN_UNSETTLED - 1;
+        assert!(capacity_alert_reasons(&m, &c).is_empty());
+        m.committed_bytes = TRAFFIC_CAPACITY_SOFT_WARN_BYTES;
+        assert_eq!(capacity_alert_reasons(&m, &c), vec!["committed_bytes_soft_limit"]);
+        m.committed_bytes = 0; c.pending = 0; c.ambiguous = TRAFFIC_CAPACITY_SOFT_WARN_AMBIGUOUS;
+        assert_eq!(capacity_alert_reasons(&m, &c), vec!["ambiguous_backlog"]);
+        c.ambiguous = 0; c.pending = TRAFFIC_CAPACITY_SOFT_WARN_UNSETTLED;
+        assert_eq!(capacity_alert_reasons(&m, &c), vec!["unsettled_backlog"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
