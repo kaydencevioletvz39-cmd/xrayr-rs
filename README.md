@@ -229,11 +229,31 @@ cp config/config.yml.example config/config.yml
 | 变量 | 作用 |
 | --- | --- |
 | `XRAY_BIN` | xray 二进制路径（`--xray` 优先） |
-| `RUST_LOG` | 日志过滤（未设置时跟随 `Log.Level`：debug / info / warning / error） |
-| `ACME_DIRECTORY_URL` | 覆盖 ACME 目录地址（默认 Let's Encrypt 生产环境，可指向 staging 测试） |
+| `RUST_LOG` | 日志过滤（未设置时跟随 `Log.Level`：debug / info / warning / error）。**P1-16**：`reqwest` / `hyper` / `h2` / `rustls` / `native_tls` 等网络库内部 DEBUG/TRACE 始终被静默（见下文），应用自身 `xrayr::*` 日志不受影响 |
+| `ACME_DIRECTORY_URL` | 覆盖 ACME 目录地址（默认 Let's Encrypt 生产环境，可指向 staging 测试）。**P1-16**：只接受干净的 `https://` URL；拒绝 `http`/其他 scheme、任何空白/控制字符/反斜杠、userinfo（含空 `@`）、fragment、无 host；自定义 HTTPS 端口可用，scheme 大小写（如 `HtTpS://`）由解析器规范化为小写 |
 | `ACME_HTTP_BIND` | HTTP-01 挑战监听地址，默认 `0.0.0.0:80` |
-| `DNS_HOOK` | `Provider: exec` 时执行的命令：`<hook> present <fqdn> <value>` / `<hook> cleanup <fqdn> <value>` |
+| `DNS_HOOK` | **旧式（仅兼容）** `Provider: exec` 的单一可执行文件名或绝对路径；不再是把多个词拼成命令的入口。只接受 `[A-Za-z0-9_./\\:-]` 的单个 PATH 名或绝对路径，拒绝任何空白/引号/shell 元字符/控制字符/NUL、相对带分隔符路径、ADS/冒号旁路及解释器/脚本宿主；不安全时给出指向 `DNSHookArgv` 的迁移错误且不启动任何进程 |
 | `XRAY_LOCATION_ASSET` / `XRAY_LOCATION_CONFIG` | 程序自动设置为配置目录，并传给 xray 子进程 |
+
+**P1-16：DNS-01 exec hook 推荐配置（直接 argv，无 shell）**。完整契约、拒绝矩阵与验证证据见 [docs/P1-16-cert-dns-hook-security.md](docs/P1-16-cert-dns-hook-security.md)。
+
+```yaml
+ControllerConfig:
+  CertConfig:
+    CertMode: dns
+    # 仅规范小写 ASCII LDH；例如 example.com 或仅最左标签的通配符 *.example.com
+    CertDomain: "example.com"
+    Provider: exec
+    # 每个元素都是一个独立 argv：第 0 项是专用 hook 可执行程序（PATH 名或绝对路径，可含空格），
+    # 其余是逐字传入的固定参数（空格、引号、; $() ` %VAR% 换行等都按字面量，不解释）。
+    DNSHookArgv:
+      - "C:\\Program Files\\P116 Hook\\hook.exe"
+      - "--record-dir"
+      - "D:\\XrayR\\dns-records"
+      - "固定参数; $(echo never) `never` %PATH%"
+```
+
+运行时 XrayR 以 `Command::new(program).args(fixed_args).arg(action).arg(fqdn).arg(value)` 直接启动 hook，从不同 `cmd`/`sh`/PowerShell/bash 或任何解释器读取命令字符串；`action` 为 `present`/`cleanup`，`fqdn` 为已校验的规范 `_acme-challenge.<domain>`，`value` 为 DNS-01 TXT 摘要。`stdin/stdout/stderr` 均置空，错误只含固定类别或退出码，不含命令行、程序路径、hook 参数、FQDN/TXT token、原始输出或环境值。`DNSHookArgv` 非空时若还设置旧 `DNS_HOOK`（`CertConfig.DNSEnv` 或进程环境，非空）则视为歧义配置并在启动任何 hook 前拒绝；`DNSHookArgv: []` 等同未配置。`DNSHookArgv` 必须是字符串序列，不能写成单条命令字符串。旧式 `DNS_HOOK` 只能指定专用 hook 可执行程序本身，不能指定 `cmd`/`sh`/`bash`/`powershell`/`pwsh`/`python*`/`py`/`node*`/`bun`/`deno`/`perl`/`ruby`/`php`/`lua`/`tclsh`/`osascript`/`java`/`jshell` 等解释器或 `.bat/.cmd/.ps1/.vbs/.js/.wsf` 等脚本宿主；该拒绝列表是纵深防御，不是对所有可执行文件类型的穷尽，程序本身仍是受管配置中的受信任专用 hook。
 
 ### 5.4 命令行
 
@@ -351,7 +371,7 @@ Nodes:
 | `ApiConfig.RuleListPath` | 本地审计规则文件（每行一个正则，id=-1） |
 | `ControllerConfig.ListenIP` / `SendIP` | 入站监听 IP / 出站 `sendThrough`（默认 `0.0.0.0`） |
 | `ControllerConfig.UpdatePeriodic` | 监控周期（秒），默认 60 |
-| `ControllerConfig.CertConfig` | 证书模式与 DNS-01 provider（`CertMode` / `CertDomain` / `Provider` / `DNSEnv` 等） |
+| `ControllerConfig.CertConfig` | 证书模式与 DNS-01 provider（`CertMode` / `CertDomain` / `Provider` / `DNSEnv` / `DNSHookArgv` 等）。**P1-16**：`DNSHookArgv: [program, fixed args...]` 为 exec hook 的类型化 argv；`CertDomain` 严格规范小写 ASCII，详见 [docs/P1-16-cert-dns-hook-security.md](docs/P1-16-cert-dns-hook-security.md) |
 
 ---
 
@@ -431,7 +451,7 @@ Nodes:
 | 节点配置变更 | 进程内热增删入站 | S1/S2 安全中间态：自动应用不可用。节点期望变化仅 `Deferred`；文件内容只读观察为 `Pending/Rejected/ObserveError`，均不重启/不生效；修改后需手动重启进程 |
 | 数据面按用户限速 / 设备超限拒绝 / 规则阻断 | dispatcher 内直接生效 | 控制面完整判定与记账，**数据面不丢包不阻断**（需 `tc`/`nftables` 或面板侧配合） |
 | 证书 TLS-ALPN-01 (`CertMode: tls`) | lego 支持 | 未实现，返回明确错误，请改用 `http`/`dns`/`file` |
-| DNS-01 Provider | lego 全量 provider | `cloudflare`、`alidns`/`aliyun`、`exec`/`manual`（`DNS_HOOK`） |
+| DNS-01 Provider | lego 全量 provider | `cloudflare`、`alidns`/`aliyun`、`exec`/`manual`（推荐 `DNSHookArgv: [program, fixed args...]` 直接 argv；旧 `DNS_HOOK` 仅单一可执行名/绝对路径，见 P1-16 文档） |
 | 在线 IP 语义 | 每次上报后重置 | 滑动窗口（`2×UpdatePeriodic`，最少 60 秒） |
 | 全局设备限制判定 | 允许 deviceLimit+1 个 IP | `len(ipMap) >= deviceLimit` 即拒绝新 IP（修正边界） |
 | 依赖版本 | Go modules | 为兼容无 C 编译器环境精确锁定部分 crate 版本（见 `Cargo.toml`） |

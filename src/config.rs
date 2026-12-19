@@ -325,6 +325,12 @@ pub struct RawCertConfig {
     pub email: Option<String>,
     #[serde(default, deserialize_with = "de_string_map")]
     pub dnsenv: Option<BTreeMap<String, String>>,
+    /// P1-16: typed argv for the DNS-01 exec hook: `[program, fixed args...]`.
+    /// The program is spawned directly (never through a shell); the three runtime values
+    /// `present|cleanup`, the validated `_acme-challenge.<domain>` FQDN and the TXT digest
+    /// are appended as three independent argv elements.
+    #[serde(default)]
+    pub dnshookargv: Option<Vec<String>>,
     #[serde(default, deserialize_with = "de_opt_bool")]
     pub rejectunknownsni: Option<bool>,
 }
@@ -443,6 +449,9 @@ pub struct CertConfig {
     pub provider: String,
     pub email: String,
     pub dns_env: BTreeMap<String, String>,
+    /// P1-16: typed argv `[program, fixed args...]` for the DNS-01 exec hook. Empty means
+    /// "not configured"; a non-empty value is mutually exclusive with legacy `DNS_HOOK`.
+    pub dns_hook_argv: Vec<String>,
     pub reject_unknown_sni: bool,
 }
 
@@ -458,6 +467,7 @@ impl CertConfig {
                 provider: r.provider.clone().unwrap_or_default(),
                 email: r.email.clone().unwrap_or_default(),
                 dns_env: r.dnsenv.clone().unwrap_or_default(),
+                dns_hook_argv: r.dnshookargv.clone().unwrap_or_default(),
                 reject_unknown_sni: r.rejectunknownsni.unwrap_or(false),
             },
         }

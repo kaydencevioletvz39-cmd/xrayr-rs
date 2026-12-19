@@ -6,6 +6,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::Layer as _;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 use xrayr::config::PanelConfig;
@@ -116,12 +117,75 @@ fn run_x25519(input: Option<&str>) -> Result<(), String> {
 
 struct LogHandle(tracing_subscriber::reload::Handle<EnvFilter, tracing_subscriber::Registry>);
 
+/// P1-16: network/TLS dependencies log through `log`/`tracing` at DEBUG/TRACE and may include
+/// request/redirect URLs (ACME Location query tokens), headers or TLS details. These targets
+/// are silenced for every configured level and every RUST_LOG spelling; the application's own
+/// `xrayr::*` DEBUG/TRACE logging is deliberately left enabled.
+const SILENCED_TRANSPORT_LOG_TARGETS: &[&str] = &[
+    // `log` crate bridge: reqwest/hyper/rustls emit through `log`, which tracing-subscriber
+    // forwards with either the original crate target or the bridge's `log` target.
+    "log",
+    "reqwest",
+    "hyper",
+    "hyper_util",
+    "hyper_tls",
+    "hyper_rustls",
+    "h2",
+    "h3",
+    "quinn",
+    "rustls",
+    "rustls_pki_types",
+    "rustls_native_certs",
+    "tokio_rustls",
+    "native_tls",
+    "tokio_native_tls",
+    "schannel",
+    "openssl",
+    "openssl_sys",
+    "security_framework",
+    "webpki",
+];
+
+/// Exact crate name or a module below it (`reqwest::async_impl::client`), never an unrelated
+/// prefix such as `hyper_util` being matched by `hyper`.
+fn is_silenced_transport_log_target(target: &str) -> bool {
+    SILENCED_TRANSPORT_LOG_TARGETS.iter().any(|crate_name| {
+        target == *crate_name
+            || target
+                .strip_prefix(crate_name)
+                .map(|rest| rest.starts_with("::") || rest.starts_with('.'))
+                .unwrap_or(false)
+    })
+}
+
+/// Add crate-wide `off` directives to the reloadable EnvFilter for normal level/RUST_LOG
+/// configurations. A more specific RUST_LOG target directive can outrank a crate-wide one in
+/// EnvFilter's prefix matching, so the fmt layer below independently drops every event whose
+/// target is a silenced transport target (defence in depth for arbitrary RUST_LOG spellings).
+fn harden_transport_log_filter(mut filter: EnvFilter) -> EnvFilter {
+    for target in SILENCED_TRANSPORT_LOG_TARGETS {
+        let directive = format!("{}=off", target)
+            .parse()
+            .expect("static network-log filter directive must be valid");
+        filter = filter.add_directive(directive);
+    }
+    filter
+}
+
 fn init_logging() -> LogHandle {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = harden_transport_log_filter(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    );
     let (layer, handle) = tracing_subscriber::reload::Layer::new(filter);
     tracing_subscriber::registry()
         .with(layer)
-        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_filter(tracing_subscriber::filter::filter_fn(|meta: &tracing::Metadata<'_>| {
+                    !is_silenced_transport_log_target(meta.target())
+                })),
+        )
         .init();
     LogHandle(handle)
 }
@@ -135,7 +199,9 @@ fn apply_log_level(handle: &LogHandle, config: &PanelConfig) {
         // "none" only silences xray-core's own logger; XrayR keeps informational logs.
         _ => "info",
     };
-    let _ = handle.0.modify(|f| *f = EnvFilter::new(level));
+    let _ = handle
+        .0
+        .modify(|f| *f = harden_transport_log_filter(EnvFilter::new(level)));
 }
 
 fn resolve_xray_bin(cli: Option<String>) -> PathBuf {
@@ -284,6 +350,234 @@ async fn run_app(cli_config: Option<String>, xray_opt: Option<String>, log_handl
                 app.observe_reload_sample(now_ms, sample);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod p116_log_filter_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = CaptureWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(self.0.clone())
+        }
+    }
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Mirrors `init_logging`/`apply_log_level`: hardened EnvFilter + fmt layer guard using the
+    /// same production predicate, with an in-memory writer so dependency output can be asserted.
+    fn capture_with_filter(base: &str, emit: impl FnOnce()) -> String {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let filter = harden_transport_log_filter(EnvFilter::new(base));
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_target(true)
+            .with_ansi(false)
+            .with_writer(Capture(bytes.clone()))
+            .with_filter(tracing_subscriber::filter::filter_fn(|meta: &tracing::Metadata<'_>| {
+                !is_silenced_transport_log_target(meta.target())
+            }));
+        let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+        {
+            // `SubscriberInitExt::set_default` also installs the `log` -> tracing bridge, so real
+            // reqwest/hyper `log::debug!` records can be captured, not only tracing! events.
+            let _guard = subscriber.set_default();
+            emit();
+        }
+        let captured = bytes.lock().unwrap().clone();
+        String::from_utf8(captured).unwrap_or_default()
+    }
+
+    /// Deliberately unhardened control subscriber: proves the real reqwest dependency emits the
+    /// Location URL at DEBUG/TRACE through the log bridge in this exact test setup.
+    fn capture_without_hardening(base: &str, emit: impl FnOnce()) -> String {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(EnvFilter::new(base)).with(
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_ansi(false)
+                .with_writer(Capture(bytes.clone())),
+        );
+        {
+            let _guard = subscriber.set_default();
+            emit();
+        }
+        let captured = bytes.lock().unwrap().clone();
+        String::from_utf8(captured).unwrap_or_default()
+    }
+
+    #[test]
+    fn transport_dependency_targets_are_silenced_at_debug_trace_and_rust_log_overrides() {
+        let token = "P116_LOG_LOCATION_QUERY_TOKEN_CANARY";
+        let bases = [
+            "trace",
+            "debug",
+            "info",
+            "trace,reqwest=trace,hyper=trace,hyper_util=trace,h2=trace,rustls=trace,native_tls=trace,log=trace",
+            "trace,reqwest::async_impl::client=trace,hyper_util::client::legacy::connect::http=trace,rustls::client::hs=trace",
+            "debug,h2=trace,rustls=trace,native_tls=trace,hyper=trace",
+        ];
+        for base in bases {
+            let output = capture_with_filter(base, || {
+                tracing::debug!(target: "reqwest::async_impl::client", "redirect policy disallowed redirection to 'https://acme.example.invalid/target?token={}', token", token);
+                tracing::debug!(target: "reqwest::connect", "proxy/connect detail token={}", token);
+                tracing::debug!(target: "hyper::proto::h1::role", "header detail token={}", token);
+                tracing::debug!(target: "hyper_util::client::legacy::connect::http", "connect detail token={}", token);
+                tracing::trace!(target: "h2::codec::framed_read", "frame detail token={}", token);
+                tracing::trace!(target: "rustls::client::hs", "handshake detail token={}", token);
+                tracing::debug!(target: "native_tls::backend::schannel", "tls detail token={}", token);
+                tracing::debug!(target: "tokio_rustls::client::tls_stream", "tls detail token={}", token);
+                tracing::debug!(target: "log", "bridged dependency detail token={}", token);
+                tracing::debug!(target: "xrayr::cert::acme", "P116_APP_DEBUG_SENTINEL");
+                tracing::trace!(target: "xrayr::cert::dns", "P116_APP_TRACE_SENTINEL");
+            });
+            assert!(
+                !output.contains(token),
+                "filter base {base:?} leaked dependency token into logs: {output}"
+            );
+            assert!(
+                !output.contains("redirect policy disallowed"),
+                "filter base {base:?} leaked reqwest redirect target: {output}"
+            );
+            if base == "info" {
+                assert!(
+                    !output.contains("P116_APP_DEBUG_SENTINEL"),
+                    "info level must not emit application debug events: {output}"
+                );
+            } else {
+                assert!(
+                    output.contains("P116_APP_DEBUG_SENTINEL"),
+                    "application debug logging must stay enabled for {base:?}: {output}"
+                );
+            }
+            if base.starts_with("trace") {
+                assert!(
+                    output.contains("P116_APP_TRACE_SENTINEL"),
+                    "application trace logging must stay enabled for {base:?}: {output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transport_target_matcher_is_crate_scoped_and_never_matches_application_targets() {
+        for silenced in [
+            "log",
+            "log::reqwest",
+            "reqwest",
+            "reqwest::async_impl::client",
+            "hyper",
+            "hyper::proto::h1",
+            "hyper_util::client::legacy",
+            "hyper_tls::connector",
+            "hyper_rustls::connector",
+            "h2::codec",
+            "h3::client",
+            "quinn::connection",
+            "rustls::client::hs",
+            "rustls_pki_types",
+            "tokio_rustls::client",
+            "native_tls::backend",
+            "tokio_native_tls",
+            "schannel::context",
+            "openssl::ssl",
+            "openssl_sys",
+            "webpki::verify",
+        ] {
+            assert!(is_silenced_transport_log_target(silenced), "{silenced:?} must be silenced");
+        }
+        for allowed in [
+            "xrayr::cert::acme",
+            "xrayr::cert::dns",
+            "xrayr::service::controller",
+            "hyperion::application",
+            "reqwest_helper::app",
+            "logger",
+            "logical::audit",
+            "",
+        ] {
+            assert!(!is_silenced_transport_log_target(allowed), "{allowed:?} must stay visible");
+        }
+    }
+
+    #[test]
+    fn real_reqwest_redirect_debug_is_suppressed_by_production_filter_at_trace() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bases = [
+            "trace",
+            "debug",
+            "trace,reqwest::async_impl::client=trace,hyper_util=trace,h2=trace,log=trace",
+        ];
+        let expected_requests = 1 + bases.len();
+        let server = std::thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/target?token={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    port, "P116_REQWEST_LOG_LOCATION_CANARY"
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let probe = || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap();
+                let resp = client
+                    .get(format!("http://127.0.0.1:{}/start", port))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), 302, "redirect must not be followed");
+            });
+            tracing::debug!(target: "xrayr::cert::acme", "P116_APP_DEBUG_WITH_REAL_REQWEST");
+        };
+        // Control: without the P1-16 hardening the real dependency logs the Location URL.
+        let control = capture_without_hardening("trace", probe);
+        assert!(
+            control.contains("redirect policy disallowed") || control.contains("P116_REQWEST_LOG_LOCATION_CANARY"),
+            "control must demonstrate real reqwest redirect logging: {control}"
+        );
+        // Hardened production filter, including a more specific RUST_LOG-style override.
+        for base in bases {
+            let output = capture_with_filter(base, probe);
+            assert!(
+                !output.contains("P116_REQWEST_LOG_LOCATION_CANARY"),
+                "real reqwest Location token leaked at {base:?}: {output}"
+            );
+            assert!(!output.contains("redirect policy disallowed"), "reqwest redirect log leaked at {base:?}: {output}");
+            assert!(
+                output.contains("P116_APP_DEBUG_WITH_REAL_REQWEST"),
+                "application debug must remain visible at {base:?}: {output}"
+            );
+        }
+        server.join().unwrap();
     }
 }
 
