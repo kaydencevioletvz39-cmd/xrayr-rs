@@ -141,7 +141,7 @@ Nodes:
   - PanelType: "SSpanel"
     ApiConfig:
       ApiHost: "http://127.0.0.1:{panel_port}"
-      ApiKey: "123"
+      ApiKey: "f3a9c7e21d6b8405a1e9c3f7d2b6084ea5c1f9d3e7b2048a6c5e1d9f3b7a2046"
       NodeID: 41
       NodeType: V2ray
       Timeout: 5
@@ -227,7 +227,7 @@ Nodes:
   - PanelType: "SSpanel"
     ApiConfig:
       ApiHost: "http://127.0.0.1:{panel_port}"
-      ApiKey: "123"
+      ApiKey: "f3a9c7e21d6b8405a1e9c3f7d2b6084ea5c1f9d3e7b2048a6c5e1d9f3b7a2046"
       NodeID: 41
       NodeType: V2ray
       Timeout: 5

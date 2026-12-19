@@ -344,7 +344,7 @@ Nodes:
 | 字段 | 说明 |
 | --- | --- |
 | `PanelType` | `SSpanel` / `NewV2board` / `V2board` / `Xboard` / `PMpanel` / `Proxypanel` / `V2RaySocks` / `GoV2Panel` / `BunPanel` |
-| `ApiConfig.ApiHost` / `ApiKey` / `NodeID` / `NodeType` | 面板地址、密钥、节点 ID、节点类型（`V2ray` / `Vmess` / `Vless` / `Trojan` / `Shadowsocks` / `Shadowsocks-Plugin`） |
+| `ApiConfig.ApiHost` / `ApiKey` / `NodeID` / `NodeType` | 面板地址、密钥、节点 ID、节点类型（`V2ray` / `Vmess` / `Vless` / `Trojan` / `Shadowsocks` / `Shadowsocks-Plugin`）。**P1-15**：`ApiKey` 同时是节点内核稳定伪名的 HMAC-SHA256 key，必须使用面板颁发的高熵随机秘密（至少 32 原始字节）；空、示例/默认占位、明显低熵或重复口令会在启动/候选初始化时 fail-closed，不支持弱 key 放行开关。详见 [docs/P1-15-kernel-identity.md](docs/P1-15-kernel-identity.md)。 |
 | `ApiConfig.Timeout` | 请求超时秒数（0 → 5 秒），重试 3 次 |
 | `ApiConfig.EnableVless` / `VlessFlow` | 启用 VLESS 及 flow（如 `xtls-rprx-vision`） |
 | `ApiConfig.SpeedLimit` / `DeviceLimit` | 本地限速（Mbps）/ 本地设备数限制，>0 时覆盖面板设置 |
@@ -414,10 +414,9 @@ Nodes:
   生产无绕过开关，时钟在纯逻辑中显式注入、生产 ticker 传 monotonic 毫秒。S2 未实现成功冷却、候选就绪、
   P0-2 停旧封存闸门、回退或任何自动应用，旧 PID/监听/真实流量/P0-2 generation/账本前缀保持不动，P0-1/P0-2
   与上报周期照常运行；不是零停机热重载。
-- **动态用户管理**：通过 `AlterInbound` + `AddUserOperation` / `RemoveUserOperation` 完成增删用户；用户 email
-  统一为 `{inboundTag}|{email}|{uid}`，流量计数器名为 `user>>>{email}>>>traffic>>>uplink|downlink`。
+- **动态用户管理**：通过 `AlterInbound` + `AddUserOperation` / `RemoveUserOperation` 完成增删用户。**P1-15 起**内核 email/SS2022 内层 account.email 一律是 `{inboundTag}|{alias}|{uid}`：`alias = HMAC-SHA256(现有 ApiConfig.key, 版本域||panel_type||node_id||uid)` 的完整 64 位小写 hex；原始面板 email/UUID/password 只保留在内存供认证/原面板上报，不再进内核标签或日志。流量计数器名为 `user>>>{inboundTag}|{alias}|{uid}>>>traffic>>>uplink|downlink`（P0-2 仅持久化其 SHA-256 等不透明事实）。完整 key 门禁、热重载/旧日志/Redis 兼容边界见 [docs/P1-15-kernel-identity.md](docs/P1-15-kernel-identity.md)。
 - **访问日志**：强制生成访问日志，`common/accesslog.rs` 从文件末尾开始 tail（200ms 轮询，处理截断/轮转），
-  解析 `accepted` 行得到 `src_ip`、`tcp|udp:host:port`、入站/出站 tag 与 `email`，广播给 limiter 与规则管理。
+  解析 `accepted` 行得到 `src_ip`、`tcp|udp:host:port`、入站/出站 tag 与 `email`。**P1-15 起访问日志身份是不可信输入**：只有与当前进程已绑定内核标签精确相等的伪名才用于限流/规则归属；旧版 raw/未知/畸形标签一律忽略且不写应用日志，不因截断从 0 重读而复活。Debug、面板错误/JSON 类型错误不回显原始用户记录。旧日志文件不会被追擦。
 - **模块对照**：`api/*` 对应 7 个面板客户端，`panel/panel.go` 对应 `src/runtime.rs`，`common/limiter` 对应
   `src/common/limiter.rs` + `redis_mini.rs`，`common/mylego` 对应 `src/cert/*`，`app/mydispatcher` 由
   `src/common/accesslog.rs` + limiter/rule 替代。

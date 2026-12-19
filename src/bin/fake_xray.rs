@@ -229,13 +229,11 @@ async fn main() {
 
     let uplink: i64 = std::env::var("FAKE_XRAY_UPLINK").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     let downlink: i64 = std::env::var("FAKE_XRAY_DOWNLINK").ok().and_then(|v| v.parse().ok()).unwrap_or(1400);
-    let email = format!("{}||1", tag);
     let counters: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
-    {
-        let mut c = counters.lock().unwrap();
-        c.insert(format!("user>>>{}>>>traffic>>>uplink", email), uplink);
-        c.insert(format!("user>>>{}>>>traffic>>>downlink", email), downlink);
-    }
+    // P1-15: the test kernel must use the exact email XrayR actually bound and AddUser'ed, never a
+    // guessed raw `tag||1` identity. Counters/access lines therefore start only after a successful
+    // AddUser of the controller's pseudonymous label.
+    let active_email: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let kernel: Arc<Mutex<KernelState>> = Arc::new(Mutex::new(load_kernel(control_dir.as_deref().map(|p| p.as_path()))));
     {
         let k = kernel.lock().unwrap();
@@ -253,12 +251,13 @@ async fn main() {
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&access_log);
         let access_log = access_log.clone();
         let tag = tag.clone();
-        let email = email.clone();
+        let active_email = active_email.clone();
         tokio::spawn(async move {
             let mut n = 0u64;
             loop {
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 n += 1;
+                let Some(email) = active_email.lock().unwrap().clone() else { continue };
                 let ip = if n % 2 == 0 { "9.9.9.9" } else { "9.9.9.8" };
                 let dest = if n == 1 { "tracker.torrent.org" } else { "example.com" };
                 let line = format!(
@@ -275,15 +274,17 @@ async fn main() {
 
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };
-        let counters = counters.clone();
-        let control_dir = control_dir.clone();
-        let kernel = kernel.clone();
-        tokio::spawn(async move {
+                    let counters = counters.clone();
+                    let control_dir = control_dir.clone();
+                    let kernel = kernel.clone();
+                    let active_email = active_email.clone();
+                    tokio::spawn(async move {
             let Ok(mut conn) = server::handshake(stream).await else { return };
             while let Some(Ok((req, mut respond))) = conn.accept().await {
                 let counters = counters.clone();
                 let control_dir = control_dir.clone();
                 let kernel = kernel.clone();
+                let active_email = active_email.clone();
                 tokio::spawn(async move {
                     let path = req.uri().path().to_string();
                     let mut body = req.into_body();
@@ -308,6 +309,14 @@ async fn main() {
                                                 if let Some(account) = account {
                                                     let dir = control_dir.as_deref().map(|p| p.as_path());
                                                     outcome = kernel.lock().unwrap().add_user(&req.tag, &u.email, account, dir);
+                                                    if outcome.status == "0" {
+                                                        // Mirror a real kernel: a newly accepted account gets per-user
+                                                        // stats under the exact bound label; no raw panel email is known here.
+                                                        *active_email.lock().unwrap() = Some(u.email.clone());
+                                                        let mut c = counters.lock().unwrap();
+                                                        c.insert(format!("user>>>{}>>>traffic>>>uplink", u.email), uplink);
+                                                        c.insert(format!("user>>>{}>>>traffic>>>downlink", u.email), downlink);
+                                                    }
                                                 }
                                             }
                                         }

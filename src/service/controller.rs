@@ -5,7 +5,7 @@ use crate::api::{Api, ClientInfo, NodeInfo, NodeStatus, UserInfo};
 use crate::common::serverstatus;
 use crate::config::ControllerConfig;
 use crate::runtime::App;
-use crate::xray::user::{build_user_tag, build_users};
+use crate::xray::user::{bind_kernel_aliases, build_user_tag, build_users, validate_kernel_alias_key};
 use crate::xray::XrayClient;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -289,12 +289,18 @@ fn log_sync_recovered(node_id: i64, uid: i64, action: &str, identity: &str, atte
     }
 }
 
-fn desired_user_map(tag: &str, users: &[UserInfo]) -> BTreeMap<String, UserInfo> {
+fn desired_user_map(tag: &str, users: &[UserInfo]) -> Result<BTreeMap<String, UserInfo>, String> {
     let mut desired = BTreeMap::new();
     for user in users {
-        desired.insert(build_user_tag(tag, user), user.clone());
+        let identity = build_user_tag(tag, user).map_err(|e| format!("uid {}: {}", user.uid, e))?;
+        desired.insert(identity, user.clone());
     }
-    desired
+    Ok(desired)
+}
+
+/// Safe representation for human-facing logs only. Kernel operations never use this fallback.
+fn loggable_user_tag(tag: &str, user: &UserInfo) -> String {
+    build_user_tag(tag, user).unwrap_or_else(|_| format!("<unbound uid={}>", user.uid))
 }
 
 fn last_failure(state: &UserSyncState, action: &str, identity: &str) -> Option<String> {
@@ -445,8 +451,20 @@ impl Controller {
         self.users.read().unwrap().clone()
     }
 
+    /// P1-15 authoritative alias binding for one fresh panel user list. Uses only the existing node
+    /// panel key, built-in panel type, configured node id and numeric uid. Any failure rejects the
+    /// whole observation; there is no raw-email fallback and no partial binding.
+    fn bind_observed_users(&self, mut users: Vec<UserInfo>) -> Result<Vec<UserInfo>, String> {
+        bind_kernel_aliases(&self.panel_type, self.client_info.node_id, &self.client_info.key, &mut users)
+            .map_err(|e| format!("kernel alias binding rejected: {}", e))?;
+        Ok(users)
+    }
+
     /// Initial node info + user list fetch. Fatal when the panel is unreachable.
     pub async fn initialize(&self) -> Result<(), String> {
+        // Hard key gate runs before any panel request or kernel mutation. Unsafe/empty/example keys
+        // cannot silently produce an enumerable alias or fall back to the raw panel email.
+        validate_kernel_alias_key(&self.client_info.key).map_err(|e| format!("node {} {}", self.client_info.node_id, e))?;
         let node = self
             .api
             .get_node_info()
@@ -461,6 +479,7 @@ impl Controller {
             .get_user_list()
             .await
             .map_err(|e| format!("node {} get user list failed: {}", self.client_info.node_id, e))?;
+        let users = self.bind_observed_users(users).map_err(|e| format!("node {} {}", self.client_info.node_id, e))?;
         tracing::info!(
             "Node initialized: host={} type={} id={} tag={} users={}",
             self.client_info.api_host,
@@ -498,7 +517,16 @@ impl Controller {
     /// Read-only view of desired vs kernel-confirmed applied users and every outstanding operation.
     pub fn user_sync_snapshot(&self) -> UserSyncReport {
         let tag = self.current_tag();
-        let desired = desired_user_map(&tag, &self.current_users());
+        let users = self.current_users();
+        let desired = match desired_user_map(&tag, &users) {
+            Ok(desired) => desired,
+            Err(e) => {
+                // An unbound/malformed internal identity is never turned into a raw label or an empty
+                // desired set (which could delete healthy kernel users). Report non-convergence.
+                tracing::error!(node_id = self.client_info.node_id, reason = %e, "user sync snapshot refused: kernel identities unavailable");
+                return UserSyncReport { desired: users.len(), converged: false, ..Default::default() };
+            }
+        };
         let st = self.user_sync.lock().unwrap();
         let pending_items = pending_items_for(&desired, &st);
         let converged = pending_items.is_empty();
@@ -521,7 +549,14 @@ impl Controller {
     pub async fn reconcile_users(&self, client: &XrayClient) -> UserSyncReport {
         let tag = self.current_tag();
         let node = self.node();
-        let desired = desired_user_map(&tag, &self.current_users());
+        let users = self.current_users();
+        let desired = match desired_user_map(&tag, &users) {
+            Ok(desired) => desired,
+            Err(e) => {
+                tracing::error!(node_id = self.client_info.node_id, reason = %e, "user reconciliation refused: kernel identities unavailable");
+                return UserSyncReport { desired: users.len(), converged: false, ..Default::default() };
+            }
+        };
         let node_id = self.client_info.node_id;
         let (applied_snapshot, uncertain_snapshot): (Vec<(String, UserInfo)>, Vec<String>) = {
             let st = self.user_sync.lock().unwrap();
@@ -796,7 +831,13 @@ impl Controller {
             Err(_) => (effective_node.clone(), false),
         };
         let (observed_users, users_known) = match self.api.get_user_list().await {
-            Ok(u) => (u, true),
+            Ok(u) => match self.bind_observed_users(u) {
+                Ok(u) => (u, true),
+                Err(e) => {
+                    tracing::warn!(node_id = self.client_info.node_id, reason = %e, "observed user list rejected during maintenance; effective users retained");
+                    (effective_users.clone(), false)
+                }
+            },
             Err(e) if e.is_not_modified() => (effective_users.clone(), true),
             Err(_) => (effective_users.clone(), false),
         };
@@ -847,7 +888,13 @@ impl Controller {
             }
         };
         let (observed_users, users_known) = match self.api.get_user_list().await {
-            Ok(u) => (u, true),
+            Ok(u) => match self.bind_observed_users(u) {
+                Ok(u) => (u, true),
+                Err(e) => {
+                    tracing::warn!(node_id = self.client_info.node_id, reason = %e, "observed user list rejected; known desired users retained");
+                    (effective_users.clone(), false)
+                }
+            },
             Err(e) if e.is_not_modified() => (effective_users.clone(), true),
             Err(e) => {
                 tracing::warn!("node {} get user list failed: {}", self.client_info.node_id, e);
@@ -987,13 +1034,13 @@ impl Controller {
                         if now > info.end {
                             let mut user = key.clone();
                             user.speed_limit = info.origin_speed_limit;
-                            tracing::info!("User: {} Speed: {} End: nil (Unlimit)", build_user_tag(&tag, &user), user.speed_limit);
+                            tracing::info!("User: {} Speed: {} End: nil (Unlimit)", loggable_user_tag(&tag, &user), user.speed_limit);
                             release.push(user.clone());
                             state.limited_users.remove(&key);
                         } else {
                             tracing::info!(
                                 "User: {} Speed: {} End: {}",
-                                build_user_tag(&tag, &key),
+                                loggable_user_tag(&tag, &key),
                                 info.current_speed_limit,
                                 format_ts(info.end)
                             );
@@ -1167,7 +1214,7 @@ impl Controller {
         }
         tracing::info!(
             "Limit User: {} Speed: {} End: {}",
-            build_user_tag(&tag, user),
+            loggable_user_tag(&tag, user),
             auto_cfg.limit_speed,
             format_ts(end)
         );

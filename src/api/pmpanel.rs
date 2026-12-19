@@ -36,7 +36,7 @@ pub struct NodeInfoResponse {
     pub sni: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 pub struct UserResponse {
     #[serde(default, deserialize_with = "de_i64")]
     pub id: i64,
@@ -119,7 +119,7 @@ impl ApiClient {
 
     async fn parse_response(&self, resp: reqwest::Response, path: &str) -> ApiResult<Response> {
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
+        let text = resp.text().await.map_err(|_| ApiError::other(format!("request {} failed: response body read failed", self.url(path))))?;
         if status.as_u16() >= 400 {
             return Err(ApiError::other(format!("request {} failed: {}", self.url(path), body_snippet(&text))));
         }
@@ -231,7 +231,7 @@ impl Api for ApiClient {
         let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
         let parsed = self.parse_response(resp, path).await?;
         let node_resp: NodeInfoResponse = serde_json::from_value(parsed.data)
-            .map_err(|e| ApiError::other(format!("unmarshal node info failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal node info failed: serde_{}", serde_error_class(&e))))?;
         Ok(match self.node_type.as_str() {
             "V2ray" => self.parse_v2ray_node_response(&node_resp),
             "Trojan" => self.parse_trojan_node_response(&node_resp),
@@ -307,7 +307,7 @@ impl Api for ApiClient {
         let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
         let parsed = self.parse_response(resp, path).await?;
         let items: Vec<RuleItem> = serde_json::from_value(parsed.data)
-            .map_err(|e| ApiError::other(format!("unmarshal rule list failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal rule list failed: serde_{}", serde_error_class(&e))))?;
         for r in items {
             match DetectRule::new(r.id, &r.regex) {
                 Ok(rule) => rule_list.push(rule),

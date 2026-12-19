@@ -3773,7 +3773,19 @@ impl TrafficManager {
         }
         let mut sampled = Vec::with_capacity(users.len());
         for user in users {
-            let user_tag = build_user_tag(tag, user);
+            let user_tag = match build_user_tag(tag, user) {
+                Ok(tag) => tag,
+                Err(e) => {
+                    // Security-only fail-closed hook: never read/hash a raw-email counter name when
+                    // the controller did not bind a kernel alias. No watermark/obligation/report.
+                    tracing::error!(traffic_target = %target, uid = user.uid, reason = %e, "traffic collection refused: kernel identity unavailable");
+                    let code = "kernel_identity_unavailable".to_string();
+                    return CycleReport {
+                        sample: SampleOutcome { skipped: Some(code.clone()), ..Default::default() },
+                        dispatch: DispatchOutcome { skipped: Some(code), ..Default::default() },
+                    };
+                }
+            };
             let up_name = format!("user>>>{}>>>traffic>>>uplink", user_tag);
             let down_name = format!("user>>>{}>>>traffic>>>downlink", user_tag);
             let up = client.read_stat(&up_name).await;

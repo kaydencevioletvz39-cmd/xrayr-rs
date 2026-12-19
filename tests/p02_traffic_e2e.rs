@@ -43,7 +43,7 @@ use xrayr::service::traffic::{
 };
 use xrayr::xray::grpc::StatRead;
 use xrayr::xray::proto::{TypedMessage, User as XrayUser, VlessAccount, TYPE_VLESS_ACCOUNT};
-use xrayr::xray::user::build_user_tag;
+use xrayr::xray::user::{bind_kernel_aliases, build_user_tag};
 use xrayr::xray::XrayClient;
 
 const PINNED_VERSION: &str = "Xray 1.8.20";
@@ -56,6 +56,8 @@ const USER_EMAIL: &str = "alice@example.test";
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const PANEL_KEY: &str = "e2e-test-key";
 const PANEL_NODE_ID: i64 = 41;
+/// Synthetic high-entropy key for the P1-15 kernel-alias gate (never a production credential).
+const P02_TEST_KEY: &str = "p02-test-only-7d1b5e9a3c6f2048a1d7e5b9c3f6028a4e7d1b5c9f3a6e2048d1b7c5e9a3f6024";
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn required_xray_bin() -> PathBuf {
@@ -228,7 +230,18 @@ async fn wait_tcp(port: u16, timeout: Duration) -> bool {
 
 async fn start_kernel(bin: &Path, work: &Path, label: &str, user: &UserInfo) -> RealKernel {
     let ports = reserve_xray_ports();
-    let user_tag = build_user_tag(INBOUND_TAG, user);
+    // P1-15: only a controller-bound keyed alias may become a kernel label. Use a synthetic
+    // high-entropy test key; raw panel email/uuid remain in the account fields below.
+    let mut bound_user = user.clone();
+    bind_kernel_aliases(
+        "SSpanel",
+        PANEL_NODE_ID,
+        P02_TEST_KEY,
+        std::slice::from_mut(&mut bound_user),
+    )
+    .expect("bind P02 synthetic kernel alias");
+    let user_tag = build_user_tag(INBOUND_TAG, &bound_user).expect("bound P02 kernel identity");
+    assert!(!user_tag.contains(&user.email) && !user_tag.contains(UUID));
     let server_cfg = json!({
         "log": {"loglevel": "warning"},
         "stats": {},
@@ -697,12 +710,16 @@ fn panel_target(panel: &PanelServer, panel_type: &str) -> String {
 }
 
 fn test_user() -> UserInfo {
-    UserInfo {
+    let mut user = UserInfo {
         uid: USER_UID,
         email: USER_EMAIL.to_string(),
         uuid: UUID.to_string(),
         ..Default::default()
-    }
+    };
+    // P1-15: traffic helpers must sample with the same controller-bound pseudonym label the real
+    // official kernel received, never a raw email. Interior email/uuid stay intact for reporting/auth.
+    bind_kernel_aliases("SSpanel", PANEL_NODE_ID, P02_TEST_KEY, std::slice::from_mut(&mut user)).expect("bind P02 test user");
+    user
 }
 
 fn manager(work: &WorkDir, generation: &str) -> TrafficManager {

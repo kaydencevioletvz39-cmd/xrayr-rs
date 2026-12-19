@@ -38,7 +38,7 @@ use tokio::task::JoinHandle;
 use xrayr::api::{NodeInfo, UserInfo};
 use xrayr::config::{ControllerConfig, PanelConfig};
 use xrayr::xray::config_gen::{build_config, dokodemo_tag, NodeSpec};
-use xrayr::xray::user::build_users;
+use xrayr::xray::user::{bind_kernel_aliases, build_users};
 use xrayr::xray::XrayInstance;
 
 const CIPHER: &str = "aes-256-gcm";
@@ -191,7 +191,7 @@ async fn start_server(bin: &Path, work_dir: &Path, panel: &PanelConfig, specs: &
 }
 
 async fn add_ss_user(server: &XrayInstance, node: &NodeInfo, tag: &str, uid: i64, email: &str, password: &str) {
-    let users = vec![UserInfo {
+    let mut users = vec![UserInfo {
         uid,
         email: email.into(),
         uuid: "00000000-0000-0000-0000-000000000000".into(),
@@ -199,6 +199,14 @@ async fn add_ss_user(server: &XrayInstance, node: &NodeInfo, tag: &str, uid: i64
         method: CIPHER.into(),
         ..Default::default()
     }];
+    // P1-15: test-only bound kernel alias; raw email/password remain in the interior account fields.
+    bind_kernel_aliases(
+        "SSpanel",
+        41,
+        "e2e-ss-plugin-9f2c7a1d5b8e3046c1a7f9d2e5b80314a6c9e2f7d1b5a803e6c9f2a7d1b5e803",
+        &mut users,
+    )
+    .expect("bind SS plugin test alias");
     let built = build_users("SSpanel", node, &users, tag).expect("build_users");
     assert_eq!(built.len(), 1, "expected one Shadowsocks user for {tag}");
     let client = server.client();

@@ -130,7 +130,7 @@ pub struct Route {
     pub action_value: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 struct User {
     #[serde(default, deserialize_with = "de_i64")]
     id: i64,
@@ -205,7 +205,7 @@ impl ApiClient {
 
     async fn parse_response(&self, resp: reqwest::Response, path: &str) -> ApiResult<Value> {
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
+        let text = resp.text().await.map_err(|_| ApiError::other(format!("request {} failed: response body read failed", self.url(path))))?;
         if status.as_u16() == 304 {
             return Err(ApiError::NotModified(NODE_NOT_MODIFIED));
         }
@@ -381,7 +381,7 @@ impl Api for ApiClient {
         self.set_etag_from("node", &resp);
         let value = self.parse_response(resp, path).await?;
         let server: ServerConfig = serde_json::from_value(value)
-            .map_err(|e| ApiError::other(format!("parse node config failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("parse node config failed: serde_{}", serde_error_class(&e))))?;
         if server.port() == 0 {
             return Err(ApiError::other("server port must > 0"));
         }
@@ -440,7 +440,7 @@ impl Api for ApiClient {
                 }
             }
             let u: User = serde_json::from_value(item.clone())
-                .map_err(|e| ApiError::other(format!("unmarshal users failed at {}: {}", what, e)))?;
+                .map_err(|e| ApiError::other(format!("unmarshal users failed at {}: serde_{}", what, serde_error_class(&e))))?;
             users.push(u);
         }
         let mut out = Vec::with_capacity(users.len());

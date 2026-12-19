@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use xrayr::api::{build_api, UserInfo};
 use xrayr::config::{ApiConfig, PanelConfig};
+use xrayr::xray::user::derive_kernel_alias;
 use xrayr::runtime::App;
 use xrayr::xray::proto::VmessAccount;
 
@@ -441,6 +442,7 @@ async fn api_bad_user_lists_are_rejected_and_do_not_poison_etag() {
 
 static RUNTIME_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const TAG: &str = "V2ray_0.0.0.0_443";
+const RUNTIME_API_KEY: &str = "f3a9c7e21d6b8405a1e9c3f7d2b6084ea5c1f9d3e7b2048a6c5e1d9f3b7a2046";
 
 #[derive(Clone)]
 struct TestUser {
@@ -469,7 +471,14 @@ fn users_json(users: &[TestUser]) -> String {
 }
 
 fn kernel_email(uid: i64) -> String {
-    format!("{}||{}", TAG, uid)
+    // P1-15: the fake kernel only ever sees the controller-bound, keyed alias label.
+    let alias = derive_kernel_alias(RUNTIME_API_KEY, "SSpanel", 41, uid).expect("strong synthetic test key");
+    format!("{}|{}|{}", TAG, alias.as_str(), uid)
+}
+
+fn kernel_email_v2board(uid: i64) -> String {
+    let alias = derive_kernel_alias(RUNTIME_API_KEY, "V2board", 41, uid).expect("strong synthetic test key");
+    format!("{}|{}|{}", TAG, alias.as_str(), uid)
 }
 
 fn vmess_account_hex(uuid: &str) -> String {
@@ -658,7 +667,7 @@ Nodes:
   - PanelType: "{panel_type}"
     ApiConfig:
       ApiHost: "http://127.0.0.1:{panel_port}"
-      ApiKey: "123"
+      ApiKey: "{RUNTIME_API_KEY}"
       NodeID: 41
       NodeType: V2ray
       Timeout: 5
@@ -669,7 +678,8 @@ Nodes:
 "#,
         dir = dir.path().display().to_string().replace('\\', "/"),
         panel_port = panel_port,
-        panel_type = panel_type
+        panel_type = panel_type,
+        RUNTIME_API_KEY = RUNTIME_API_KEY
     );
     let config_path = dir.path().join("config.yml");
     std::fs::write(&config_path, yaml).unwrap();
@@ -1027,11 +1037,15 @@ async fn v2board_identity_rotation_withholds_new_credential_until_old_identity_i
     let uid = 7;
     let old = TestUser { uid, uuid: "old-uuid".into(), speed: 100.0 };
     let new = TestUser { uid, uuid: "new-uuid".into(), speed: 100.0 };
-    let old_identity = format!("{TAG}|old-uuid@v2board.user|{uid}");
-    let new_identity = format!("{TAG}|new-uuid@v2board.user|{uid}");
+    // P1-15裁定：V2board 的原始 email 曾嵌入 rotating UUID；现在 kernel identity 只依赖
+    // panel/key/node/uid，因此换 UUID 后 old_identity == new_identity。P0-1 仍必须按完整
+    // UserInfo 不等先移除旧账户，确认后才添加新凭据；不能因 label 相同而误判 unchanged。
+    let old_identity = kernel_email_v2board(uid);
+    let new_identity = old_identity.clone();
     let mut control = json!({});
-    // V2board derives the kernel email from the credential UUID. Reject the old identity's removal for several
-    // cycles; the replacement identity must not be added during that window.
+    // Reject the old account's removal for several cycles. Its stable pseudonymous label is already
+    // present in the kernel with the old credential; the new credential must not be added (and must
+    // not trigger an already-exists/compensating churn) during that window.
     control["remove"] = json!({ old_identity.clone(): ["definite", "definite", "definite", "definite"] });
     let (app, panel, _dir, control_dir) = start_runtime_kind("v2board-identity-rotate", control, vec![old.clone()], true).await;
     wait_for_kernel(&control_dir, Duration::from_secs(2), "old v2board identity registered", |s| {
@@ -1039,11 +1053,11 @@ async fn v2board_identity_rotation_withholds_new_credential_until_old_identity_i
     })
     .await;
     set_v2board_users(&panel, &[new.clone()], "\"v2users-v2\"");
-    let state = wait_for_kernel(&control_dir, Duration::from_secs(4), "old identity removal rejected", |s| {
+    let state = wait_for_kernel(&control_dir, Duration::from_secs(4), "old account removal rejected", |s| {
         action_count_identity(s, "remove", &old_identity) >= 1
     })
     .await;
-    assert_eq!(action_count_identity(&state, "add", &new_identity), 0, "new identity was added while old removal was failing: {state}");
+    assert_eq!(action_count_identity(&state, "add", &new_identity), 1, "only the original account add may be visible while old removal is failing; new credential must not be added: {state}");
     assert_eq!(kernel_account_identity(&state, &old_identity).as_deref(), Some(vmess_account_hex("old-uuid").as_str()));
     assert_eq!(kernel_identities(&state), vec![old_identity.clone()], "only the old credential may exist at this point");
     let report = app.controllers[0].user_sync_snapshot();
@@ -1053,15 +1067,16 @@ async fn v2board_identity_rotation_withholds_new_credential_until_old_identity_i
     assert_eq!(report.pending_items[0].identity, old_identity, "{}", report.summary());
 
     // After the transient rejections clear, old removal is confirmed first and only then is the new identity added.
-    let state = wait_for_kernel(&control_dir, Duration::from_secs(10), "rotation converges to new identity only", |s| {
+    let state = wait_for_kernel(&control_dir, Duration::from_secs(10), "rotation converges to new credential only under the stable alias", |s| {
         kernel_account_identity(s, &new_identity).as_deref() == Some(vmess_account_hex("new-uuid").as_str())
-            && kernel_account_identity(s, &old_identity).is_none()
+            // Same stable alias now holds the new credential; the old credential is gone iff the
+            // account value is exactly the new one (checked above) and only one identity exists.
             && kernel_identities(s) == vec![new_identity.clone()]
             && action_count_identity(s, "remove", &old_identity) >= 5
-            && action_count_identity(s, "add", &new_identity) >= 1
+            && action_count_identity(s, "add", &new_identity) >= 2
     })
     .await;
-    assert_eq!(action_count_identity(&state, "add", &new_identity), 1);
+    assert_eq!(action_count_identity(&state, "add", &new_identity), 2, "initial old-credential add + confirmed new-credential add");
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let report = app.controllers[0].user_sync_snapshot();

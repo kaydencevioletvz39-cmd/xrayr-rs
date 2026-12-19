@@ -70,7 +70,7 @@ impl ApiClient {
 
     async fn parse_response(&self, resp: reqwest::Response) -> ApiResult<Value> {
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.api_host, e)))?;
+        let text = resp.text().await.map_err(|_| ApiError::other(format!("request {} failed: response body read failed", self.api_host)))?;
         if status.as_u16() == 304 {
             return Err(ApiError::NotModified(NODE_NOT_MODIFIED));
         }

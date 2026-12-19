@@ -7,6 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Duration;
 
 pub mod bunpanel;
@@ -117,7 +118,12 @@ pub struct NodeInfo {
     pub reject_unknown_sni: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+/// Raw panel user record plus an internal, keyed kernel alias bound by the controller.
+///
+/// `email`, `uuid` and `passwd` intentionally remain the real panel values: authentication/account
+/// builders need them and existing panel reports keep their original semantics. They are never a
+/// kernel label by themselves and must never be formatted into logs/Debug output.
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct UserInfo {
     pub uid: i64,
     pub email: String,
@@ -128,6 +134,29 @@ pub struct UserInfo {
     pub method: String,
     pub speed_limit: u64,
     pub device_limit: i64,
+    /// P1-15: keyed, node-scoped, opaque kernel pseudonym. `None` means the record was not produced
+    /// through the controller's authoritative binding pass and is unusable as a kernel identity.
+    pub kernel_alias: Option<crate::xray::user::KernelAlias>,
+}
+
+impl fmt::Debug for UserInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print raw panel email/UUID/password even if a future caller logs a whole user or a
+        // report containing users. The derived alias is safe (64 lowercase hex) and useful for
+        // identity diagnostics. Fingerprints that need raw equality hash explicit fields instead.
+        f.debug_struct("UserInfo")
+            .field("uid", &self.uid)
+            .field("email", &"<redacted>")
+            .field("uuid", &"<redacted>")
+            .field("passwd", &"<redacted>")
+            .field("port", &self.port)
+            .field("alter_id", &self.alter_id)
+            .field("method", &self.method)
+            .field("speed_limit", &self.speed_limit)
+            .field("device_limit", &self.device_limit)
+            .field("kernel_alias", &self.kernel_alias)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -136,12 +165,25 @@ pub struct OnlineUser {
     pub ip: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Outbound traffic report row. Only panels whose existing wire contract includes `Email` consume
+/// the field; `Debug` is always redacted because this may hold the panel's raw email credential.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct UserTraffic {
     pub uid: i64,
     pub email: String,
     pub upload: i64,
     pub download: i64,
+}
+
+impl fmt::Debug for UserTraffic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserTraffic")
+            .field("uid", &self.uid)
+            .field("email", &"<redacted>")
+            .field("upload", &self.upload)
+            .field("download", &self.download)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -258,7 +300,7 @@ impl Http {
             match req.send().await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
-                    last_err = e.to_string();
+                    last_err = safe_transport_error(&e);
                     if attempt < 3 {
                         tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
                     }
@@ -272,8 +314,28 @@ impl Http {
     /// may already have been applied by the panel even when the connection fails or times out, so the
     /// transport must not silently replay it. All other API requests keep using `send` above.
     pub async fn send_once(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
-        builder.send().await.map_err(|e| format!("request failed: {}", e))
+        builder.send().await.map_err(|e| format!("request failed: {}", safe_transport_error(&e)))
     }
+}
+
+/// Transport failures can contain request URLs (and therefore panel tokens in query strings) or
+/// other environment text. API errors may be logged by the controller, so expose only a fixed
+/// category and never the underlying Display/Debug text.
+fn safe_transport_error(e: &reqwest::Error) -> String {
+    let kind = if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_body() {
+        "body"
+    } else if e.is_decode() {
+        "decode"
+    } else if e.is_redirect() {
+        "redirect"
+    } else {
+        "request"
+    };
+    format!("transport error ({})", kind)
 }
 
 pub fn header_etag(resp: &reqwest::Response) -> Option<String> {
@@ -407,9 +469,27 @@ pub fn join_url(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
+/// Safe replacement for the former 300-character raw response snippet.
+///
+/// Panel responses can echo user UUIDs, passwords or email credentials. Errors produced here are
+/// surfaced by controller/app logs, so only a non-reversible length fact is retained: never raw
+/// text, a prefix/suffix, parsed free-form message fields, or a digest that could confirm guesses.
 pub fn body_snippet(text: &str) -> String {
-    let t: String = text.chars().take(300).collect();
-    t
+    format!("<response body omitted: {} bytes>", text.len())
+}
+
+/// Stable non-content category for a serde_json error that may be surfaced in app logs.
+///
+/// `serde_json::Error` Display/Debug can include the offending string value (for example
+/// `invalid type: string "<raw UUID/password>", expected ...`), so API clients must never format
+/// its Display/Debug into an ApiError. Classification is enough for diagnostics.
+pub fn serde_error_class(e: &serde_json::Error) -> &'static str {
+    match e.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    }
 }
 
 /// Parse a float-ish JSON value (some panels return numbers as strings).
@@ -541,5 +621,48 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains("Xboard"));
+    }
+
+    #[test]
+    fn api_error_material_and_traffic_debug_never_echo_raw_user_credentials() {
+        let raw = "{\"users\":[{\"uuid\":\"5f0e6a11-8c2d-4e7b-9a31-7d4c2b8e6f15\",\"passwd\":\"p115-synthetic-passwd\"}]}";
+        let summary = body_snippet(raw);
+        for forbidden in ["5f0e6a11", "p115-synthetic-passwd", "users", "uuid"] {
+            assert!(!summary.contains(forbidden), "safe body summary leaked {forbidden}: {summary}");
+        }
+        assert!(summary.contains("bytes"));
+        let err = ApiError::other(format!("ret {} invalid", summary));
+        let rendered = format!("{:?} / {}", err, err);
+        assert!(!rendered.contains("5f0e6a11") && !rendered.contains("p115-synthetic-passwd"));
+        let traffic = UserTraffic {
+            uid: 7001,
+            email: "5f0e6a11-8c2d-4e7b-9a31-7d4c2b8e6f15@v2board.user".into(),
+            upload: 11,
+            download: 22,
+        };
+        let rendered = format!("{:?}", traffic);
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("5f0e6a11") && !rendered.contains("v2board.user"));
+        assert!(rendered.contains("7001"));
+    }
+
+    #[test]
+    fn serde_json_error_text_is_never_used_as_api_diagnostic() {
+        #[derive(Debug, Deserialize)]
+        struct TypedProbe {
+            #[allow(dead_code)]
+            port: u32,
+        }
+        // Demonstrates the root cause: serde_json's own Display includes the offending raw string.
+        let raw_error = serde_json::from_str::<TypedProbe>(r#"{"port":"p115-synthetic-uuid-or-password"}"#).unwrap_err();
+        assert!(raw_error.to_string().contains("p115-synthetic-uuid-or-password"));
+        // The API boundary exposes only the fixed category and can never carry that value.
+        let safe = format!("unmarshal user list failed: serde_{}", serde_error_class(&raw_error));
+        assert_eq!(safe, "unmarshal user list failed: serde_data");
+        assert!(!safe.contains("p115-synthetic-uuid-or-password"));
+        let syntax = serde_json::from_str::<TypedProbe>("{secret").unwrap_err();
+        assert_eq!(serde_error_class(&syntax), "syntax");
+        let eof = serde_json::from_str::<TypedProbe>("{\"port\":1").unwrap_err();
+        assert_eq!(serde_error_class(&eof), "eof");
     }
 }

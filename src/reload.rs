@@ -1678,7 +1678,10 @@ pub(crate) mod s4_impl {
                 let users = c
                     .current_users()
                     .into_iter()
-                    .map(|u| SealUser { uid: u.uid, user_tag: build_user_tag(&tag, &u) })
+                    .map(|u| {
+                        let user_tag = build_user_tag(&tag, &u).unwrap_or_else(|_| format!("<unbound uid={}>", u.uid));
+                        SealUser { uid: u.uid, user_tag }
+                    })
                     .collect::<Vec<_>>();
                 targets.push(SealTargetPlan { target, tag, users });
             }
@@ -2510,7 +2513,31 @@ pub(crate) mod s5_impl {
             (a.uid, &a.email, &a.uuid, &a.passwd, a.port, a.alter_id, &a.method, a.speed_limit, a.device_limit)
                 .cmp(&(b.uid, &b.email, &b.uuid, &b.passwd, b.port, b.alter_id, &b.method, b.speed_limit, b.device_limit))
         });
-        sha256_digest(format!("node={}|users={:?}", nfp, sorted).as_bytes())
+        // P1-15: UserInfo's Debug is redacted, so it must not be used as version material. Hash the
+        // explicit raw fields into a domain-separated, length-prefixed digest. This keeps credential
+        // rotation / email changes / limit changes visible to S6 without ever printing the values.
+        fn field(h: &mut Sha256, bytes: &[u8]) {
+            h.update((bytes.len() as u64).to_be_bytes());
+            h.update(bytes);
+        }
+        let mut h = Sha256::new();
+        h.update(b"xrayr-node-full-fingerprint-v1\0");
+        field(&mut h, nfp.as_bytes());
+        h.update((sorted.len() as u64).to_be_bytes());
+        for u in &sorted {
+            h.update(u.uid.to_be_bytes());
+            field(&mut h, u.email.as_bytes());
+            field(&mut h, u.uuid.as_bytes());
+            field(&mut h, u.passwd.as_bytes());
+            h.update(u.port.to_be_bytes());
+            h.update(u.alter_id.to_be_bytes());
+            field(&mut h, u.method.as_bytes());
+            h.update(u.speed_limit.to_be_bytes());
+            h.update(u.device_limit.to_be_bytes());
+            // Bound alias is part of UserInfo equality/Hash; include its safe derived value too.
+            field(&mut h, u.kernel_alias.as_ref().map(|a| a.as_str()).unwrap_or("").as_bytes());
+        }
+        hex::encode(h.finalize())
     }
 
     #[derive(Clone)]
@@ -2866,6 +2893,7 @@ pub(crate) mod s5_impl {
     #[derive(Clone)]
     struct LimiterInbound {
         tag: String,
+        panel_scope: String,
         speed_limit: u64,
         users: Vec<UserInfo>,
         global_limit: GlobalDeviceLimitConfig,
@@ -2886,6 +2914,7 @@ pub(crate) mod s5_impl {
                     .iter()
                     .map(|c| LimiterInbound {
                         tag: c.current_tag(),
+                        panel_scope: crate::common::limiter::global_panel_scope(&c.panel_type, &c.client_info.api_host),
                         speed_limit: c.node().speed_limit,
                         users: c.current_users(),
                         global_limit: c.config.global_device_limit.clone(),
@@ -2896,7 +2925,7 @@ pub(crate) mod s5_impl {
         fn build(&self) -> Arc<Limiter> {
             let limiter = Arc::new(Limiter::new(self.online_window));
             for i in &self.inbounds {
-                if let Err(_e) = limiter.add_inbound_limiter(&i.tag, i.speed_limit, &i.users, &i.global_limit) {
+                if let Err(_e) = limiter.add_inbound_limiter(&i.tag, &i.panel_scope, i.speed_limit, &i.users, &i.global_limit) {
                     tracing::warn!(event = "s5_limiter_prepare_failed", reason = "limiter_inbound_add_failed", "failed to prepare limiter for a reload generation");
                 }
             }
@@ -3711,7 +3740,7 @@ pub(crate) mod s5_impl {
                 let users = c.current_users();
                 let mut sampled = Vec::with_capacity(users.len());
                 for user in &users {
-                    let user_tag = build_user_tag(&tag, user);
+                    let user_tag = build_user_tag(&tag, user).map_err(|_| "old_generation_has_unbound_kernel_identity")?;
                     let up_name = format!("user>>>{}>>>traffic>>>uplink", user_tag);
                     let down_name = format!("user>>>{}>>>traffic>>>downlink", user_tag);
                     let up: StatRead = plane.xray_client.read_stat(&up_name).await;

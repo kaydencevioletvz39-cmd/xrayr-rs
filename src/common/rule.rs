@@ -61,7 +61,10 @@ impl RuleManager {
                     .or_default()
                     .insert(DetectResult { uid, rule_id });
             }
-            None => tracing::debug!("Record illegal behavior failed! Cannot find user's uid: {}", email),
+            // `email` comes from an access-log line and may be an old raw credential or malformed.
+            // Never echo it. A well-formed bound label always ends in its numeric uid and never
+            // reaches this branch.
+            None => tracing::debug!(inbound_tag = %tag, "Record illegal behavior failed: kernel identity has no numeric uid suffix"),
         }
         true
     }

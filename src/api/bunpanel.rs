@@ -78,7 +78,7 @@ struct RealitySettings {
     short_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 pub struct User {
     #[serde(default, deserialize_with = "de_i64")]
     id: i64,
@@ -160,7 +160,7 @@ impl ApiClient {
 
     async fn parse_response(&self, resp: reqwest::Response, path: &str) -> ApiResult<Response> {
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
+        let text = resp.text().await.map_err(|_| ApiError::other(format!("request {} failed: response body read failed", self.url(path))))?;
         if status.as_u16() >= 400 {
             return Err(ApiError::other(format!("request {} failed: {}", self.url(path), body_snippet(&text))));
         }
@@ -298,7 +298,7 @@ impl Api for ApiClient {
         let parsed = self.parse_response(resp, &path).await?;
         let datas = parsed.datas.unwrap_or(Value::Null);
         let server: Server = serde_json::from_value(datas)
-            .map_err(|e| ApiError::other(format!("unmarshal node info failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal node info failed: serde_{}", serde_error_class(&e))))?;
         Ok(self.parse_node_info(&server))
     }
 

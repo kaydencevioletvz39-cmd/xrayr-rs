@@ -241,7 +241,13 @@ impl App {
             }
             if let Err(e) = app
                 .limiter
-                .add_inbound_limiter(&tag, node.speed_limit, &users, &ctrl.config.global_device_limit)
+                .add_inbound_limiter(
+                    &tag,
+                    &crate::common::limiter::global_panel_scope(&ctrl.panel_type, &ctrl.client_info.api_host),
+                    node.speed_limit,
+                    &users,
+                    &ctrl.config.global_device_limit,
+                )
             {
                 tracing::error!("add inbound limiter failed: {}", e);
             }
@@ -407,6 +413,12 @@ impl App {
         let plane = self.current_plane();
         let _ = plane.limiter.on_access(&ev).await;
         if ev.email.is_empty() {
+            return;
+        }
+        // Attribution requires an exact bound kernel label in the current plane's limiter registry.
+        // Legacy raw lines (including ones re-read after truncation/rotation) and malformed lines are
+        // never attributed to a user and are never echoed into rule/application logs.
+        if plane.limiter.resolve_bound_uid(&ev.inbound_tag, &ev.email).is_none() {
             return;
         }
         if plane.rules.detect(&ev.inbound_tag, &ev.dest, &ev.email) {

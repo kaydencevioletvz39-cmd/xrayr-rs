@@ -15,8 +15,6 @@ struct Response {
     code: i64,
     #[serde(default)]
     data: Value,
-    #[serde(default)]
-    message: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -93,7 +91,7 @@ pub struct TrojanNodeInfo {
     pub trojan_port: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 struct VMessUser {
     #[serde(default, deserialize_with = "de_i64")]
     uid: i64,
@@ -103,7 +101,7 @@ struct VMessUser {
     speed_limit: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 struct TrojanUser {
     #[serde(default, deserialize_with = "de_i64")]
     uid: i64,
@@ -113,7 +111,7 @@ struct TrojanUser {
     speed_limit: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 struct SSUser {
     #[serde(default, deserialize_with = "de_i64")]
     uid: i64,
@@ -197,18 +195,19 @@ impl ApiClient {
 
     async fn parse_response(&self, resp: reqwest::Response, path: &str) -> ApiResult<Response> {
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
+        let text = resp.text().await.map_err(|_| ApiError::other(format!("request {} failed: response body read failed", self.url(path))))?;
         if status.as_u16() >= 400 {
             return Err(ApiError::other(format!("request {} failed: {}", self.url(path), body_snippet(&text))));
         }
         let parsed: Response = serde_json::from_str(&text)
             .map_err(|_| ApiError::other(format!("ret {} invalid", body_snippet(&text))))?;
         if parsed.status != "success" || !matches!(parsed.code, 0 | 200) {
+            // `message` is free-form panel-controlled text and may echo a raw user record. Keep only
+            // the numeric business code and a non-content body summary.
             return Err(ApiError::other(format!(
-                "ret {} invalid (code={}, message={})",
+                "ret {} invalid (code={})",
                 body_snippet(&text),
-                parsed.code,
-                parsed.message
+                parsed.code
             )));
         }
         Ok(parsed)
@@ -231,7 +230,7 @@ impl ApiClient {
 
     pub fn parse_v2ray_node_response(&self, data: &Value) -> ApiResult<NodeInfo> {
         let v: V2rayNodeInfo = serde_json::from_value(data.clone())
-            .map_err(|e| ApiError::other(format!("unmarshal v2ray node info failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal v2ray node info failed: serde_{}", serde_error_class(&e))))?;
         let _ = self.effective_device_limit(v.client_limit);
         Ok(NodeInfo {
             node_type: self.node_type.clone(),
@@ -252,7 +251,7 @@ impl ApiClient {
 
     pub fn parse_ss_node_response(&self, data: &Value) -> ApiResult<NodeInfo> {
         let v: ShadowsocksNodeInfo = serde_json::from_value(data.clone())
-            .map_err(|e| ApiError::other(format!("unmarshal shadowsocks node info failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal shadowsocks node info failed: serde_{}", serde_error_class(&e))))?;
         let _ = self.effective_device_limit(v.client_limit);
         Ok(NodeInfo {
             node_type: self.node_type.clone(),
@@ -267,7 +266,7 @@ impl ApiClient {
 
     pub fn parse_trojan_node_response(&self, data: &Value) -> ApiResult<NodeInfo> {
         let v: TrojanNodeInfo = serde_json::from_value(data.clone())
-            .map_err(|e| ApiError::other(format!("unmarshal trojan node info failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal trojan node info failed: serde_{}", serde_error_class(&e))))?;
         let _ = self.effective_device_limit(v.client_limit);
         Ok(NodeInfo {
             node_type: self.node_type.clone(),
@@ -290,7 +289,7 @@ impl ApiClient {
 
     pub fn parse_v2ray_user_list(&self, data: &Value) -> ApiResult<Vec<UserInfo>> {
         let list: Vec<VMessUser> = serde_json::from_value(data.clone())
-            .map_err(|e| ApiError::other(format!("unmarshal v2ray user list failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal v2ray user list failed: serde_{}", serde_error_class(&e))))?;
         Ok(list
             .iter()
             .map(|u| UserInfo {
@@ -305,7 +304,7 @@ impl ApiClient {
 
     pub fn parse_trojan_user_list(&self, data: &Value) -> ApiResult<Vec<UserInfo>> {
         let list: Vec<TrojanUser> = serde_json::from_value(data.clone())
-            .map_err(|e| ApiError::other(format!("unmarshal trojan user list failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal trojan user list failed: serde_{}", serde_error_class(&e))))?;
         Ok(list
             .iter()
             .map(|u| UserInfo {
@@ -320,7 +319,7 @@ impl ApiClient {
 
     pub fn parse_ss_user_list(&self, data: &Value) -> ApiResult<Vec<UserInfo>> {
         let list: Vec<SSUser> = serde_json::from_value(data.clone())
-            .map_err(|e| ApiError::other(format!("unmarshal ss user list failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal ss user list failed: serde_{}", serde_error_class(&e))))?;
         Ok(list
             .iter()
             .map(|u| UserInfo {
@@ -433,7 +432,7 @@ impl Api for ApiClient {
         let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(&path), e)))?;
         let parsed = self.parse_response(resp, &path).await?;
         let rule_resp: NodeRule = serde_json::from_value(parsed.data)
-            .map_err(|e| ApiError::other(format!("unmarshal node rule failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal node rule failed: serde_{}", serde_error_class(&e))))?;
         let mut rule_list = self.local_rule_list.clone();
         if rule_resp.mode == "reject" {
             for r in rule_resp.rules {

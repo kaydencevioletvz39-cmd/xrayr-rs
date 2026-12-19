@@ -84,7 +84,7 @@ Nodes:
   - PanelType: "SSpanel"
     ApiConfig:
       ApiHost: "http://127.0.0.1:{}"
-      ApiKey: "test-only"
+      ApiKey: "f3a9c7e21d6b8405a1e9c3f7d2b6084ea5c1f9d3e7b2048a6c5e1d9f3b7a2046"
       NodeID: 41
       NodeType: "Shadowsocks"
       Timeout: 3
@@ -106,7 +106,7 @@ Nodes:
     let before=app.traffic.collect_and_report(&app.xray_client(),&c.api,&target,&c.panel_type,&c.current_tag(),&c.current_users(),false).await;
     assert!(before.sample.ledger_error.is_none());
     let g0=app.traffic.generation().to_string();
-    let plan=xrayr::service::traffic::SealPlan{targets:vec![xrayr::service::traffic::SealTargetPlan{target:target.clone(),tag:c.current_tag(),users:c.current_users().iter().map(|u|xrayr::service::traffic::SealUser{uid:u.uid,user_tag:build_user_tag(&c.current_tag(),u)}).collect()}]};
+    let plan=xrayr::service::traffic::SealPlan{targets:vec![xrayr::service::traffic::SealTargetPlan{target:target.clone(),tag:c.current_tag(),users:c.current_users().iter().map(|u|xrayr::service::traffic::SealUser{uid:u.uid,user_tag:build_user_tag(&c.current_tag(),u).expect("bound kernel identity")}).collect()}]};
     let seal0=app.traffic.seal_generation(&app.xray_client(),&g0,&plan).await;assert!(matches!(seal0,SealOutcome::Sealed(_)),"old G0 durable seal: {seal0:?}");
     let timings=S4Timings{t_exit:Duration::from_secs(5),t_ready:Duration::from_secs(3),t_live:Duration::from_millis(200),t_cleanup:Duration::from_secs(5),rpc_timeout:Duration::from_millis(500),poll_interval:Duration::from_millis(20)};
     let mut tx=S4Transaction::new(app.reload.clone(),app.traffic.clone(),timings,Arc::new(RealClock::new())).await;

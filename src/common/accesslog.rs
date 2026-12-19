@@ -7,10 +7,11 @@
 //! `2026/12/15 15:04:05 from 1.2.3.4:54321 accepted tcp:example.com:443 [tag >> freedom] email: tag|u@x.com|42`
 
 use std::path::PathBuf;
+use std::fmt;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{broadcast, watch};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AccessEvent {
     pub ts: SystemTime,
     pub src_ip: String,
@@ -24,6 +25,27 @@ pub struct AccessEvent {
     pub outbound_tag: String,
     pub email: String,
     pub raw: String,
+}
+
+impl fmt::Debug for AccessEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // This event can originate from an old/legacy raw access line or a malformed line. Its email
+        // and raw text are untrusted and may contain a proxy UUID/password; neither is ever emitted
+        // through Debug. Callers may log only an identity already resolved against the current
+        // in-memory bound-kernel registry (see limiter). Keep non-sensitive routing facts for tests.
+        f.debug_struct("AccessEvent")
+            .field("ts", &self.ts)
+            .field("src_ip", &self.src_ip)
+            .field("src_port", &self.src_port)
+            .field("dest", &self.dest)
+            .field("dest_host", &self.dest_host)
+            .field("dest_port", &self.dest_port)
+            .field("inbound_tag", &self.inbound_tag)
+            .field("outbound_tag", &self.outbound_tag)
+            .field("email", &"<redacted>")
+            .field("raw", &"<redacted>")
+            .finish()
+    }
 }
 
 fn strip_proto_prefix(s: &str) -> &str {
@@ -235,5 +257,20 @@ mod tests {
         assert!(parse_access_line("2026/12/15 15:04:05 from 1.2.3.4:1 rejected  tcp:1.1.1.1:80").is_none());
         assert!(parse_access_line("hello world").is_none());
         assert!(parse_access_line("").is_none());
+    }
+
+    #[test]
+    fn debug_redacts_legacy_raw_credentials_and_whole_raw_line() {
+        let line = "2026/12/15 15:04:05 from 1.2.3.4:54321 accepted tcp:example.com:443 [tag >> direct] email: tag|5f0e6a11-8c2d-4e7b-9a31-7d4c2b8e6f15@v2board.user|42";
+        let ev = parse_access_line(line).unwrap();
+        // Parsing still retains the raw fields internally for membership checks/backward tests.
+        assert!(ev.email.contains("5f0e6a11-8c2d-4e7b-9a31-7d4c2b8e6f15"));
+        assert_eq!(ev.raw, line);
+        let rendered = format!("{:?}", ev);
+        assert!(!rendered.contains("5f0e6a11-8c2d-4e7b-9a31-7d4c2b8e6f15"));
+        assert!(!rendered.contains("v2board.user"));
+        assert!(!rendered.contains("accepted tcp:example.com"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("tag"));
     }
 }

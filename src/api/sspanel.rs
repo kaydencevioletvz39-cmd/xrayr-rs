@@ -89,7 +89,7 @@ pub struct RealityOpts {
     pub short_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 pub struct UserResponse {
     #[serde(default)]
     pub id: i64,
@@ -184,7 +184,7 @@ impl ApiClient {
 
     async fn parse_response(&self, resp: reqwest::Response, path: &str) -> ApiResult<Response> {
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
+        let text = resp.text().await.map_err(|_| ApiError::other(format!("request {} failed: response body read failed", self.url(path))))?;
         if status.as_u16() == 304 {
             return Err(ApiError::NotModified(NODE_NOT_MODIFIED));
         }
@@ -196,7 +196,7 @@ impl ApiClient {
             )));
         }
         let parsed: Response = serde_json::from_str(&text)
-            .map_err(|e| ApiError::other(format!("request {} failed: invalid json: {} ({})", self.url(path), e, body_snippet(&text))))?;
+            .map_err(|e| ApiError::other(format!("request {} failed: invalid json: serde_{} ({})", self.url(path), serde_error_class(&e), body_snippet(&text))))?;
         if parsed.ret != 1 {
             return Err(ApiError::other(format!("ret {} invalid", body_snippet(&text))));
         }
@@ -303,6 +303,7 @@ impl ApiClient {
                 method: user.method.clone(),
                 email: String::new(),
                 alter_id: 0,
+                kernel_alias: None,
             });
         }
         *last_map = HashMap::new();
@@ -325,7 +326,7 @@ impl Api for ApiClient {
         self.set_etag_from("node", &resp);
         let parsed = self.parse_response(resp, &path).await?;
         let node_resp: NodeInfoResponse = serde_json::from_value(parsed.data.clone())
-            .map_err(|e| ApiError::other(format!("unmarshal NodeInfoResponse failed: {} ({})", e, body_snippet(&parsed.data.to_string()))))?;
+            .map_err(|e| ApiError::other(format!("unmarshal NodeInfoResponse failed: serde_{} ({})", serde_error_class(&e), body_snippet(&parsed.data.to_string()))))?;
 
         *self.version.lock().unwrap() = node_resp.version.clone();
         let is_expired = compare_version(&node_resp.version, "2021.11") == -1;
@@ -435,7 +436,7 @@ impl Api for ApiClient {
         self.set_etag_from("rules", &resp);
         let parsed = self.parse_response(resp, path).await?;
         let items: Vec<RuleItem> = serde_json::from_value(parsed.data)
-            .map_err(|e| ApiError::other(format!("unmarshal rule list failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal rule list failed: serde_{}", serde_error_class(&e))))?;
         for r in items {
             match DetectRule::new(r.id, &r.regex) {
                 Ok(rule) => rule_list.push(rule),
@@ -491,14 +492,14 @@ impl ApiClient {
         }
         let conf: Vec<&str> = r.server.split(';').collect();
         if conf.len() < 6 {
-            return Err(ApiError::other(format!("server string format error: {}", r.server)));
+            return Err(ApiError::other("server string format error: expected at least six fields"));
         }
         let port: u32 = conf[1]
             .parse::<i64>()
-            .map_err(|e| ApiError::other(format!("parse port failed: {}", e)))? as u32;
+            .map_err(|_| ApiError::other("parse port failed: invalid integer"))? as u32;
         let alter_id: u16 = conf[2]
             .parse::<i64>()
-            .map_err(|e| ApiError::other(format!("parse alterId failed: {}", e)))? as u16;
+            .map_err(|_| ApiError::other("parse alterId failed: invalid integer"))? as u16;
 
         let mut enable_tls = false;
         let mut transport_protocol = String::new();
@@ -556,11 +557,11 @@ impl ApiClient {
         }
         let conf: Vec<&str> = r.server.split(';').collect();
         if conf.len() < 6 {
-            return Err(ApiError::other(format!("server string format error: {}", r.server)));
+            return Err(ApiError::other("server string format error: expected at least six fields"));
         }
         let mut port: i64 = conf[1]
             .parse::<i64>()
-            .map_err(|e| ApiError::other(format!("parse port failed: {}", e)))?;
+            .map_err(|_| ApiError::other("parse port failed: invalid integer"))?;
         port -= 1;
         if port <= 0 {
             return Err(ApiError::other("Shadowsocks-Plugin listen port must bigger than 1"));
@@ -629,7 +630,7 @@ impl ApiClient {
         let p = if !inside_port.is_empty() { inside_port } else { outside_port };
         let port: u32 = p
             .parse::<i64>()
-            .map_err(|e| ApiError::other(format!("parse port failed: {} ({})", p, e)))? as u32;
+            .map_err(|_| ApiError::other("parse port failed: invalid integer"))? as u32;
 
         let conf: Vec<&str> = r.server.split(';').collect();
         let extra = if conf.len() > 1 { conf[1] } else { "" };
@@ -669,7 +670,7 @@ impl ApiClient {
         let resp = self.http.send(rb).await.map_err(|e| ApiError::other(format!("request {} failed: {}", self.url(path), e)))?;
         let parsed = self.parse_response(resp, path).await?;
         let users: Vec<UserResponse> = serde_json::from_value(parsed.data)
-            .map_err(|e| ApiError::other(format!("unmarshal user list failed: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("unmarshal user list failed: serde_{}", serde_error_class(&e))))?;
         let mut port = 0u32;
         let mut method = String::new();
         if let Some(first) = users.first() {
@@ -695,13 +696,13 @@ impl ApiClient {
             return Err(ApiError::other("custom_config is empty, disable custom config"));
         }
         let node_config: CustomConfig = serde_json::from_value(custom.clone())
-            .map_err(|e| ApiError::other(format!("custom_config format error: {}", e)))?;
+            .map_err(|e| ApiError::other(format!("custom_config format error: serde_{}", serde_error_class(&e))))?;
         let speed_limit = self.speed_limit_bps(r.node_speedlimit);
         let port: u32 = node_config
             .offset_port_node
             .trim()
             .parse::<i64>()
-            .map_err(|e| ApiError::other(format!("parse offset_port_node '{}' failed: {}", node_config.offset_port_node, e)))?
+            .map_err(|_| ApiError::other("parse offset_port_node failed: invalid integer"))?
             as u32;
 
         let mut enable_tls = false;
