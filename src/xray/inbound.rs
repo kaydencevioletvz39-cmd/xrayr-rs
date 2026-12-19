@@ -2,7 +2,11 @@
 
 use crate::api::NodeInfo;
 use crate::config::{CertConfig, ControllerConfig, FallBackConfig, RealityConfig};
-use crate::xray::user::is_ss2022;
+use crate::xray::user::{
+    canonical_ss2022_method, cipher_from_string, is_ss2022, ss2022_key_len, ss2022_multi_user_supported,
+    unsupported_shadowsocks_method_code, validate_ss2022_protocol_key, Ss2022Error,
+};
+use crate::xray::proto::CIPHER_UNKNOWN;
 use base64::Engine;
 use rand::RngCore;
 use serde_json::{json, Map, Value};
@@ -132,20 +136,53 @@ pub fn build_inbound(
             ("trojan", Value::Object(s))
         }
         "Shadowsocks" | "Shadowsocks-Plugin" => {
-            let cipher = node.cypher_method.to_lowercase();
+            // P1-9 preflight. Official v1.8.20 accepts only canonical lowercase method names, while
+            // panels may use mixed ASCII case. Normalize SS2022 names to that canonical spelling
+            // (ASCII only, no aliases); classic known ciphers keep their historical lowercase form.
+            let cipher = match canonical_ss2022_method(&node.cypher_method) {
+                Some(canonical) => canonical.to_string(),
+                None => node.cypher_method.to_ascii_lowercase(),
+            };
+            if canonical_ss2022_method(&node.cypher_method).is_none() && cipher_from_string(&cipher) == CIPHER_UNKNOWN {
+                // Never emit an unknown cipher as if it were classic Shadowsocks. The error carries
+                // only a fixed category, never the raw/untrusted method text.
+                return Err(format!(
+                    "{}: unsupported Shadowsocks method for node type {}",
+                    unsupported_shadowsocks_method_code(&node.cypher_method),
+                    node.node_type
+                ));
+            }
             let mut s = Map::new();
-            s.insert("method".into(), json!(cipher));
+            s.insert("method".into(), json!(cipher.clone()));
             s.insert("network".into(), json!("tcp,udp"));
             s.insert("ivCheck".into(), json!(!config.disable_iv_check));
             if is_ss2022(&cipher) {
-                // shadowsocks2022 multi-user: server PSK in `password`, random placeholder client.
+                // XrayR always builds an SS2022 inbound as a multi-user service (dynamic AddUser via
+                // gRPC). Fixed official v1.8.20 rejects ChaCha20 in that mode, so fail generation
+                // closed with actionable advice instead of producing a config the kernel refuses or
+                // a node that starts but cannot carry the desired users.
+                if !ss2022_multi_user_supported(&cipher) {
+                    let err = Ss2022Error::MultiUserUnsupported;
+                    return Err(format!("{}: {} (node type {})", err.code(), err.guidance(), node.node_type));
+                }
+                // Validate the node's server PSK with the same strict canonical-base64/exact-length/
+                // placeholder rules as user PSKs. Missing, malformed, wrong-length, padded-example or
+                // zero/repeated keys never reach the official parser. The validated canonical string
+                // is emitted unchanged (no re-encoding to a different credential).
+                validate_ss2022_protocol_key(&node.server_key, &cipher).map_err(|err| {
+                    format!("{}: invalid SS2022 server_key for node type {} ({})", err.code(), node.node_type, err.guidance())
+                })?;
+                // Multi-user server PSK in `password`; one random placeholder client is required by
+                // the dynamic service. Its decoded size is exactly the method's key size (16 bytes
+                // for AES-128-GCM, 32 for AES-256-GCM); never rely on official truncation/leniency.
+                let key_len = ss2022_key_len(&cipher).expect("validated canonical SS2022 method has a key length");
                 let b = random_bytes();
                 s.insert("password".into(), json!(node.server_key));
                 s.insert(
                     "clients".into(),
                     json!([{
                         "method": "",
-                        "password": base64::engine::general_purpose::STANDARD.encode(b),
+                        "password": base64::engine::general_purpose::STANDARD.encode(&b[..key_len]),
                         "level": 0,
                         "email": "",
                     }]),
@@ -399,11 +436,30 @@ mod tests {
         assert_eq!(v["settings"]["ivCheck"], true);
 
         n.cypher_method = "2022-blake3-aes-256-gcm".into();
-        n.server_key = "SERVERKEY".into();
+        // P1-9: the old "SERVERKEY" fixture was a placeholder that only failed later inside the
+        // official binary. Generation now accepts only a canonical exact-length protocol PSK.
+        let valid_key = "MjQ5MjBkZWNmODNmNjk2MGI4MGY3MzdhMjhlZWFmYzE="; // 32 decoded bytes (Xboard md5-prefix form)
+        n.server_key = valid_key.into();
         let v = build_inbound(&cfg, &n, "tag", None).unwrap();
-        assert_eq!(v["settings"]["password"], "SERVERKEY");
+        assert_eq!(v["settings"]["password"], valid_key);
         assert_eq!(v["settings"]["clients"][0]["method"], "");
         assert_eq!(v["settings"]["clients"][0]["password"].as_str().unwrap().len(), 44);
+        // Placeholder/malformed server keys are rejected at generation with a safe fixed reason.
+        n.server_key = "SERVERKEY".into();
+        let err = build_inbound(&cfg, &n, "tag", None).unwrap_err();
+        assert!(err.contains("ss2022_key_not_canonical_base64") && !err.contains("SERVERKEY"), "{err}");
+        // AES-128 placeholder is a canonical 16-byte random key (24 base64 chars), never 32 bytes
+        // relying on official leniency.
+        n.cypher_method = "2022-blake3-aes-128-gcm".into();
+        n.server_key = "MjQ5MjBkZWNmODNmNjk2MA==".into(); // 16 decoded bytes
+        let v = build_inbound(&cfg, &n, "tag", None).unwrap();
+        assert_eq!(v["settings"]["password"], n.server_key);
+        assert_eq!(v["settings"]["clients"][0]["password"].as_str().unwrap().len(), 24);
+        // Official v1.8.20 multi-user does not support ChaCha20; generation rejects with advice.
+        n.cypher_method = "2022-blake3-chacha20-poly1305".into();
+        let err = build_inbound(&cfg, &n, "tag", None).unwrap_err();
+        assert!(err.contains("multi_user_use_aes_128_or_256_gcm"), "{err}");
+        assert!(!err.contains(&n.server_key), "error leaked server key: {err}");
     }
 
     #[test]

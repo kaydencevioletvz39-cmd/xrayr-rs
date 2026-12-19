@@ -399,12 +399,24 @@ fn classify_candidate(bytes: &[u8], path: &Path) -> Result<(), &'static str> {
         // Existing pure inbound builder with a minimal in-memory node view. Panel-issued node
         // parameters and certificate material are deliberately out of S2's claim; unsupported
         // configured NodeType (e.g. an unknown protocol) or deterministic builder refusal is real.
+        // P1-9: the S2 pure observation boundary deliberately does not contact the panel, so panel-
+        // issued Shadowsocks parameters (including the real cipher/key) are unavailable here. The
+        // synthetic view is a representative *observation probe*, never an effective config. Give
+        // Shadowsocks node types a representative valid classic cipher so the now-strict builder
+        // preflight still classifies the node type locally; empty/unknown method text remains
+        // rejected in real candidate preparation and S5/S6 generation. This does not make an empty
+        // cipher valid and is not used to launch anything.
+        let observation_cipher = match node.api_config.node_type.as_str() {
+            "Shadowsocks" | "Shadowsocks-Plugin" => "aes-256-gcm",
+            _ => "",
+        };
         let synthetic = NodeInfo {
             node_type: node.api_config.node_type.clone(),
             node_id: idx as i64,
             port: 1,
             transport_protocol: "tcp".into(),
             enable_vless: node.api_config.enable_vless,
+            cypher_method: observation_cipher.into(),
             ..Default::default()
         };
         let tag = format!("s2_preflight_{idx}");

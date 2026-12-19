@@ -345,6 +345,7 @@ Nodes:
   `server_port` 为空时回落到 `443`；
 - `users[].device_limit`：`ApiConfig.DeviceLimit` 为 0 时使用面板的逐用户设备数，非 0 时以本地配置为准；
 - `routes[].match`（数组）用于 `block` 审计规则与 `dns` 路由，`action_value` 可为空。
+- **Shadowsocks-2022（P1-9）**：Xboard/V2board 的原始 `uuid` 字段按上游 `base64(substr(uuid,0,N))` 派生用户 PSK（AES-128 N=16，AES-256 N=32），并原样使用面板下发的规范 `server_key`；只接受可打印 ASCII 原始凭据，multibyte UTF-8、短值、控制字符、占位 key、错长/非规范 base64 均在生成或用户构建时安全拒绝，不做字节切片、不静默跳过用户。固定官方 Xray v1.8.20 的多用户仅支持 AES-128-GCM/AES-256-GCM；`2022-blake3-chacha20-poly1305` 仅官方单用户可用，XrayR 动态多用户节点会明确拒绝并建议改用 AES。完整实测矩阵、密钥契约、固定错误码与证据见 [docs/P1-9-shadowsocks2022-contract.md](docs/P1-9-shadowsocks2022-contract.md)。
 
 暂不支持（与 Go 版一致，均不影响 VMess/VLESS/Trojan/Shadowsocks 节点启动）：
 
@@ -447,6 +448,7 @@ Nodes:
   P0-2 停旧封存闸门、回退或任何自动应用，旧 PID/监听/真实流量/P0-2 generation/账本前缀保持不动，P0-1/P0-2
   与上报周期照常运行；不是零停机热重载。
 - **动态用户管理**：通过 `AlterInbound` + `AddUserOperation` / `RemoveUserOperation` 完成增删用户。**P1-15 起**内核 email/SS2022 内层 account.email 一律是 `{inboundTag}|{alias}|{uid}`：`alias = HMAC-SHA256(现有 ApiConfig.key, 版本域||panel_type||node_id||uid)` 的完整 64 位小写 hex；原始面板 email/UUID/password 只保留在内存供认证/原面板上报，不再进内核标签或日志。流量计数器名为 `user>>>{inboundTag}|{alias}|{uid}>>>traffic>>>uplink|downlink`（P0-2 仅持久化其 SHA-256 等不透明事实）。完整 key 门禁、热重载/旧日志/Redis 兼容边界见 [docs/P1-15-kernel-identity.md](docs/P1-15-kernel-identity.md)。
+- **Shadowsocks-2022 预检与失败语义（P1-9）**：`src/xray/inbound.rs` 在启动/候选官方进程前校验节点方法与 `server_key`，只生成官方接受的小写规范方法；AES-128 随机占位客户端精确解码 16 字节、AES-256 精确 32 字节。`src/xray/user.rs` 的 `build_users` 对任一非法 SS2022 用户返回带固定安全码的 `Err`，不再 `Ok(None)` 静默丢弃；Controller 现有 P0-1 将其记为 `invalid_user`、保持 pending/未收敛且不调用 `AddUser`，合法同批用户仍真实可用。错误与日志不包含原始 key、密码或不可信方法文本。固定官方 v1.8.20 单/多用户矩阵、真实 Xboard key 公式、旧测试适配及真实 RED→GREEN 证据见 [docs/P1-9-shadowsocks2022-contract.md](docs/P1-9-shadowsocks2022-contract.md)。
 - **访问日志**：**P1-12 起默认 `Log.Level: warning` 启用官方访问日志；只有显式 `Log.Level: none` 会关闭它，且会在每次配置构建/回退时发出固定 WARN，绝不静默降级。** `common/accesslog.rs` 从文件末尾开始 tail（200ms 轮询，处理截断/轮转），
   解析 `accepted` 行得到 `src_ip`、`tcp|udp:host:port`、入站/出站 tag 与 `email`。**P1-15 起访问日志身份是不可信输入**：只有与当前进程已绑定内核标签精确相等的伪名才用于限流/规则归属；旧版 raw/未知/畸形标签一律忽略且不写应用日志，不因截断从 0 重读而复活。Debug、面板错误/JSON 类型错误不回显原始用户记录。旧日志文件不会被追擦。
 - **模块对照**：`api/*` 对应 7 个面板客户端，`panel/panel.go` 对应 `src/runtime.rs`，`common/limiter` 对应

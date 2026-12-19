@@ -13,9 +13,183 @@ pub const SS2022_METHODS: &[&str] = &[
     "2022-blake3-chacha20-poly1305",
 ];
 
+/// Decoded protocol key sizes required by Shadowsocks-2022 (and by Xray v1.8.20's parser/service).
+pub const SS2022_KEY_BYTES_AES_128: usize = 16;
+pub const SS2022_KEY_BYTES_AES_256: usize = 32;
+pub const SS2022_KEY_BYTES_CHACHA20: usize = 32;
+
+/// Canonical SS2022 method spelling accepted by official Xray v1.8.20.
+///
+/// Official Xray accepts only the three lowercase, hyphenated names; it rejects raw mixed-case
+/// spellings and has no aliases for them. Panels are less strict (and XrayR historically lowercased
+/// the node method when generating the inbound), so XrayR normalizes ASCII case here and always
+/// emits the returned canonical lowercase name. There are deliberately no other aliases.
+/// `eq_ignore_ascii_case` is used instead of Unicode case folding so lookalike code points never
+/// become a method name.
+pub fn canonical_ss2022_method(method: &str) -> Option<&'static str> {
+    SS2022_METHODS.iter().copied().find(|m| method.eq_ignore_ascii_case(m))
+}
+
 pub fn is_ss2022(method: &str) -> bool {
-    let m = method.to_lowercase();
-    SS2022_METHODS.contains(&m.as_str())
+    canonical_ss2022_method(method).is_some()
+}
+
+/// Decoded PSK length in bytes for a canonical SS2022 method (ASCII case-insensitive input).
+pub fn ss2022_key_len(method: &str) -> Option<usize> {
+    match canonical_ss2022_method(method)? {
+        "2022-blake3-aes-128-gcm" => Some(SS2022_KEY_BYTES_AES_128),
+        "2022-blake3-aes-256-gcm" => Some(SS2022_KEY_BYTES_AES_256),
+        "2022-blake3-chacha20-poly1305" => Some(SS2022_KEY_BYTES_CHACHA20),
+        _ => None,
+    }
+}
+
+/// Official Xray v1.8.20 only supports multi-user Shadowsocks-2022 for the two AES methods.
+/// ChaCha20-Poly1305 works only as a single-user inbound (no `clients` array), which cannot carry
+/// XrayR's dynamically reconciled user list. XrayR therefore rejects it rather than emitting a
+/// configuration that fails at kernel startup or leaves users silently unable to authenticate.
+pub fn ss2022_multi_user_supported(method: &str) -> bool {
+    matches!(canonical_ss2022_method(method), Some("2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm"))
+}
+
+/// Safe Shadowsocks-2022 key/account rejection. Only a fixed category is carried; no key bytes,
+/// prefixes, raw panel credential, method text or caller-supplied length is ever included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ss2022Error {
+    MissingKey,
+    NotCanonicalBase64,
+    WrongKeyLength,
+    PlaceholderKey,
+    PanelCredentialNonAscii,
+    PanelCredentialInvalid,
+    PanelCredentialTooShort,
+    UnknownMethod,
+    MultiUserUnsupported,
+}
+
+impl Ss2022Error {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::MissingKey => "ss2022_key_missing",
+            Self::NotCanonicalBase64 => "ss2022_key_not_canonical_base64",
+            Self::WrongKeyLength => "ss2022_key_wrong_length",
+            Self::PlaceholderKey => "ss2022_key_placeholder",
+            Self::PanelCredentialNonAscii => "ss2022_panel_uuid_non_ascii",
+            Self::PanelCredentialInvalid => "ss2022_panel_uuid_invalid",
+            Self::PanelCredentialTooShort => "ss2022_panel_uuid_too_short",
+            Self::UnknownMethod => "ss2022_unknown_method",
+            Self::MultiUserUnsupported => "ss2022_chacha20_not_supported_for_multi_user_use_aes_128_or_256_gcm",
+        }
+    }
+
+    /// Fixed, human-readable advice for generation preflight. Contains no interpolated input.
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::MissingKey => "SS2022 server/user key is missing",
+            Self::NotCanonicalBase64 => "SS2022 key must be canonical padded standard base64 (RFC 4648) of the exact protocol key length",
+            Self::WrongKeyLength => "SS2022 key decoded length does not match the selected method (AES-128 needs 16 bytes; AES-256 and ChaCha20 need 32)",
+            Self::PlaceholderKey => "SS2022 key is an obvious placeholder/example or zero/repeated value; provision a random key of the exact protocol length",
+            Self::PanelCredentialNonAscii => "V2board/Xboard raw user credential must be ASCII; multibyte UTF-8 cannot be byte-sliced into a protocol key",
+            Self::PanelCredentialInvalid => "V2board/Xboard raw user credential contains whitespace/control/colon characters and is not a valid UUID-family credential",
+            Self::PanelCredentialTooShort => "V2board/Xboard raw user credential is shorter than the method's user key length",
+            Self::UnknownMethod => "unknown Shadowsocks-2022 method; only the three canonical 2022-blake3-* names are recognized",
+            Self::MultiUserUnsupported => "official Xray v1.8.20 supports ChaCha20-Poly1305 SS2022 only single-user; XrayR multi-user nodes must use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm",
+        }
+    }
+}
+
+impl fmt::Display for Ss2022Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for Ss2022Error {}
+
+/// Obvious placeholder detection over the decoded protocol key bytes.
+///
+/// This is intentionally structural, not an entropy floor: real Xboard keys are base64 of the first
+/// 16/32 ASCII characters of an MD5 hex digest or UUID, so they legitimately have much less entropy
+/// than a random 32-byte PSK. Those real forms are printable ASCII hex/UUID prefixes with many
+/// distinct bytes and no human placeholder marker, and must keep working. What is rejected is a
+/// missing/zero/repeated/single-value key, a short periodic block, an obvious alphabet/keyboard
+/// sequence, or an ASCII example containing a common placeholder word. Passing this gate is not a
+/// proof of randomness: operators must provision keys with the protocol's random-key generator.
+pub fn is_obvious_placeholder_ss2022_key(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.iter().all(|b| *b == bytes[0]) {
+        return true;
+    }
+    let mut seen = [false; 256];
+    for b in bytes {
+        seen[*b as usize] = true;
+    }
+    if seen.iter().filter(|v| **v).count() < 4 {
+        return true;
+    }
+    if is_periodic(bytes) {
+        return true;
+    }
+    if bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
+        let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        const PLACEHOLDER_MARKERS: &[&str] = &[
+            "serverkey", "server_key", "server-key", "your-server", "your_server", "your-server-key",
+            "your_key", "your-key", "userkey", "user_key", "user-key", "placeholder", "changeme",
+            "change-me", "change_me", "replaceme", "replace-me", "replace_me", "example", "samplekey",
+            "sample_key", "sample-key", "password", "passwd", "secretkey", "secret_key", "secret-key",
+            "testkey", "test_key", "test-key", "xrayr", "dummy", "not-a-key", "notakey", "defaultkey",
+            "default_key", "default-key",
+        ];
+        if PLACEHOLDER_MARKERS.iter().any(|marker| text.contains(marker)) {
+            return true;
+        }
+        const TRIVIAL_PATTERNS: &[&str] = &[
+            "0123456789abcdefghijklmnopqrstuvwxyz",
+            "zyxwvutsrqponmlkjihgfedcba9876543210",
+            "qwertyuiopasdfghjklzxcvbnm1234567890",
+        ];
+        if text.len() >= 8
+            && text.bytes().all(|b| b.is_ascii_graphic())
+            && TRIVIAL_PATTERNS.iter().any(|pattern| {
+                let doubled = format!("{}{}", pattern, pattern);
+                doubled.contains(&text)
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate a protocol-level Shadowsocks-2022 PSK exactly as supplied by a non-V2board/Xboard panel
+/// (or as Xboard's derived key after encoding).
+///
+/// Requirements: non-empty canonical padded standard base64 whose decoded bytes are exactly 16 for
+/// AES-128-GCM or 32 for AES-256-GCM/ChaCha20-Poly1305, and not an obvious placeholder. The official
+/// parser is more permissive in places (it ignores trailing CR/LF and accepts some over-long AES-128
+/// values with different wire semantics), so XrayR deliberately validates the strict canonical form
+/// and never pads, truncates or re-encodes a protocol key. The accepted string is returned unchanged.
+pub fn validate_ss2022_protocol_key(key: &str, method: &str) -> Result<(), Ss2022Error> {
+    let expected = ss2022_key_len(method).ok_or(Ss2022Error::UnknownMethod)?;
+    if key.is_empty() {
+        return Err(Ss2022Error::MissingKey);
+    }
+    if !key.is_ascii() {
+        return Err(Ss2022Error::NotCanonicalBase64);
+    }
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(key.as_bytes()) else {
+        return Err(Ss2022Error::NotCanonicalBase64);
+    };
+    if base64::engine::general_purpose::STANDARD.encode(&decoded) != key {
+        // Rejects missing/extra padding, non-zero trailing bits, URL-safe alphabets and whitespace.
+        return Err(Ss2022Error::NotCanonicalBase64);
+    }
+    if decoded.len() != expected {
+        return Err(Ss2022Error::WrongKeyLength);
+    }
+    if is_obvious_placeholder_ss2022_key(&decoded) {
+        return Err(Ss2022Error::PlaceholderKey);
+    }
+    Ok(())
 }
 
 /// Map a Shadowsocks cipher name to Xray's CipherType enum value.
@@ -27,6 +201,18 @@ pub fn cipher_from_string(c: &str) -> i32 {
         "xchacha20-poly1305" | "aead_xchacha20_poly1305" | "xchacha20-ietf-poly1305" => CIPHER_XCHACHA20_POLY1305,
         "none" | "plain" => CIPHER_NONE,
         _ => CIPHER_UNKNOWN,
+    }
+}
+
+/// Fixed error code for an unsupported Shadowsocks method name. Never includes the untrusted text.
+/// A `2022-` prefix is classified as a malformed/unknown SS2022 family name rather than being
+/// silently handed to the classic cipher path.
+pub fn unsupported_shadowsocks_method_code(method: &str) -> &'static str {
+    let looks_like_ss2022 = method.as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"2022-"));
+    if looks_like_ss2022 {
+        "ss2022_unknown_method"
+    } else {
+        "unsupported_shadowsocks_method"
     }
 }
 
@@ -316,24 +502,63 @@ pub fn build_user_tag(tag: &str, user: &UserInfo) -> Result<String, KernelIdenti
     Ok(format!("{}|{}|{}", tag, alias.as_str(), user.uid))
 }
 
-/// V2board stores Shadowsocks 2022 keys as plain base64 in a longer field; XrayR truncates and
-/// re-encodes them. Mirrors `checkShadowsocksPassword`.
-pub fn check_shadowsocks_password(panel_type: &str, password: &str, method: &str) -> Result<String, String> {
-    let panel_type = panel_type.to_lowercase();
-    if panel_type.contains("v2board") || panel_type.contains("xboard") {
-        if password.len() < 16 {
-            return Err("shadowsocks2022 key's length must be greater than 16".into());
-        }
-        let user_key = if method == "2022-blake3-aes-128-gcm" {
-            &password[..16]
-        } else {
-            if password.len() < 32 {
-                return Err("shadowsocks2022 key's length must be greater than 32".into());
-            }
-            &password[..32]
-        };
-        return Ok(base64::engine::general_purpose::STANDARD.encode(user_key.as_bytes()));
+/// Produce the protocol user PSK for a Shadowsocks-2022 panel user, or a safe fixed-category error.
+///
+/// Method handling: the name is normalized ASCII-case-insensitively to its canonical lowercase
+/// spelling and that canonical spelling selects the key size. It is never logged, and unknown or
+/// SS2022-like-but-unsupported names are rejected. ChaCha20 is rejected because this builder feeds
+/// XrayR's dynamic multi-user node, which official v1.8.20 cannot serve with ChaCha20.
+///
+/// Non-V2board/Xboard panels already supply the protocol PSK. It must be canonical standard base64
+/// decoding to exactly 16 bytes (AES-128-GCM) or 32 bytes (AES-256-GCM); it is returned byte-for-byte
+/// unchanged after validation. Invalid encodings, wrong lengths and obvious placeholders are errors;
+/// a protocol key is never altered.
+///
+/// V2board/Xboard family: the panel's `uuid`/passwd field is a raw, plaintext UUID credential, not a
+/// protocol PSK. Upstream Xboard constructs the client key as
+/// `base64(substr($uuid, 0, N))` (`Helper::uuidToBase64`, N = 16 for AES-128 and 32 for AES-256) and
+/// the client subscription password is `"{server_key}:{user_key}"`. XrayR must therefore derive the
+/// same N *ASCII bytes* from the UUID and standard-base64 them. This is the explicit panel protocol
+/// contract, not truncation of a protocol key into some other key: the panel's official client uses
+/// exactly these first N bytes. To keep that derivation unambiguous and memory-safe, the raw
+/// credential must be entirely printable ASCII (so bytes and characters coincide), at least N bytes
+/// long, contain no colon/whitespace/control characters, and its selected prefix must not be an
+/// obvious placeholder. Multibyte UTF-8, short credentials, control characters and weak prefixes are
+/// rejected before any slicing. There is no fallback that treats the raw UUID as a protocol key.
+pub fn check_shadowsocks_password(panel_type: &str, password: &str, method: &str) -> Result<String, Ss2022Error> {
+    let canonical = canonical_ss2022_method(method).ok_or(Ss2022Error::UnknownMethod)?;
+    if !ss2022_multi_user_supported(canonical) {
+        return Err(Ss2022Error::MultiUserUnsupported);
     }
+    let key_len = ss2022_key_len(canonical).ok_or(Ss2022Error::UnknownMethod)?;
+    let panel_type = panel_type.to_ascii_lowercase();
+    if panel_type.contains("v2board") || panel_type.contains("xboard") {
+        let raw = password.as_bytes();
+        if raw.is_empty() {
+            return Err(Ss2022Error::MissingKey);
+        }
+        // UTF-8 multibyte input: byte offsets are not character boundaries. Never slice it.
+        if !password.is_ascii() {
+            return Err(Ss2022Error::PanelCredentialNonAscii);
+        }
+        if raw.iter().any(|b| !(0x21..=0x7e).contains(b) || *b == b':') {
+            return Err(Ss2022Error::PanelCredentialInvalid);
+        }
+        if raw.len() < key_len {
+            return Err(Ss2022Error::PanelCredentialTooShort);
+        }
+        // ASCII was checked first, so this is a byte prefix of a plaintext UUID credential exactly
+        // as Xboard's own PHP `substr` defines it. It is not a slice of a protocol key or base64 text.
+        let material = &raw[..key_len];
+        if is_obvious_placeholder_ss2022_key(material) {
+            return Err(Ss2022Error::PlaceholderKey);
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(material);
+        // Defensive self-check: the derived value must itself be a canonical, exact-length protocol key.
+        validate_ss2022_protocol_key(&encoded, canonical)?;
+        return Ok(encoded);
+    }
+    validate_ss2022_protocol_key(password, canonical)?;
     Ok(password.to_string())
 }
 
@@ -373,51 +598,64 @@ fn build_trojan_user(tag: &str, user: &UserInfo) -> Result<User, KernelIdentityE
     user_with_account(tag, user, typed(TYPE_TROJAN_ACCOUNT, &account))
 }
 
-fn build_ss_user(tag: &str, user: &UserInfo, method: &str, panel_type: &str) -> Result<Option<User>, KernelIdentityError> {
-    let e = build_user_tag(tag, user)?;
+/// Build one Shadowsocks user or return a safe fixed reason. Errors contain no raw credential,
+/// key material or untrusted method text and are never silently turned into "user absent".
+fn build_ss_user(tag: &str, user: &UserInfo, method: &str, panel_type: &str) -> Result<User, String> {
+    let e = build_user_tag(tag, user).map_err(|err| err.to_string())?;
     if is_ss2022(method) {
-        let key = match check_shadowsocks_password(panel_type, &user.passwd, method) {
-            Ok(k) => k,
-            Err(err) => {
-                tracing::warn!("[UID: {}] {}", user.uid, err);
-                return Ok(None);
-            }
-        };
+        let key = check_shadowsocks_password(panel_type, &user.passwd, method).map_err(|err| err.code().to_string())?;
         let account = Shadowsocks2022User { key, email: e.clone(), level: 0 };
-        Ok(Some(User {
+        return Ok(User {
             level: 0,
             email: e,
             account: Some(typed(TYPE_SHADOWSOCKS_2022_USER, &account)),
-        }))
-    } else {
-        let account = ShadowsocksAccount {
-            password: user.passwd.clone(),
-            cipher_type: cipher_from_string(method),
-            iv_check: false,
-        };
-        Ok(Some(user_with_account(tag, user, typed(TYPE_SHADOWSOCKS_ACCOUNT, &account))?))
+        });
     }
+    let cipher = cipher_from_string(method);
+    if cipher == CIPHER_UNKNOWN {
+        return Err(unsupported_shadowsocks_method_code(method).to_string());
+    }
+    let account = ShadowsocksAccount {
+        password: user.passwd.clone(),
+        cipher_type: cipher,
+        iv_check: false,
+    };
+    Ok(user_with_account(tag, user, typed(TYPE_SHADOWSOCKS_ACCOUNT, &account)).map_err(|err| err.to_string())?)
 }
 
-fn build_ss_plugin_user(tag: &str, user: &UserInfo, panel_type: &str) -> Result<Option<User>, KernelIdentityError> {
-    let e = build_user_tag(tag, user)?;
-    if is_ss2022(&user.method) {
-        let key = match check_shadowsocks_password(panel_type, &user.passwd, &user.method) {
-            Ok(k) => k,
-            Err(err) => {
-                tracing::warn!("[UID: {}] {}", user.uid, err);
-                return Ok(None);
-            }
-        };
+/// Shadowsocks-Plugin per-user account builder. Like the node inbound's method, per-user method text
+/// is normalized only for classification/validation; an SS2022 user must match the node's canonical
+/// SS2022 method so the account key length and the generated inbound are never inconsistent.
+fn build_ss_plugin_user(tag: &str, user: &UserInfo, panel_type: &str, node_method: &str) -> Result<User, String> {
+    let e = build_user_tag(tag, user).map_err(|err| err.to_string())?;
+    if let Some(user_canonical) = canonical_ss2022_method(&user.method) {
+        if !ss2022_multi_user_supported(user_canonical) {
+            return Err(Ss2022Error::MultiUserUnsupported.code().to_string());
+        }
+        match canonical_ss2022_method(node_method) {
+            Some(node_canonical) if node_canonical == user_canonical => {}
+            _ => return Err("ss2022_method_mismatch".to_string()),
+        }
+        let key = check_shadowsocks_password(panel_type, &user.passwd, &user.method).map_err(|err| err.code().to_string())?;
         let account = Shadowsocks2022User { key, email: e.clone(), level: 0 };
-        return Ok(Some(User {
+        return Ok(User {
             level: 0,
             email: e,
             account: Some(typed(TYPE_SHADOWSOCKS_2022_USER, &account)),
-        }));
+        });
     }
     // Only AEAD ciphers are accepted for Shadowsocks-Plugin (mirrors AEADMethod map).
     let cipher = cipher_from_string(&user.method);
+    if canonical_ss2022_method(node_method).is_some() {
+        return Err(if cipher == CIPHER_UNKNOWN {
+            unsupported_shadowsocks_method_code(&user.method).to_string()
+        } else {
+            "ss2022_method_mismatch".to_string()
+        });
+    }
+    if cipher == CIPHER_UNKNOWN {
+        return Err(unsupported_shadowsocks_method_code(&user.method).to_string());
+    }
     if matches!(
         cipher,
         CIPHER_AES_128_GCM | CIPHER_AES_256_GCM | CIPHER_CHACHA20_POLY1305 | CIPHER_XCHACHA20_POLY1305
@@ -427,11 +665,9 @@ fn build_ss_plugin_user(tag: &str, user: &UserInfo, panel_type: &str) -> Result<
             cipher_type: cipher,
             iv_check: false,
         };
-        Ok(Some(user_with_account(tag, user, typed(TYPE_SHADOWSOCKS_ACCOUNT, &account))?))
-    } else {
-        tracing::warn!("[UID: {}] unsupported shadowsocks cipher for plugin: {}", user.uid, user.method);
-        Ok(None)
+        return Ok(user_with_account(tag, user, typed(TYPE_SHADOWSOCKS_ACCOUNT, &account)).map_err(|err| err.to_string())?);
     }
+    Err("unsupported_shadowsocks_method".to_string())
 }
 
 /// Build Xray protocol users for all panel users according to the node type.
@@ -458,16 +694,16 @@ pub fn build_users(panel_type: &str, node: &NodeInfo, users: &[UserInfo], tag: &
         }
         "Shadowsocks" => {
             for u in users {
-                if let Some(user) = build_ss_user(tag, u, &node.cypher_method, panel_type).map_err(identity_error)? {
-                    out.push(user);
-                }
+                let user = build_ss_user(tag, u, &node.cypher_method, panel_type)
+                    .map_err(|reason| format!("invalid shadowsocks user uid {}: {}", u.uid, reason))?;
+                out.push(user);
             }
         }
         "Shadowsocks-Plugin" => {
             for u in users {
-                if let Some(user) = build_ss_plugin_user(tag, u, panel_type).map_err(identity_error)? {
-                    out.push(user);
-                }
+                let user = build_ss_plugin_user(tag, u, panel_type, &node.cypher_method)
+                    .map_err(|reason| format!("invalid shadowsocks plugin user uid {}: {}", u.uid, reason))?;
+                out.push(user);
             }
         }
         other => return Err(format!("unsupported node type: {}", other)),
@@ -504,18 +740,33 @@ mod tests {
     }
 
     #[test]
-    fn v2board_ss2022_password_truncation() {
-        let pw = "0123456789abcdef0123456789abcdef0123456789";
-        let k128 = check_shadowsocks_password("NewV2board", pw, "2022-blake3-aes-128-gcm").unwrap();
-        assert_eq!(k128, base64::engine::general_purpose::STANDARD.encode(&pw.as_bytes()[..16]));
-        let k256 = check_shadowsocks_password("V2board", pw, "2022-blake3-aes-256-gcm").unwrap();
-        assert_eq!(k256, base64::engine::general_purpose::STANDARD.encode(&pw.as_bytes()[..32]));
+    fn v2board_ss2022_real_uuid_prefix_derivation_is_strict_and_canonical() {
+        // Real-format fixture: Xboard stores a raw UUIDv4 in `uuid` and builds the client key as
+        // base64(substr(uuid, 0, N)). The former synthetic repeated-hex string is now deliberately
+        // rejected as a placeholder/example, so it is no longer a valid success fixture.
+        let raw_uuid = "7f0e6a11-8c2d-4e7b-9a31-7d4c2b8e6f15";
+        let expected128 = "N2YwZTZhMTEtOGMyZC00ZQ=="; // base64(ASCII first 16 bytes)
+        let expected256 = "N2YwZTZhMTEtOGMyZC00ZTdiLTlhMzEtN2Q0YzJiOGU="; // base64(ASCII first 32 bytes)
+        let k128 = check_shadowsocks_password("NewV2board", raw_uuid, "2022-blake3-aes-128-gcm").unwrap();
+        assert_eq!(k128, expected128);
+        let k256 = check_shadowsocks_password("V2board", raw_uuid, "2022-blake3-aes-256-gcm").unwrap();
+        assert_eq!(k256, expected256);
         assert!(check_shadowsocks_password("NewV2board", "short", "2022-blake3-aes-256-gcm").is_err());
         // Xboard uses the same SS2022 key derivation as the V2board family.
-        assert_eq!(check_shadowsocks_password("Xboard", pw, "2022-blake3-aes-256-gcm").unwrap(), k256);
-        assert_eq!(check_shadowsocks_password("xboard", pw, "2022-blake3-aes-128-gcm").unwrap(), k128);
-        // Non-V2board panels pass the password through unchanged.
-        assert_eq!(check_shadowsocks_password("SSpanel", pw, "2022-blake3-aes-256-gcm").unwrap(), pw);
+        assert_eq!(check_shadowsocks_password("Xboard", raw_uuid, "2022-blake3-aes-256-gcm").unwrap(), k256);
+        assert_eq!(check_shadowsocks_password("xboard", raw_uuid, "2022-blake3-aes-128-gcm").unwrap(), k128);
+        // Method text is normalized to canonical lowercase before selecting the key size.
+        assert_eq!(check_shadowsocks_password("Xboard", raw_uuid, "2022-BLAKE3-AES-128-GCM").unwrap(), k128);
+        assert_eq!(check_shadowsocks_password("Xboard", raw_uuid, "2022-BLAKE3-AES-256-GCM").unwrap(), k256);
+        // Multibyte credentials are rejected instead of byte-sliced; the old repeated-hex fixture is
+        // now recognized as an example/placeholder.
+        assert_eq!(check_shadowsocks_password("Xboard", "密码密码密码密码密码密码", "2022-blake3-aes-256-gcm").unwrap_err(), Ss2022Error::PanelCredentialNonAscii);
+        assert_eq!(check_shadowsocks_password("Xboard", "0123456789abcdef0123456789abcdef0123456789", "2022-blake3-aes-256-gcm").unwrap_err(), Ss2022Error::PlaceholderKey);
+        // Non-V2board panels already supply the protocol PSK: valid canonical exact-length material
+        // passes through unchanged; malformed/wrong-length/placeholder material is now rejected.
+        let protocol_key = "MjQ5MjBkZWNmODNmNjk2MGI4MGY3MzdhMjhlZWFmYzE="; // base64(ASCII first 32 md5 hex)
+        assert_eq!(check_shadowsocks_password("SSpanel", protocol_key, "2022-blake3-aes-256-gcm").unwrap(), protocol_key);
+        assert!(check_shadowsocks_password("SSpanel", raw_uuid, "2022-blake3-aes-256-gcm").is_err());
     }
 
     #[test]
@@ -659,10 +910,11 @@ mod tests {
 
     #[test]
     fn shadowsocks2022_and_plugin_use_alias_for_outer_and_inner_email_but_real_key_material() {
-        let raw_uuid = "5f0e6a11-8c2d-4e7b-9a31-7d4c2b8e6f15";
-        let long_pass = "0123456789abcdef0123456789abcdef0123456789";
-        let users = vec![user(7001, raw_uuid, long_pass, "2022-blake3-aes-256-gcm")];
-        let expected_core = base64::engine::general_purpose::STANDARD.encode(&long_pass.as_bytes()[..32]);
+        // Real Xboard-format raw UUID credential (the former repeated-hex synthetic value is now
+        // rejected as an example/placeholder, not a credential a real panel issues).
+        let raw_uuid = "7f0e6a11-8c2d-4e7b-9a31-7d4c2b8e6f15";
+        let users = vec![user(7001, raw_uuid, raw_uuid, "2022-blake3-aes-256-gcm")];
+        let expected_core = "N2YwZTZhMTEtOGMyZC00ZTdiLTlhMzEtN2Q0YzJiOGU="; // base64(ASCII first 32 UTF-8 bytes of raw_uuid)
         let alias = users[0].kernel_alias.as_ref().unwrap().as_str().to_string();
         let expected = format!("tag|{}|7001", alias);
         for (node_type, method) in [("Shadowsocks", "2022-blake3-aes-256-gcm"), ("Shadowsocks-Plugin", "2022-blake3-aes-256-gcm")] {
@@ -675,7 +927,7 @@ mod tests {
             let decoded = Shadowsocks2022User::decode(acc.value.as_slice()).unwrap();
             assert_eq!(decoded.email, expected, "SS2022 inner account.email must carry the same pseudonym");
             assert_eq!(decoded.key, expected_core, "the real SS2022 key derivation is unchanged");
-            assert!(!list[0].email.contains(raw_uuid) && !list[0].email.contains(long_pass));
+            assert!(!list[0].email.contains(raw_uuid));
         }
     }
 }
