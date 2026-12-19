@@ -229,11 +229,23 @@ cp config/config.yml.example config/config.yml
 | 变量 | 作用 |
 | --- | --- |
 | `XRAY_BIN` | xray 二进制路径（`--xray` 优先） |
-| `RUST_LOG` | 日志过滤（未设置时跟随 `Log.Level`：debug / info / warning / error）。**P1-16**：`reqwest` / `hyper` / `h2` / `rustls` / `native_tls` 等网络库内部 DEBUG/TRACE 始终被静默（见下文），应用自身 `xrayr::*` 日志不受影响 |
+| `RUST_LOG` | 启动时的初始过滤，解析配置后由 `Log.Level` 决定最终过滤：debug / info / warning或warn / error；缺省/空/空白 Level 默认 `warning`（应用 `warn`），显式 `none` 与未知值应用侧保持旧的 `info` 回退。**P1-16**：`reqwest` / `hyper` / `h2` / `rustls` / `native_tls` 等网络库内部 DEBUG/TRACE 始终被静默（见下文），应用自身 `xrayr::*` 日志不受影响 |
 | `ACME_DIRECTORY_URL` | 覆盖 ACME 目录地址（默认 Let's Encrypt 生产环境，可指向 staging 测试）。**P1-16**：只接受干净的 `https://` URL；拒绝 `http`/其他 scheme、任何空白/控制字符/反斜杠、userinfo（含空 `@`）、fragment、无 host；自定义 HTTPS 端口可用，scheme 大小写（如 `HtTpS://`）由解析器规范化为小写 |
 | `ACME_HTTP_BIND` | HTTP-01 挑战监听地址，默认 `0.0.0.0:80` |
 | `DNS_HOOK` | **旧式（仅兼容）** `Provider: exec` 的单一可执行文件名或绝对路径；不再是把多个词拼成命令的入口。只接受 `[A-Za-z0-9_./\\:-]` 的单个 PATH 名或绝对路径，拒绝任何空白/引号/shell 元字符/控制字符/NUL、相对带分隔符路径、ADS/冒号旁路及解释器/脚本宿主；不安全时给出指向 `DNSHookArgv` 的迁移错误且不启动任何进程 |
 | `XRAY_LOCATION_ASSET` / `XRAY_LOCATION_CONFIG` | 程序自动设置为配置目录，并传给 xray 子进程 |
+
+**P1-12：`Log.Level` 默认 `warning`，显式 `none` 不再静默降级访问日志链路。** 未写 `Log`、`Log: {}`、写了 `Log` 但未写 `Level`、`Level: null` / 空串 / 纯空白，全部解析为公开默认值 `DEFAULT_LOG_LEVEL = "warning"`，生成的 xray 配置写 `log.loglevel = "warning"`，应用日志过滤为 `warn`。显式 `debug` / `info` / `warning` / `warn` / `error` 在去除首尾 ASCII 空白并忽略大小写后仍按原语义生效并写入生成配置（`warn` 仍保留为 `warn`）；未知非空拼写写入 xray 时采用现有的安全回退 `warning`（与官方 v1.8.20 对未知值的实际输出级别一致），应用侧仍按旧回退 `info`。显式 `none`（忽略大小写与首尾空白）**不会被改写**为 warning，但每次构建生效/候选/S6 xray 配置以及回退到显式 none 的 last-good 快照时都会输出固定 `WARN`：`event="xray_access_log_disabled_explicit_none" reason="log_level_explicit_none"`，正文以 `official Xray access log disabled by explicit Log.Level=none` 开头，明确列出降级能力：本地/全局设备限制、在线用户统计/上报、访问日志驱动的审计规则检测与违规上报、访问事件限速/记账。该 WARN 只在配置构建/回退边界发出，不按连接刷屏，不含凭据或配置内容。应用侧对显式 none 仍映射 `info`，所以默认应用日志设置下 WARN 可见。完整行为、官方实测与验证命令见 [docs/P1-12-access-log-default.md](docs/P1-12-access-log-default.md)。
+
+```yaml
+# 推荐/默认：不写 Level 或显式 warning，官方 access.log 驱动设备限制/在线统计/审计规则
+Log:
+  Level: warning          # 也可写 debug / info / warn / error（大小写与首尾空白安全规范化）
+  AccessPath: access.log  # 省略时使用 <配置目录>/access.log
+# 兼容但显式降级：保留 none，启动/候选/回退均打印 WARN，官方访问日志不输出
+# Log:
+#   Level: none
+```
 
 **P1-16：DNS-01 exec hook 推荐配置（直接 argv，无 shell）**。完整契约、拒绝矩阵与验证证据见 [docs/P1-16-cert-dns-hook-security.md](docs/P1-16-cert-dns-hook-security.md)。
 
@@ -349,7 +361,7 @@ Nodes:
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `Log.Level` | string | `none` | xray 日志级别：`none/error/warning/info/debug` |
+| `Log.Level` | string | `warning` | xray 日志级别：`debug/info/warning/warn/error/none`（忽略大小写、去首尾空白）。缺省、未写 Level、null、空串、空白均为 `warning`；未知值 xray 侧安全回退 `warning`、应用侧旧回退 `info`。显式 `none` 保持关闭官方访问日志并固定 WARN 降级提示，见上文 P1-12 |
 | `Log.AccessPath` | string | 空 | 访问日志路径；为空时使用 `<配置目录>/access.log` |
 | `Log.ErrorPath` | string | 空 | xray 错误日志路径（空则输出到 stdout） |
 | `DnsConfigPath` | string | 空 | 自定义 DNS JSON（如 `dns.json`） |
@@ -435,7 +447,7 @@ Nodes:
   P0-2 停旧封存闸门、回退或任何自动应用，旧 PID/监听/真实流量/P0-2 generation/账本前缀保持不动，P0-1/P0-2
   与上报周期照常运行；不是零停机热重载。
 - **动态用户管理**：通过 `AlterInbound` + `AddUserOperation` / `RemoveUserOperation` 完成增删用户。**P1-15 起**内核 email/SS2022 内层 account.email 一律是 `{inboundTag}|{alias}|{uid}`：`alias = HMAC-SHA256(现有 ApiConfig.key, 版本域||panel_type||node_id||uid)` 的完整 64 位小写 hex；原始面板 email/UUID/password 只保留在内存供认证/原面板上报，不再进内核标签或日志。流量计数器名为 `user>>>{inboundTag}|{alias}|{uid}>>>traffic>>>uplink|downlink`（P0-2 仅持久化其 SHA-256 等不透明事实）。完整 key 门禁、热重载/旧日志/Redis 兼容边界见 [docs/P1-15-kernel-identity.md](docs/P1-15-kernel-identity.md)。
-- **访问日志**：强制生成访问日志，`common/accesslog.rs` 从文件末尾开始 tail（200ms 轮询，处理截断/轮转），
+- **访问日志**：**P1-12 起默认 `Log.Level: warning` 启用官方访问日志；只有显式 `Log.Level: none` 会关闭它，且会在每次配置构建/回退时发出固定 WARN，绝不静默降级。** `common/accesslog.rs` 从文件末尾开始 tail（200ms 轮询，处理截断/轮转），
   解析 `accepted` 行得到 `src_ip`、`tcp|udp:host:port`、入站/出站 tag 与 `email`。**P1-15 起访问日志身份是不可信输入**：只有与当前进程已绑定内核标签精确相等的伪名才用于限流/规则归属；旧版 raw/未知/畸形标签一律忽略且不写应用日志，不因截断从 0 重读而复活。Debug、面板错误/JSON 类型错误不回显原始用户记录。旧日志文件不会被追擦。
 - **模块对照**：`api/*` 对应 7 个面板客户端，`panel/panel.go` 对应 `src/runtime.rs`，`common/limiter` 对应
   `src/common/limiter.rs` + `redis_mini.rs`，`common/mylego` 对应 `src/cert/*`，`app/mydispatcher` 由

@@ -4,6 +4,9 @@
 fn s1_only_reload_executor_can_reach_raw_xray_lifecycle() {
     let runtime = include_str!("../src/runtime.rs");
     let main = include_str!("../src/main.rs");
+    // P1-12 adds `#[cfg(test)]` main-only parser/filter tests that construct PanelConfig fixtures.
+    // This guard is about the production entry point, so count the non-test portion of main.rs.
+    let production_main = main.split("#[cfg(test)]").next().unwrap_or(main);
     let controller = include_str!("../src/service/controller.rs");
     let xray = include_str!("../src/xray/mod.rs");
     let reload = include_str!("../src/reload.rs");
@@ -29,7 +32,7 @@ fn s1_only_reload_executor_can_reach_raw_xray_lifecycle() {
     assert_eq!(main.matches("App::start(").count(), 0, "old disabled-trigger startup must not remain in production main");
     assert!(!main.contains("App::start(new_config"), "main must not rebuild App on edits");
     assert_eq!(main.matches("PanelConfig::load(").count(), 0, "S2 must parse the captured stable bytes, not load a second time");
-    assert_eq!(main.matches("PanelConfig::from_yaml_str(").count(), 1, "main parses exactly one initial captured text");
+    assert_eq!(production_main.matches("PanelConfig::from_yaml_str(").count(), 1, "production main parses exactly one initial captured text");
     assert!(main.contains("read_initial_config_text(&config_path)?"), "initial bytes must come from a bounded stable same-sample read");
     assert!(main.contains("let initial_bytes = initial_text.as_bytes().to_vec();"), "loaded digest must be captured from the exact parsed bytes before text is dropped");
     assert!(main.contains("App::start_with_reload(config, xray_bin.clone(), &initial_bytes, &config_path)"), "sole S5 startup receives that exact captured byte identity");

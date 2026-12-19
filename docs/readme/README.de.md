@@ -314,7 +314,7 @@ obersten Ebene:
 
 | Feld | Typ | Standard | Beschreibung |
 | --- | --- | --- | --- |
-| `Log.Level` | string | `none` | xray-Log-Level: `none/error/warning/info/debug` |
+| `Log.Level` | string | `warning` | xray-Log-Level: `debug/info/warning/warn/error/none` (Groß-/Kleinschreibung und Außenabstand egal). Fehlt es, ist es null, leer oder nur Leerraum, gilt `warning`; unbekannte Werte nutzen den sicheren xray-Fallback `warning`. Nur explizites `none` deaktiviert das offizielle Xray-Zugriffsprotokoll: es bleibt unverändert und erzeugt bei jedem Config-Build/Rollback eine feste WARN-Meldung (P1-12). |
 | `Log.AccessPath` | string | leer | Pfad des Zugriffsprotokolls; bei leer `<Konfigverzeichnis>/access.log` |
 | `Log.ErrorPath` | string | leer | Pfad des xray-Fehlerprotokolls (bei leer stdout) |
 | `DnsConfigPath` | string | leer | Eigenes DNS-JSON (z. B. `dns.json`) |

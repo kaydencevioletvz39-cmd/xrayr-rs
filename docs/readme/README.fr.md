@@ -314,7 +314,7 @@ haut niveau courants :
 
 | Champ | Type | Défaut | Description |
 | --- | --- | --- | --- |
-| `Log.Level` | string | `none` | Niveau de journalisation xray : `none/error/warning/info/debug` |
+| `Log.Level` | string | `warning` | Niveau de journalisation xray : `debug/info/warning/warn/error/none` (insensible à la casse, espaces extérieurs ignorés). Absent, null, vide ou blanc -> `warning` ; valeurs inconnues -> repli sûr `warning`. Seul `none` explicite désactive le journal d'accès officiel Xray : il est conservé tel quel et émet un WARN fixe de dégradation à chaque construction de configuration/rollback (P1-12). |
 | `Log.AccessPath` | string | vide | Chemin du journal d'accès ; `<répertoire de config>/access.log` s'il est vide |
 | `Log.ErrorPath` | string | vide | Chemin du journal d'erreurs xray (stdout s'il est vide) |
 | `DnsConfigPath` | string | vide | JSON DNS personnalisé (par ex. `dns.json`) |

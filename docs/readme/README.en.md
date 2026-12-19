@@ -309,7 +309,7 @@ The complete field reference lives in section 6 of [`PROJECT.md`](../../PROJECT.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `Log.Level` | string | `none` | xray log level: `none/error/warning/info/debug` |
+| `Log.Level` | string | `warning` | xray log level: `debug/info/warning/warn/error/none` (case-insensitive, trimmed). Missing, null, empty or blank resolves to `warning`; unknown values use the safe xray fallback `warning`. Only explicit `none` disables the official Xray access log: it is preserved (never rewritten) and emits a fixed degradation WARN on every config build/rollback (P1-12). |
 | `Log.AccessPath` | string | empty | Access log path; `<config dir>/access.log` when empty |
 | `Log.ErrorPath` | string | empty | xray error log path (stdout when empty) |
 | `DnsConfigPath` | string | empty | Custom DNS JSON (e.g. `dns.json`) |

@@ -4651,6 +4651,14 @@ pub(crate) mod s5_impl {
                     return RollbackOutcome::Shutdown;
                 }
                 let config: Value = serde_json::from_slice(&baseline.xray_bytes).unwrap_or(Value::Null);
+                // P1-12: rollback reuses the immutable last-good Xray config bytes rather than
+                // rebuilding them. If that recorded effective config explicitly disabled the
+                // official access log, surface the same fixed degradation WARN for every rollback
+                // attempt instead of letting the recovered generation silently lose access-driven
+                // device limits, online stats/reports and audit rules.
+                if let Some(level) = config.pointer("/log/loglevel").and_then(Value::as_str) {
+                    crate::config::warn_if_access_log_disabled(level, "s5_rollback_last_good");
+                }
                 let seq = self.seq;
                 self.seq = self.seq.wrapping_add(1);
                 let work_dir = app.config_dir.join(".xrayr-reload").join(format!("rollback-{}-{}", std::process::id(), seq));

@@ -316,7 +316,7 @@ primer nivel:
 
 | Campo | Tipo | Valor por defecto | Descripción |
 | --- | --- | --- | --- |
-| `Log.Level` | string | `none` | Nivel de registro de xray: `none/error/warning/info/debug` |
+| `Log.Level` | string | `warning` | Nivel de registro de xray: `debug/info/warning/warn/error/none` (sin distinguir mayúsculas y sin espacios exteriores). Ausente, null, vacío o solo espacios -> `warning`; valores desconocidos usan el respaldo seguro `warning`. Solo `none` explícito desactiva el registro de acceso oficial de Xray: se conserva sin reescribir y emite un WARN fijo de degradación en cada construcción de configuración/rollback (P1-12). |
 | `Log.AccessPath` | string | vacío | Ruta del registro de accesos; si está vacío, `<directorio de config>/access.log` |
 | `Log.ErrorPath` | string | vacío | Ruta del registro de errores de xray (stdout si está vacío) |
 | `DnsConfigPath` | string | vacío | JSON de DNS personalizado (p. ej. `dns.json`) |

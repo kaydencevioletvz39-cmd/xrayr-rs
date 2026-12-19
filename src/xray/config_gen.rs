@@ -33,6 +33,11 @@ pub fn build_config(
     api_port: u16,
     access_log: &str,
 ) -> Result<Value, String> {
+    // P1-12: every freshly built effective/candidate/S6 config passes this single boundary.
+    // Explicit `none` is never rewritten to the default, but it must not silently degrade the
+    // official access-log-driven capabilities either. Restart/rollback reuse is warned separately
+    // by the reload executor, so this stays one warning per built config, never per connection.
+    crate::config::warn_if_access_log_disabled(panel.log_level(), "xray_config_build");
     let mut inbounds: Vec<Value> = Vec::new();
     let mut outbounds: Vec<Value> = Vec::new();
     // Forced routes for internally generated inbounds. They are emitted before any user rule so
@@ -368,5 +373,122 @@ Nodes:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- P1-12: generated official Xray log level / explicit-none degradation WARN ----
+
+    #[derive(Clone)]
+    struct P12Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    struct P12Writer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for P12Capture {
+        type Writer = P12Writer;
+        fn make_writer(&'a self) -> Self::Writer {
+            P12Writer(self.0.clone())
+        }
+    }
+    impl std::io::Write for P12Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_build_logs(emit: impl FnOnce()) -> String {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(P12Capture(bytes.clone())),
+        );
+        tracing::subscriber::with_default(subscriber, emit);
+        let captured = bytes.lock().unwrap().clone();
+        String::from_utf8(captured).unwrap_or_default()
+    }
+
+    fn p12_panel(log_yaml: &str) -> PanelConfig {
+        let yaml = format!("{log_yaml}Nodes: []\n");
+        PanelConfig::from_yaml_str(&yaml, &PathBuf::from("config/config.yml")).unwrap()
+    }
+
+    #[test]
+    fn p12_build_config_uses_effective_trimmed_level_and_keeps_access_path() {
+        // (Log YAML fragment, expected raw config.json log.loglevel)
+        let cases = [
+            ("", "warning"),
+            ("Log:\n", "warning"),
+            ("Log:\n  AccessPath: custom-access.log\n", "warning"),
+            ("Log:\n  Level: null\n", "warning"),
+            ("Log:\n  Level: \"\"\n", "warning"),
+            ("Log:\n  Level: \"   \"\n", "warning"),
+            ("Log:\n  Level: \"  WaRnInG  \"\n", "warning"),
+            ("Log:\n  Level: warning\n", "warning"),
+            ("Log:\n  Level: \"  WARN  \"\n", "warn"),
+            ("Log:\n  Level: \"  INFO  \"\n", "info"),
+            ("Log:\n  Level: \"  DEBUG  \"\n", "debug"),
+            ("Log:\n  Level: \"  ERROR  \"\n", "error"),
+            ("Log:\n  Level: \"  NoNe  \"\n", "none"),
+            // Unknown non-empty spellings use the same safe fallback official v1.8.20 already applied.
+            ("Log:\n  Level: verbose\n", "warning"),
+            ("Log:\n  Level: \" off \"\n", "warning"),
+        ];
+        for (log_yaml, expected) in cases {
+            let p = p12_panel(log_yaml);
+            let logs = capture_build_logs(|| {
+                let cfg = build_config(&p, &[], 10085, "resolved/access.log").unwrap();
+                assert_eq!(cfg["log"]["loglevel"], expected, "yaml={log_yaml:?}");
+                assert_eq!(cfg["log"]["access"], "resolved/access.log", "yaml={log_yaml:?}");
+                assert_eq!(cfg["log"]["error"], "", "yaml={log_yaml:?}");
+                // The generated access path is independent of the level: explicit none keeps the
+                // configured path (never silently rewritten), while the WARN below makes the loss visible.
+                assert!(cfg["log"]["access"].as_str().is_some_and(|s| !s.is_empty()), "yaml={log_yaml:?}");
+            });
+            if expected == "none" {
+                assert!(logs.contains("WARN"), "explicit none must emit WARN: {logs}");
+                assert_eq!(
+                    logs.matches("official Xray access log disabled by explicit Log.Level=none").count(),
+                    1,
+                    "exactly one warning per built config: {logs}"
+                );
+            } else {
+                assert!(!logs.contains("official Xray access log disabled"), "only explicit none warns: yaml={log_yaml:?} logs={logs}");
+            }
+        }
+    }
+
+    #[test]
+    fn p12_explicit_none_warning_is_fixed_secret_free_and_lists_degraded_capabilities() {
+        let p = p12_panel("Log:\n  Level: \"  NoNe  \"\n  AccessPath: access.log\n");
+        let logs = capture_build_logs(|| {
+            let cfg = build_config(&p, &[], 10085, "D:/synthetic/access.log").unwrap();
+            // Explicit none is preserved, never silently rewritten to the default warning.
+            assert_eq!(cfg["log"]["loglevel"], "none");
+            assert_eq!(cfg["log"]["access"], "D:/synthetic/access.log");
+        });
+        eprintln!("P12_CAPTURED_WARN_BEGIN\n{logs}P12_CAPTURED_WARN_END");
+        for needle in [
+            "WARN",
+            "event=\"xray_access_log_disabled_explicit_none\"",
+            "reason=\"log_level_explicit_none\"",
+            "context=\"xray_config_build\"",
+            "official Xray access log disabled by explicit Log.Level=none",
+            "device limits (local and global)",
+            "online-user statistics/reports",
+            "access-driven audit/rule detection and illegal-behavior reporting",
+            "access-event speed limiting/accounting",
+            "Set Log.Level to warning (or another enabled level)",
+        ] {
+            assert!(logs.contains(needle), "missing {needle:?} in captured warning: {logs}");
+        }
+        assert_eq!(logs.matches("WARN").count(), 1, "one warning per build, not per connection: {logs}");
+        // The fixed warning contains only static capability text and safe context; none of the
+        // configured path or any other configuration scalar is echoed by the warning itself.
+        let warning_lines: Vec<&str> = logs.lines().filter(|l| l.contains("official Xray access log disabled")).collect();
+        assert_eq!(warning_lines.len(), 1);
+        assert!(!warning_lines[0].contains("D:/synthetic/access.log"), "warning must not echo config paths: {warning_lines:?}");
     }
 }

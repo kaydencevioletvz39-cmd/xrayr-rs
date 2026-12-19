@@ -315,7 +315,7 @@ comuni:
 
 | Campo | Tipo | Predefinito | Descrizione |
 | --- | --- | --- | --- |
-| `Log.Level` | string | `none` | Livello di log di xray: `none/error/warning/info/debug` |
+| `Log.Level` | string | `warning` | Livello di log di xray: `debug/info/warning/warn/error/none` (senza distinzione maiuscole/minuscole, spazi esterni ignorati). Assente, null, vuoto o solo spazi -> `warning`; valori sconosciuti usano il fallback sicuro `warning`. Solo `none` esplicito disattiva il log di accesso ufficiale Xray: resta invariato ed emette un WARN fisso di degrado a ogni costruzione di configurazione/rollback (P1-12). |
 | `Log.AccessPath` | string | vuoto | Percorso del log degli accessi; `<directory di config>/access.log` se vuoto |
 | `Log.ErrorPath` | string | vuoto | Percorso del log degli errori di xray (stdout se vuoto) |
 | `DnsConfigPath` | string | vuoto | JSON DNS personalizzato (ad es. `dns.json`) |

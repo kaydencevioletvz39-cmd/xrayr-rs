@@ -1,5 +1,5 @@
 Log:
-  Level: warning # Log level: none, error, warning, info, debug
+  Level: warning # Default when Log/Level is omitted, null, empty or blank. One of: debug, info, warning, warn, error, none (case-insensitive, trimmed). Only explicit none disables the official Xray access log; it is preserved but emits a fixed degradation WARN on every config build/rollback.
   AccessPath: # /etc/XrayR/access.log
   ErrorPath: # /etc/XrayR/error.log
 DnsConfigPath: # /etc/XrayR/dns.json # Path to dns config, check https://xtls.github.io/config/dns.html for help

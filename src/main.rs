@@ -191,14 +191,12 @@ fn init_logging() -> LogHandle {
 }
 
 fn apply_log_level(handle: &LogHandle, config: &PanelConfig) {
-    let level = match config.log_level().to_lowercase().as_str() {
-        "debug" => "debug",
-        "info" => "info",
-        "warning" | "warn" => "warn",
-        "error" => "error",
-        // "none" only silences xray-core's own logger; XrayR keeps informational logs.
-        _ => "info",
-    };
+    // P1-12: missing/null/blank Log.Level now resolves to the default `warning` -> app `warn`.
+    // Recognized explicit values keep their previous mapping. Explicit `none` and unknown values
+    // keep the previous app fallback `info`, so the fixed explicit-none degradation WARN remains
+    // visible even when the application log level is otherwise conservative. P1-16 transport-log
+    // hardening is reapplied on every reload of the filter.
+    let level = config.app_log_level();
     let _ = handle
         .0
         .modify(|f| *f = harden_transport_log_filter(EnvFilter::new(level)));
@@ -655,5 +653,163 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod p12_log_level_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct P12Capture(Arc<Mutex<Vec<u8>>>);
+    struct P12Writer(Arc<Mutex<Vec<u8>>>);
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for P12Capture {
+        type Writer = P12Writer;
+        fn make_writer(&'a self) -> Self::Writer {
+            P12Writer(self.0.clone())
+        }
+    }
+    impl std::io::Write for P12Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Mirror production `init_logging` + `apply_log_level`: reloadable hardened EnvFilter and the
+    /// same P1-16 fmt target guard. `initial_base` models the pre-config filter selected by
+    /// RUST_LOG (or `info` when RUST_LOG is unset).
+    fn capture_after_apply(initial_base: &str, config: &PanelConfig, emit: impl FnOnce()) -> String {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let initial = harden_transport_log_filter(EnvFilter::new(initial_base));
+        let (layer, handle) = tracing_subscriber::reload::Layer::new(initial);
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(P12Capture(bytes.clone()))
+            .with_filter(tracing_subscriber::filter::filter_fn(|meta: &tracing::Metadata<'_>| {
+                !is_silenced_transport_log_target(meta.target())
+            }));
+        let subscriber = tracing_subscriber::registry().with(layer).with(fmt_layer);
+        {
+            let _guard = subscriber.set_default();
+            apply_log_level(&LogHandle(handle), config);
+            emit();
+        }
+        let captured = bytes.lock().unwrap().clone();
+        String::from_utf8(captured).unwrap_or_default()
+    }
+
+    fn config_from_log_yaml(log_yaml: &str) -> PanelConfig {
+        let yaml = format!("{log_yaml}Nodes: []\n");
+        PanelConfig::from_yaml_str(&yaml, std::path::Path::new("config/config.yml")).unwrap()
+    }
+
+    fn emit_all_levels() {
+        tracing::trace!(target: "xrayr::p12_probe", "P12_APP_TRACE_SENTINEL");
+        tracing::debug!(target: "xrayr::p12_probe", "P12_APP_DEBUG_SENTINEL");
+        tracing::info!(target: "xrayr::p12_probe", "P12_APP_INFO_SENTINEL");
+        tracing::warn!(target: "xrayr::p12_probe", "P12_APP_WARN_SENTINEL");
+        tracing::error!(target: "xrayr::p12_probe", "P12_APP_ERROR_SENTINEL");
+        tracing::debug!(target: "reqwest::async_impl::client", "P12_DEPENDENCY_DEBUG_CANARY");
+        tracing::trace!(target: "hyper::proto::h1", "P12_DEPENDENCY_TRACE_CANARY");
+    }
+
+    fn assert_visible(output: &str, expected: &[&str], hidden: &[&str], label: &str) {
+        for marker in expected {
+            assert!(output.contains(marker), "{label}: expected visible marker {marker}: {output}");
+        }
+        for marker in hidden {
+            assert!(!output.contains(marker), "{label}: expected hidden marker {marker}: {output}");
+        }
+    }
+
+    #[test]
+    fn p12_apply_log_level_maps_default_and_every_explicit_level_and_keeps_p116_filters() {
+        let debug = capture_after_apply("info", &config_from_log_yaml("Log:\n  Level: debug\n"), emit_all_levels);
+        assert_visible(&debug, &["P12_APP_DEBUG_SENTINEL", "P12_APP_INFO_SENTINEL", "P12_APP_WARN_SENTINEL", "P12_APP_ERROR_SENTINEL"], &["P12_APP_TRACE_SENTINEL", "P12_DEPENDENCY_DEBUG_CANARY", "P12_DEPENDENCY_TRACE_CANARY"], "explicit debug");
+
+        let info = capture_after_apply("info", &config_from_log_yaml("Log:\n  Level: \"  INFO  \"\n"), emit_all_levels);
+        assert_visible(&info, &["P12_APP_INFO_SENTINEL", "P12_APP_WARN_SENTINEL", "P12_APP_ERROR_SENTINEL"], &["P12_APP_DEBUG_SENTINEL", "P12_APP_TRACE_SENTINEL", "P12_DEPENDENCY_DEBUG_CANARY"], "explicit info");
+
+        for (label, log_yaml) in [
+            ("explicit warning", "Log:\n  Level: warning\n"),
+            ("explicit warn", "Log:\n  Level: warn\n"),
+            ("explicit mixed-case spaced warning", "Log:\n  Level: \"  WaRnInG  \"\n"),
+        ] {
+            let out = capture_after_apply("debug", &config_from_log_yaml(log_yaml), emit_all_levels);
+            assert_visible(&out, &["P12_APP_WARN_SENTINEL", "P12_APP_ERROR_SENTINEL"], &["P12_APP_INFO_SENTINEL", "P12_APP_DEBUG_SENTINEL", "P12_APP_TRACE_SENTINEL", "P12_DEPENDENCY_DEBUG_CANARY"], label);
+        }
+
+        let error = capture_after_apply("trace", &config_from_log_yaml("Log:\n  Level: \" Error \"\n"), emit_all_levels);
+        assert_visible(&error, &["P12_APP_ERROR_SENTINEL"], &["P12_APP_WARN_SENTINEL", "P12_APP_INFO_SENTINEL", "P12_APP_DEBUG_SENTINEL", "P12_APP_TRACE_SENTINEL", "P12_DEPENDENCY_DEBUG_CANARY"], "explicit error");
+
+        // Unknown values keep the old application fallback `info`; they are not explicit none.
+        let unknown = capture_after_apply("debug", &config_from_log_yaml("Log:\n  Level: verbose\n"), emit_all_levels);
+        assert_visible(&unknown, &["P12_APP_INFO_SENTINEL", "P12_APP_WARN_SENTINEL", "P12_APP_ERROR_SENTINEL"], &["P12_APP_DEBUG_SENTINEL", "P12_DEPENDENCY_DEBUG_CANARY"], "unknown fallback info");
+    }
+
+    #[test]
+    fn p12_default_and_blank_levels_map_to_app_warn_and_emit_no_explicit_none_warning() {
+        for (label, log_yaml) in [
+            ("Log unprovided", ""),
+            ("Log null", "Log:\n"),
+            ("Log without Level", "Log:\n  AccessPath: access.log\n"),
+            ("Level null", "Log:\n  Level: null\n"),
+            ("Level empty", "Log:\n  Level: \"\"\n"),
+            ("Level blank", "Log:\n  Level: \"   \"\n"),
+        ] {
+            let cfg = config_from_log_yaml(log_yaml);
+            assert_eq!(cfg.log_level(), "warning", "{label}");
+            assert_eq!(cfg.app_log_level(), "warn", "{label}");
+            let out = capture_after_apply("debug", &cfg, || {
+                let generated = xrayr::xray::build_config(&cfg, &[], 10085, "access.log").unwrap();
+                assert_eq!(generated["log"]["loglevel"], "warning", "{label}: generated official level");
+                emit_all_levels();
+            });
+            assert_visible(&out, &["P12_APP_WARN_SENTINEL", "P12_APP_ERROR_SENTINEL"], &["P12_APP_INFO_SENTINEL", "P12_APP_DEBUG_SENTINEL", "P12_APP_TRACE_SENTINEL", "P12_DEPENDENCY_DEBUG_CANARY", "official Xray access log disabled by explicit Log.Level=none"], label);
+        }
+    }
+
+    #[test]
+    fn p12_explicit_none_preserves_old_info_app_mapping_and_warn_is_visible_without_leaking_config() {
+        let cfg = config_from_log_yaml("Log:\n  Level: \"  NoNe  \"\n  AccessPath: \"D:/synthetic/access.log\"\n");
+        assert_eq!(cfg.log_level(), "none");
+        assert_eq!(cfg.app_log_level(), "info");
+        assert!(cfg.access_log_disabled_by_explicit_none());
+        // Even when RUST_LOG initially asked for trace/debug, applying config none maps app logs to
+        // info and the built config emits its fixed WARN within that filter. No debug/trace app
+        // output or P1-16 dependency canary becomes visible, and explicit none is not rewritten.
+        let out = capture_after_apply("trace", &cfg, || {
+            let generated = xrayr::xray::build_config(&cfg, &[], 10085, "D:/synthetic/access.log").unwrap();
+            assert_eq!(generated["log"]["loglevel"], "none");
+            assert_eq!(generated["log"]["access"], "D:/synthetic/access.log");
+            emit_all_levels();
+        });
+        eprintln!("P12_MAIN_CAPTURED_BEGIN\n{out}P12_MAIN_CAPTURED_END");
+        assert_visible(
+            &out,
+            &[
+                "P12_APP_INFO_SENTINEL",
+                "P12_APP_WARN_SENTINEL",
+                "P12_APP_ERROR_SENTINEL",
+                "WARN",
+                "event=\"xray_access_log_disabled_explicit_none\"",
+                "reason=\"log_level_explicit_none\"",
+                "context=\"xray_config_build\"",
+                "official Xray access log disabled by explicit Log.Level=none",
+                "device limits (local and global)",
+                "online-user statistics/reports",
+                "access-driven audit/rule detection",
+                "access-event speed limiting/accounting",
+            ],
+            &["P12_APP_DEBUG_SENTINEL", "P12_APP_TRACE_SENTINEL", "P12_DEPENDENCY_DEBUG_CANARY", "P12_DEPENDENCY_TRACE_CANARY", "D:/synthetic/access.log"],
+            "explicit none",
+        );
+        assert_eq!(out.matches("official Xray access log disabled by explicit Log.Level=none").count(), 1, "one warning per config build: {out}");
     }
 }

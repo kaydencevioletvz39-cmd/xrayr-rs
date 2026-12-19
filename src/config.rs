@@ -153,6 +153,109 @@ pub struct RawPanelConfig {
     pub nodes: Vec<RawNodeConfig>,
 }
 
+/// P1-12: default Xray log level when `Log`, `Log.Level` or its scalar value is unprovided, null,
+/// empty or blank. `warning` keeps the official Xray access log enabled; only an explicit
+/// `Log.Level: none` (ASCII case-insensitive, surrounding whitespace ignored) disables it.
+pub const DEFAULT_LOG_LEVEL: &str = "warning";
+
+/// Fixed safe structured-log identity for the explicit-none degradation warning. Emitted whenever
+/// an effective/candidate Xray config is built with explicit `none`, and for a last-good rollback
+/// snapshot whose recorded Xray log level is explicit `none` (never per access event/connection).
+pub const ACCESS_LOG_DISABLED_EVENT: &str = "xray_access_log_disabled_explicit_none";
+pub const ACCESS_LOG_DISABLED_REASON: &str = "log_level_explicit_none";
+
+/// Deterministic capability gate: true only for an explicit `none` (`NONE`, ` None ` included).
+/// Missing, blank, unknown and every other level keep the official access log enabled.
+pub fn access_log_disabled_by_explicit_none(level: &str) -> bool {
+    level.trim().eq_ignore_ascii_case("none")
+}
+
+/// Store a normalized level on the parsed config. Missing/null/blank values (and a missing `Log`
+/// block through `LogConfig::default`) resolve to the public default `warning`. Recognized
+/// explicit spellings are lower-cased and trimmed without changing their meaning (`warn` stays the
+/// distinct explicit spelling it was before). Unknown non-empty spellings are retained verbatim so
+/// the application-log fallback stays byte-for-byte the old one; Xray receives the safe effective
+/// fallback from `effective_xray_log_level`.
+fn normalize_configured_log_level(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return DEFAULT_LOG_LEVEL.to_string();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_LOG_LEVEL.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "debug" | "info" | "warning" | "warn" | "error" | "none" => lower,
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Effective `log.loglevel` written into the generated official Xray config. Explicit
+/// debug/info/warning/warn/error/none are recognized case-insensitively after trimming and
+/// returned canonically. Unknown values use `warning`, which is how the pinned official
+/// v1.8.20 binary already treats unknown/empty spellings for log output; it keeps the official
+/// access log enabled instead of relying on an undocumented fallback.
+pub fn effective_xray_log_level(raw: Option<&str>) -> &'static str {
+    let Some(raw) = raw else {
+        return DEFAULT_LOG_LEVEL;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_LOG_LEVEL;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "debug" => "debug",
+        "info" => "info",
+        "warning" => "warning",
+        "warn" => "warn",
+        "error" => "error",
+        "none" => "none",
+        _ => DEFAULT_LOG_LEVEL,
+    }
+}
+
+/// XrayR's own application tracing filter derived from `Log.Level`. This preserves the old
+/// mapping for recognized explicit values: debug/info/warning|warn/error map to
+/// debug/info/warn/error. Missing/null/blank now resolves to the default `warning` -> `warn`.
+/// Explicit `none` and unknown values keep the old fallback `info`, which deliberately keeps the
+/// explicit-none degradation WARN and startup context visible in the default app log setup.
+pub fn app_log_filter_level(raw: Option<&str>) -> &'static str {
+    let Some(raw) = raw else {
+        return "warn";
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "warn";
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "debug" => "debug",
+        "info" => "info",
+        "warning" | "warn" => "warn",
+        "error" => "error",
+        // "none" only silences xray-core's own logger; XrayR keeps informational logs.
+        _ => "info",
+    }
+}
+
+/// Emit the fixed, secret-free explicit-none degradation WARN. `context` is a static safe label
+/// (never configuration text or credentials). This is intentionally not rate-limited per
+/// connection because it is only called at config build/rollback boundaries, never on events.
+pub fn warn_if_access_log_disabled(level: &str, context: &'static str) {
+    if !access_log_disabled_by_explicit_none(level) {
+        return;
+    }
+    tracing::warn!(
+        event = ACCESS_LOG_DISABLED_EVENT,
+        reason = ACCESS_LOG_DISABLED_REASON,
+        context = context,
+        "official Xray access log disabled by explicit Log.Level=none; degraded capabilities: \
+         device limits (local and global), online-user statistics/reports, access-driven audit/rule \
+         detection and illegal-behavior reporting, and access-event speed limiting/accounting. \
+         Set Log.Level to warning (or another enabled level) to restore the official access log pipeline."
+    );
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LogConfig {
     #[serde(default, deserialize_with = "de_opt_string")]
@@ -166,7 +269,7 @@ pub struct LogConfig {
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
-            level: Some("none".into()),
+            level: Some(DEFAULT_LOG_LEVEL.into()),
             accesspath: None,
             errorpath: None,
         }
@@ -784,7 +887,7 @@ impl PanelConfig {
         let log = match raw.log {
             None => LogConfig::default(),
             Some(l) => LogConfig {
-                level: Some(l.level.unwrap_or_else(|| "none".into())),
+                level: Some(normalize_configured_log_level(l.level.as_deref())),
                 accesspath: l.accesspath,
                 errorpath: l.errorpath,
             },
@@ -812,8 +915,22 @@ impl PanelConfig {
         }
     }
 
+    /// Effective Xray `log.loglevel` (canonical, trimmed, lower-case for recognized spellings).
+    /// An unprovided/null/empty/blank level resolves to `warning`; only explicit `none` disables
+    /// the official access log.
     pub fn log_level(&self) -> &str {
-        self.log.level.as_deref().unwrap_or("none")
+        effective_xray_log_level(self.log.level.as_deref())
+    }
+
+    /// XrayR application-log filter level for this configuration (see `app_log_filter_level`).
+    pub fn app_log_level(&self) -> &'static str {
+        app_log_filter_level(self.log.level.as_deref())
+    }
+
+    /// True only when this effective configuration explicitly disables the official Xray access
+    /// log. Callers that rely on access-derived capabilities can use this deterministic gate.
+    pub fn access_log_disabled_by_explicit_none(&self) -> bool {
+        access_log_disabled_by_explicit_none(self.log_level())
     }
 
     pub fn access_log_path(&self) -> Option<&str> {
@@ -988,5 +1105,92 @@ nodes:
         assert_eq!(n.controller_config.update_periodic, 15);
         assert!(n.controller_config.global_device_limit.enable);
         assert_eq!(n.controller_config.global_device_limit.redis_addr, "127.0.0.1:6379");
+    }
+
+    // ---- P1-12: safe default log level / explicit-none capability gate ----
+
+    #[test]
+    fn p12_missing_null_empty_or_blank_log_level_defaults_to_warning() {
+        assert_eq!(LogConfig::default().level.as_deref(), Some("warning"));
+        let pure_default = PanelConfig::from_raw(RawPanelConfig::default(), PathBuf::from("."), PathBuf::from("config.yml"));
+        assert_eq!(pure_default.log.level.as_deref(), Some("warning"));
+        assert_eq!(pure_default.log_level(), "warning");
+        assert_eq!(pure_default.app_log_level(), "warn");
+        assert!(!pure_default.access_log_disabled_by_explicit_none());
+
+        let cases = [
+            ("unprovided Log block", "Nodes: []\n"),
+            ("null Log block", "Log:\n"),
+            ("empty Log mapping", "Log: {}\n"),
+            ("Log block without Level", "Log:\n  AccessPath: access.log\n  ErrorPath: error.log\n"),
+            ("Level null", "Log:\n  Level: null\n"),
+            ("Level tilde null", "Log:\n  Level: ~\n"),
+            ("Level empty string", "Log:\n  Level: \"\"\n"),
+            ("Level single-space", "Log:\n  Level: \" \"\n"),
+            ("Level mixed whitespace", "Log:\n  Level: \" \\t  \"\n"),
+        ];
+        for (name, yaml) in cases {
+            let cfg = PanelConfig::from_yaml_str(yaml, Path::new("config/config.yml")).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(cfg.log.level.as_deref(), Some("warning"), "{name}: stored level");
+            assert_eq!(cfg.log_level(), "warning", "{name}: effective Xray level");
+            assert_eq!(cfg.app_log_level(), "warn", "{name}: application filter");
+            assert!(!cfg.access_log_disabled_by_explicit_none(), "{name}: default must never be explicit none");
+        }
+    }
+
+    #[test]
+    fn p12_explicit_levels_are_trimmed_case_insensitive_and_preserve_semantics() {
+        // (configured scalar, stored canonical, effective Xray level, XrayR application filter)
+        let cases = [
+            ("debug", "debug", "debug", "debug"),
+            ("  DEBUG  ", "debug", "debug", "debug"),
+            ("Info", "info", "info", "info"),
+            (" warning ", "warning", "warning", "warn"),
+            ("WaRnInG", "warning", "warning", "warn"),
+            // `warn` stays the distinct spelling that was accepted before by both Xray and XrayR.
+            ("warn", "warn", "warn", "warn"),
+            ("  WARN\t", "warn", "warn", "warn"),
+            ("ERROR", "error", "error", "error"),
+            ("  error ", "error", "error", "error"),
+            ("none", "none", "none", "info"),
+            ("NONE", "none", "none", "info"),
+            ("  NoNe  ", "none", "none", "info"),
+        ];
+        for (raw, stored, effective, app) in cases {
+            let yaml = format!("Log:\n  Level: {}\n  AccessPath: access.log\n", serde_json::to_string(raw).unwrap());
+            let cfg = PanelConfig::from_yaml_str(&yaml, Path::new("config/config.yml")).unwrap();
+            assert_eq!(cfg.log.level.as_deref(), Some(stored), "stored raw={raw:?}");
+            assert_eq!(cfg.log_level(), effective, "xray raw={raw:?}");
+            assert_eq!(cfg.app_log_level(), app, "app raw={raw:?}");
+            assert_eq!(cfg.access_log_disabled_by_explicit_none(), effective == "none", "gate raw={raw:?}");
+            assert_eq!(cfg.access_log_path(), Some("access.log"), "access path must never be dropped for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn p12_unknown_spellings_keep_old_app_fallback_and_safe_xray_fallback() {
+        // Old application mapping sent every non-debug/info/warning/warn/error value to `info`.
+        // Official v1.8.20 treats unknown non-empty spellings as its warning-like fallback, with
+        // access output still enabled; the generated config now states that safe fallback explicitly.
+        for raw in ["verbose", "off", "trace", "Warningish", "  off  "] {
+            let yaml = format!("Log:\n  Level: {}\n", serde_json::to_string(raw).unwrap());
+            let cfg = PanelConfig::from_yaml_str(&yaml, Path::new("config/config.yml")).unwrap();
+            assert_eq!(cfg.log_level(), "warning", "unknown raw={raw:?} must not disable access");
+            assert_eq!(cfg.app_log_level(), "info", "old app fallback for raw={raw:?}");
+            assert!(!cfg.access_log_disabled_by_explicit_none(), "unknown raw={raw:?} is not explicit none");
+        }
+    }
+
+    #[test]
+    fn p12_explicit_none_gate_is_exact_and_trimmed_case_insensitive() {
+        for explicit in ["none", "NONE", "None", " None ", "\tNoNe\r\n"] {
+            assert!(access_log_disabled_by_explicit_none(explicit), "{explicit:?}");
+        }
+        for enabled in ["warning", "warn", "info", "debug", "error", "", "   ", "nonexistent", "none enabled", "off", "verbose"] {
+            assert!(!access_log_disabled_by_explicit_none(enabled), "{enabled:?}");
+        }
+        assert_eq!(DEFAULT_LOG_LEVEL, "warning");
+        assert_eq!(ACCESS_LOG_DISABLED_EVENT, "xray_access_log_disabled_explicit_none");
+        assert_eq!(ACCESS_LOG_DISABLED_REASON, "log_level_explicit_none");
     }
 }
